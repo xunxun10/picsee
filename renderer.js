@@ -813,8 +813,9 @@
             setSt('st-exif', '无拍摄信息')
             return
         }
-        // 已浏览到图片时清空残留的临时提示（如打开前的“请选择图片”），避免一直显示
-        setSt('st-info', '')
+        // 已浏览到图片时清空残留的临时提示（如打开前的“请选择图片”），避免一直显示。
+        // 水印模式下状态栏要保留日期来源提示，刷新视图时不能清掉。
+        if (!Watermark.isActive()) setSt('st-info', '')
         setSt('st-times', State.curTimes.toFixed(2) + 'x')
         let passed = State.curIndex - State.firstIndex + 1
         if (passed <= 0) passed += State.files.length
@@ -1017,6 +1018,8 @@
         saveScreen,
         viewW,
         viewH,
+        // 标记绘图操作条比窗口还宽时，同样请求主进程加宽窗口
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
     // 标注画布与视口等大，尺寸变化时交给模块重设（各重绘点仍按这个名字调用）
     const resizeAnnot = () => Draw.resize()
@@ -1030,6 +1033,8 @@
         loadFull: loadFullImage,
         currentFile,
         normFromClient: imgNormFromClient,
+        // 水印操作条比窗口还宽时，让主进程把窗口加宽到能完整显示
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
 
     // ============ 保存画面 ============
@@ -2508,6 +2513,12 @@
         // 菜单打开时忽略
         if (!ctxmenu.classList.contains('hidden') || !modemenu.classList.contains('hidden')) {
             if (e.key === 'Escape') { hideCtxMenu(); hideModeMenu() }
+            return
+        }
+        // 水印模式下按 Esc 退出（操作条已不再提供退出按钮）
+        if (e.key === 'Escape' && Watermark.isActive()) {
+            e.preventDefault()
+            Watermark.exit()
             return
         }
         // 命令快捷键优先于方向键分支，否则 Ctrl+←/→ 会被当成翻页/拖动

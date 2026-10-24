@@ -489,6 +489,28 @@ async function FitWindowToImage(fp) {
     return true
 }
 
+// 按目标内容宽度把窗口加宽（只加宽、不缩小），用于水印操作条放不下时。
+// 窗口保持原水平中心与纵向位置，并限制在屏幕工作区内。
+function WidenWindow(contentWidth) {
+    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return { ok: false, changed: false }
+    if (G_MAIN_WINDOW.isFullScreen() || G_MAIN_WINDOW.isMaximized()) return { ok: true, changed: false }
+    const need = Math.ceil(Number(contentWidth))
+    if (!isFinite(need) || need <= 0) return { ok: false, changed: false }
+    const b = G_MAIN_WINDOW.getBounds()
+    const c = G_MAIN_WINDOW.getContentBounds()
+    const frameW = Math.max(0, b.width - c.width)
+    let dsp = null
+    try { dsp = screen.getDisplayMatching(b) } catch (e) { dsp = null }
+    if (!dsp) dsp = screen.getPrimaryDisplay()
+    const wa = dsp.workArea
+    const targetW = Math.min(wa.width, Math.max(b.width, need + frameW))
+    if (targetW <= b.width) return { ok: true, changed: false }
+    const cx = b.x + b.width / 2
+    const x = Math.round(Math.max(wa.x, Math.min(wa.x + wa.width - targetW, cx - targetW / 2)))
+    G_MAIN_WINDOW.setBounds({ x, y: b.y, width: targetW, height: b.height })
+    return { ok: true, changed: true }
+}
+
 // 构造窗口
 function createWindow() {
     let startFile = null
@@ -663,6 +685,9 @@ async function HandleInvoke(msg) {
             }
             case 'fit-window':
                 return await FitWindowToImage(msg.path)
+            case 'widen-window':
+                // 水印操作条较宽：窗口不够宽时加宽到能完整显示一行控件
+                return WidenWindow(msg.width)
             case 'pick-save-path': {
                 // 只弹保存对话框并返回路径，不编码：渲染端按扩展名决定存 PNG（无损）还是 JPEG，
                 // 避免一律 PNG 让照片体积膨胀近十倍。默认格式由 defaultPath 的扩展名决定。

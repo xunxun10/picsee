@@ -215,6 +215,12 @@ html, body {
     white-space: normal;
 }
 #draw-bar-hint, #wm-bar-hint { margin-right: 4px; }
+/* 标记绘图操作条同样在视口顶部水平居中 */
+#draw-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+}
 #draw-bar .btn, #wm-bar .btn { padding: 4px 8px; vertical-align: middle; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
 #draw-bar .ico, #wm-bar .ico {
@@ -532,8 +538,16 @@ body.fullscreen #viewport { bottom: 0; }
 }
 .icon-preview-tip { margin-top: 4px; font-size: 12px; color: #999; }
 
-/* 添加水印操作条：文字 / 日期 / 位置 / 不透明度 / 颜色 + 保存 / 退出（深色条，参数直接调） */
-#wm-bar { padding-right: 6px; }
+/* 添加水印操作条：文字 / 日期 / 位置 / 不透明度 / 粗细 / 颜色 + 保存（深色条，参数直接调） */
+/* 操作条在视口中水平居中、贴近顶部；窗口不够宽时由脚本请求主进程加宽窗口 */
+#wm-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    /* left:50% 时宽度 auto 会按「到右边剩余的一半」收缩，导致操作条被挤成两行；
+       显式 max-content 后再由 max-width 限制，窗口够宽时保持一行 */
+    width: max-content;
+    padding-right: 6px;
+}
 #wm-bar-hint { margin-right: 8px; }
 #wm-text {
     width: 170px;
@@ -552,22 +566,27 @@ body.fullscreen #viewport { bottom: 0; }
     margin-right: 4px;
     color: #ddd;
     font-size: 12px;
+    line-height: 24px;
     vertical-align: middle;
     cursor: pointer;
 }
-#wm-bar .wm-note {
-    display: inline-block;
-    margin-right: 8px;
-    font-size: 12px;
-    color: #bbb;
+/* 复选框与「日期」文字保持同一水平线：line-height 与右侧控件一致，
+   checkbox 居中对齐后再上移 2px，抵消 middle 对齐与文字中心线的偏差 */
+#wm-bar input[type="checkbox"] {
+    position: relative;
+    top: -2px;
+    width: 13px;
+    height: 13px;
+    margin: 0 3px 0 0;
     vertical-align: middle;
+    cursor: pointer;
 }
-#wm-bar .wm-note.guess { color: #f0b34a; }
 #wm-bar .wm-field {
     display: inline-block;
     margin-right: 8px;
     color: #ccc;
     font-size: 12px;
+    line-height: 24px;
     vertical-align: middle;
     white-space: nowrap;
 }
@@ -582,8 +601,19 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-#wm-opacity { width: 88px; margin: 0 4px; vertical-align: middle; }
-#wm-opacity-val { display: inline-block; width: 34px; font-size: 12px; color: #ddd; }
+/* 不透明度与文字粗细都是数字框，直接输入数值，不再占用一条滑杆的宽度 */
+#wm-opacity, #wm-weight {
+    width: 54px;
+    height: 24px;
+    margin-left: 4px;
+    padding: 0 4px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
 #wm-bar input[type="color"] {
     width: 30px;
     height: 22px;

@@ -397,6 +397,19 @@
     }
 
     // ===== 模式开关 =====
+    // 操作条居中显示；窗口宽度不足时请求主进程加宽（与添加水印操作条同一套逻辑）
+    function fitBar() {
+        if (!active || !bar || !hook || !hook.widenWindow) return
+        const prevWidth = bar.style.width
+        const prevMax = bar.style.maxWidth
+        bar.style.width = 'max-content'
+        bar.style.maxWidth = 'none'
+        const need = Math.ceil(bar.getBoundingClientRect().width) + 20
+        bar.style.width = prevWidth
+        bar.style.maxWidth = prevMax
+        const avail = document.documentElement.clientWidth || window.innerWidth
+        if (need > avail) hook.widenWindow(need)
+    }
     function start() {
         if (active) return
         active = true
@@ -406,6 +419,9 @@
         bar.classList.remove('hidden')
         showPanel(false)
         if (menuItem) menuItem.textContent = '退出标记绘图'
+        // 等浏览器完成布局后再量操作条自然宽度
+        if (window.requestAnimationFrame) window.requestAnimationFrame(fitBar)
+        else setTimeout(fitBar, 0)
     }
 
     // 退出：清空笔画、重置画布尺寸（彻底丢弃旧像素），再让宿主整屏重绘，

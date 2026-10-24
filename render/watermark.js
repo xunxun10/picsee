@@ -1,20 +1,22 @@
 // 添加水印模块（浏览器端，独立于 renderer.js）
 //
 // 交互与标记绘图一致：右键「添加水印」进入水印模式，水印直接画在图片上，
-// 顶部操作条调整文字 / 日期 / 位置 / 不透明度 / 颜色，鼠标拖动水印可放到任意位置。
+// 顶部操作条调整文字 / 日期 / 位置 / 不透明度 / 粗细 / 颜色，只有按住水印文字时才能拖动。
 // 水印画布 #wm-canvas 的 left/top/width/height/transform 始终复制 #img-single，
 // 所以缩放、旋转、翻页都跟着图片走；自定义位置按图片归一化中心坐标 (x, y) 保存。
+// 文字支持用字面量 \n 换行，每行在水印外框内居中；日期来源提示显示在底部状态栏。
 //
 // 保存：屏幕上只是预览，保存时按原图像素尺寸重新合成，输出到图片所在目录的
 // watermarked 子文件夹；JPG / PNG / WebP 保持原扩展名，RAW 输出 JPG，其它输出 PNG。
 //
 // 对外只暴露 Watermark：
-//   Watermark.init({ info, invoke, loadFull, currentFile, normFromClient })
+//   Watermark.init({ info, invoke, loadFull, currentFile, normFromClient, widenWindow })
 //     info           状态栏 / toast 提示回调
 //     invoke         主进程调用（API.Invoke），用于读取日期与写文件
 //     loadFull       保存前加载全尺寸图片（RAW 用全尺寸缓存，其它返回原图）
 //     currentFile    当前图片路径（翻页后水印跟着换图）
 //     normFromClient 屏幕坐标 → 图片归一化坐标（含旋转换算，renderer 的 imgNormFromClient）
+//     widenWindow    操作条比窗口宽时请求主进程加宽窗口（可选）
 //   Watermark.toggle()      开关水印模式
 //   Watermark.isActive()    是否处于水印模式（renderer 用来屏蔽平移等）
 //   Watermark.sync()        drawSingle 之后调用：同步画布几何并重绘
@@ -28,6 +30,9 @@
     const TEXT_DEF = '{date}'   // 默认只显示日期
     const DATE_DEF = true
     const OPACITY_DEF = 55
+    const WEIGHT_DEF = 400      // 文字线条粗细（font-weight），默认常规，比原来的粗体细
+    const WEIGHT_MIN = 100
+    const WEIGHT_MAX = 900
     const COLOR_DEF = '#ffffff'
     const POSITION_DEF = 'bottom-right'
     const POSITIONS = ['bottom-center', 'bottom-left', 'bottom-right', 'full', 'custom']
@@ -45,16 +50,16 @@
     let customX = 0.5        // 自定义位置：水印中心在图上的归一化坐标
     let customY = 0.92
     let drag = null          // 拖动中：指针到水印中心的归一化偏移
+    let hover = false        // 指针是否停在水印文字上（只有这时才显示抓手并允许拖动）
 
     let canvas = null
     let bar = null
     let menuItem = null
     let textEl = null
     let dateEl = null
-    let dateNoteEl = null
     let posEl = null
     let opacityEl = null
-    let opacityValEl = null
+    let weightEl = null
     let colorEl = null
 
     const el = (id) => document.getElementById(id)
@@ -92,6 +97,9 @@
 
     // ===== 参数 =====
     function clampNum(v, lo, hi, def) {
+        // 数字框清空时会得到空字符串，Number('') 为 0，直接参与计算会让水印瞬间消失 / 变细，
+        // 这里按默认值处理，等用户重新输入有效数字再更新
+        if (v === '' || v === null || v === undefined) return def
         const n = Math.round(Number(v))
         return isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def
     }
@@ -104,12 +112,14 @@
             color: /^#[0-9a-f]{6}$/i.test(colorEl.value) ? colorEl.value : COLOR_DEF,
             position: POSITIONS.includes(posEl.value) ? posEl.value : POSITION_DEF,
             opacity: clampNum(opacityEl.value, 0, 100, OPACITY_DEF) / 100,
+            weight: clampNum(weightEl.value, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF),
         }
     }
     // 组装最终水印文字：勾选日期时把 {date} 替换为日期，没有占位符则追加在末尾
     function watermarkOptions() {
         const st = currentStyle()
-        let text = textEl.value.trim()
+        // 输入框是单行，支持用字面量 \n 表示换行（也兼容直接粘贴进来的真实换行）
+        let text = textEl.value.replace(/\\n/g, '\n').trim()
         const withDate = dateEl.checked
         const date = dateInfo && dateInfo.date ? dateInfo.date : ''
         if (withDate && date) {
@@ -117,14 +127,18 @@
             else text = text ? text + ' ' + date : date
         } else {
             // 未勾选日期，或日期还没解析出来时，占位符不显示，
-            // 避免把 {date} 原样印到图上
-            text = text.split(DATE_TOKEN).join('').replace(/\s{2,}/g, ' ').trim()
+            // 避免把 {date} 原样印到图上；逐行清理，保留换行结构
+            text = text.split('\n').map((line) => line
+                .split(DATE_TOKEN).join('')
+                .replace(/[ \t]{2,}/g, ' ')
+                .trim()).join('\n').trim()
         }
         return {
             text,
             position: st.position,
             opacity: st.opacity,
             color: st.color,
+            weight: st.weight,
             x: customX,
             y: customY,
             dateUsed: !!(withDate && date),
@@ -139,6 +153,7 @@
                 date: dateEl.checked,
                 position: posEl.value,
                 opacity: clampNum(opacityEl.value, 0, 100, OPACITY_DEF),
+                weight: clampNum(weightEl.value, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF),
                 color: colorEl.value,
                 x: customX,
                 y: customY,
@@ -150,25 +165,42 @@
         try { o = JSON.parse(localStorage.getItem(CFG_KEY) || 'null') } catch (e) { o = null }
         o = o || {}
         // 没有配置（首次打开 / 存储被清空）时回落到默认值：
-        // 文字只显示日期、位置下右、不透明度 55%、白色
+        // 文字只显示日期、位置下右、不透明度 55%、常规粗细、白色
         textEl.value = typeof o.text === 'string' ? o.text : TEXT_DEF
         dateEl.checked = typeof o.date === 'boolean' ? o.date : DATE_DEF
         posEl.value = POSITIONS.includes(o.position) ? o.position : POSITION_DEF
         opacityEl.value = isFinite(o.opacity) ? clampNum(o.opacity, 0, 100, OPACITY_DEF) : OPACITY_DEF
+        weightEl.value = isFinite(o.weight) ? clampNum(o.weight, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF) : WEIGHT_DEF
         colorEl.value = /^#[0-9a-f]{6}$/i.test(o.color || '') ? o.color : COLOR_DEF
         customX = clamp01(o.x, 0.5)
         customY = clamp01(o.y, 0.92)
-        opacityValEl.textContent = clampNum(opacityEl.value, 0, 100, OPACITY_DEF) + '%'
     }
 
     // ===== 水印排版 =====
     // 文字外框（图片局部坐标）：预览、拖动命中、最终保存共用同一套计算，
     // 保证「看到的在哪、拖到的在哪、存下来的就在哪」。
+    // 文字可用 \n 换行；外框取最长一行的宽度、所有行的总高度，每一行都在框内水平居中。
+    function fontOf(o, size) {
+        const weight = clampNum(o.weight, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF)
+        return weight + ' ' + size + 'px ' + FONT_FAMILY
+    }
+    function measureTextBlock(ctx, o, size) {
+        const lines = String(o.text || '').split('\n')
+        ctx.font = fontOf(o, size)
+        let tw = 0
+        for (let i = 0; i < lines.length; i++) {
+            const lw = ctx.measureText(lines[i]).width
+            if (lw > tw) tw = lw
+        }
+        // 行高拉开到字号的 1.5 倍，多行之间留出明显间距
+        const lh = size * 1.5
+        return { lines, tw, lh, th: lh * lines.length }
+    }
     function textBox(ctx, w, h, o) {
         const size = Math.max(1, Math.min(w, h) * 0.032)
-        ctx.font = '700 ' + size + 'px ' + FONT_FAMILY
-        const tw = ctx.measureText(o.text).width
-        const th = size * 1.2
+        const m = measureTextBlock(ctx, o, size)
+        const tw = m.tw
+        const th = m.th
         const pad = Math.max(2, Math.min(w, h) * 0.035)
         let cx = w / 2
         let cy = h - pad - th / 2
@@ -183,7 +215,14 @@
         // 收敛到图片内；文字比图片还宽 / 高时居中，避免跑出画面
         cx = (tw + pad * 2 >= w) ? w / 2 : Math.min(Math.max(cx, tw / 2 + pad), w - tw / 2 - pad)
         cy = (th + pad * 2 >= h) ? h / 2 : Math.min(Math.max(cy, th / 2 + pad), h - th / 2 - pad)
-        return { cx, cy, w: tw, h: th, size }
+        return { cx, cy, w: tw, h: th, size, lines: m.lines, lh: m.lh }
+    }
+    // 从外框顶部算起，每行文字的中心 y；所有行共用同一中心线，形成居中的文字块
+    function lineCenters(box) {
+        const out = []
+        const top = box.cy - box.h / 2 + box.lh / 2
+        for (let i = 0; i < box.lines.length; i++) out.push(top + i * box.lh)
+        return out
     }
 
     // 在 (x, y, w, h) 的图片区域内绘制水印；屏幕预览与最终输出共用
@@ -191,6 +230,7 @@
         const text = o.text
         if (!text || w <= 0 || h <= 0) return
         const size = Math.max(1, Math.min(w, h) * 0.032)
+        const m = measureTextBlock(ctx, o, size)
         ctx.save()
         ctx.beginPath()
         ctx.rect(x, y, w, h)
@@ -198,36 +238,40 @@
         ctx.translate(x, y)
         ctx.globalAlpha = o.opacity
         ctx.fillStyle = o.color
-        ctx.font = '700 ' + size + 'px ' + FONT_FAMILY
-        // 轻微暗色阴影：浅色文字落在亮背景上也能辨认，且不改变所选颜色本身
+        ctx.font = fontOf(o, size)
+        // 轻微暗色阴影：浅色文字落在亮背景上也能辨认，且不改变所选颜色本身。
+        // 阴影比原来更收敛，避免文字看起来发虚、线条变粗。
         ctx.shadowColor = 'rgba(0, 0, 0, 0.5)'
-        ctx.shadowBlur = Math.max(1, size * 0.18)
-        ctx.shadowOffsetY = Math.max(1, size * 0.04)
+        ctx.shadowBlur = Math.max(1, size * 0.12)
+        ctx.shadowOffsetY = Math.max(1, size * 0.03)
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
         if (o.position === 'full') {
             // 全屏：以图片中心为原点旋转 -30°，在覆盖整张图的范围内平铺重复，
             // 相邻两行错开半格，避免文字排成一条条竖线。
             ctx.translate(w / 2, h / 2)
             ctx.rotate(-Math.PI / 6)
-            ctx.textAlign = 'center'
-            ctx.textBaseline = 'middle'
-            const tw = ctx.measureText(text).width
-            const gx = Math.max(tw + size * 3, size * 10)
-            const gy = size * 4
+            const gx = Math.max(m.tw + size * 3, size * 10)
+            const gy = Math.max(m.th + size * 2, size * 4)
             const R = Math.sqrt(w * w + h * h) / 2 + Math.max(gx, gy)
+            const blockTop = -m.th / 2 + m.lh / 2
             let row = 0
             for (let yy = -R; yy <= R; yy += gy) {
                 const off = (row % 2) ? gx / 2 : 0
                 for (let xx = -R; xx <= R; xx += gx) {
-                    ctx.fillText(text, xx + off, yy)
+                    for (let i = 0; i < m.lines.length; i++) {
+                        ctx.fillText(m.lines[i], xx + off, yy + blockTop + i * m.lh)
+                    }
                 }
                 row++
             }
         } else {
-            // 下中 / 下左 / 下右 / 自定义：按文字外框居中绘制
+            // 下中 / 下左 / 下右 / 自定义：按文字外框绘制，每一行都在框内水平居中
             const b = textBox(ctx, w, h, o)
-            ctx.textAlign = 'center'
-            ctx.textBaseline = 'middle'
-            ctx.fillText(text, b.cx, b.cy)
+            const ys = lineCenters(b)
+            for (let i = 0; i < b.lines.length; i++) {
+                ctx.fillText(b.lines[i], b.cx, ys[i])
+            }
         }
         ctx.restore()
     }
@@ -279,35 +323,39 @@
         ctx.clearRect(0, 0, w, h)
         const o = watermarkOptions()
         paint(ctx, 0, 0, w, h, o)
-        canvas.style.cursor = drag ? 'grabbing' : (o.position === 'full' ? 'default' : 'grab')
+        updateCursor()
+    }
+
+    function updateCursor() {
+        if (!canvas) return
+        canvas.style.cursor = drag ? 'grabbing' : (hover ? 'grab' : 'default')
     }
 
     // ===== 日期 =====
+    // 日期来源提示放在底部状态栏的信息框里，不再占用操作条，
+    // 操作条只保留文字 / 日期 / 位置 / 不透明度 / 粗细 / 颜色。
+    function setStatus(msg) {
+        const st = document.getElementById('st-info')
+        if (st) st.textContent = msg || ''
+    }
     function updateDateNote() {
-        if (!dateNoteEl) return
         if (!dateEl.checked) {
-            dateNoteEl.classList.add('hidden')
-            dateNoteEl.textContent = ''
+            setStatus('')
             return
         }
-        dateNoteEl.classList.remove('hidden')
         if (dateLoading) {
-            dateNoteEl.textContent = '日期解析中…'
-            dateNoteEl.classList.remove('guess')
+            setStatus('日期解析中…')
             return
         }
         if (dateInfo && dateInfo.date) {
-            const guessed = !!dateInfo.guessed || dateInfo.source !== 'exif'
-            dateNoteEl.classList.toggle('guess', guessed)
             if (dateInfo.source === 'exif') {
-                dateNoteEl.textContent = dateInfo.date + '（EXIF）'
+                setStatus('日期：' + dateInfo.date + '（EXIF）')
             } else {
-                dateNoteEl.textContent = dateInfo.date + '（' +
-                    (DATE_SOURCE_TEXT[dateInfo.source] || '文件') + '推测，可能不准确）'
+                setStatus('日期：' + dateInfo.date + '（' +
+                    (DATE_SOURCE_TEXT[dateInfo.source] || '文件') + '推测，可能不准确）')
             }
         } else {
-            dateNoteEl.textContent = '未找到日期'
-            dateNoteEl.classList.remove('guess')
+            setStatus('未找到日期')
         }
     }
     // 解析日期：EXIF → 文件名 → 文件修改时间，异步不影响水印显示
@@ -343,39 +391,58 @@
         if (!hook || !hook.normFromClient) return null
         return hook.normFromClient(e.clientX, e.clientY)
     }
+    // 指针是否落在水印文字外框内（外框按多行文字计算，留 4px 容错便于点中）
+    function isOverText(e, o) {
+        if (o.position === 'full') return false
+        const p = pointNorm(e)
+        if (!p || !canvas) return false
+        const w = canvas.clientWidth
+        const h = canvas.clientHeight
+        if (!w || !h) return false
+        const b = textBox(canvas.getContext('2d'), w, h, o)
+        if (!b.w || !b.h) return false
+        const lx = p.nu * w
+        const ly = p.nv * h
+        const pad = 4
+        return lx >= b.cx - b.w / 2 - pad && lx <= b.cx + b.w / 2 + pad &&
+            ly >= b.cy - b.h / 2 - pad && ly <= b.cy + b.h / 2 + pad
+    }
     function onPointerDown(e) {
         if (!active || e.button !== 0) return
-        const p = pointNorm(e)
-        if (!p) return
         const o = watermarkOptions()
         if (o.position === 'full') {
             info('全屏重复模式不能拖动，可先在「位置」里换成其它选项')
             return
         }
-        const w = canvas.clientWidth
-        const h = canvas.clientHeight
-        const b = textBox(canvas.getContext('2d'), w, h, o)
-        const lx = p.nu * w
-        const ly = p.nv * h
-        const inText = o.position === 'custom' &&
-            lx >= b.cx - b.w / 2 && lx <= b.cx + b.w / 2 &&
-            ly >= b.cy - b.h / 2 && ly <= b.cy + b.h / 2
-        if (inText) {
-            // 按住已有的水印拖动：保持相对位置，不跳到指针处
-            drag = { ox: customX - p.nu, oy: customY - p.nv }
-        } else {
-            // 点其它位置：把水印移到这里并继续拖动（收敛到图片内，避免点在图外时跑出画面）
-            customX = clamp01(p.nu, customX)
-            customY = clamp01(p.nv, customY)
-            drag = { ox: 0, oy: 0 }
+        // 只有按住水印本身才能拖动；点图片其它位置不移动水印
+        if (!isOverText(e, o)) return
+        const p = pointNorm(e)
+        if (!p) return
+        if (o.position !== 'custom') {
+            // 从下中 / 下左 / 下右开始拖动时，先把当前位置记成自定义坐标，
+            // 保持水印原来在哪就还在哪，不会跳到指针处
+            const w = canvas.clientWidth
+            const h = canvas.clientHeight
+            const b = textBox(canvas.getContext('2d'), w, h, o)
+            customX = clamp01(b.cx / w, customX)
+            customY = clamp01(b.cy / h, customY)
             posEl.value = 'custom'
         }
+        // 按住已有的水印拖动：保持相对位置，不跳到指针处
+        drag = { ox: customX - p.nu, oy: customY - p.nv }
+        hover = true
         try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         draw()
         e.preventDefault()
     }
     function onPointerMove(e) {
-        if (!drag) return
+        if (!drag) {
+            // 未拖动时只更新抓手状态：指针在水印上才显示 grab
+            const o = watermarkOptions()
+            hover = isOverText(e, o)
+            updateCursor()
+            return
+        }
         const p = pointNorm(e)
         if (!p) return
         customX = clamp01(p.nu + drag.ox, customX)
@@ -391,6 +458,11 @@
         if (e && e.pointerId !== undefined) {
             try { canvas.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         }
+    }
+    function onPointerLeave() {
+        if (drag) return
+        hover = false
+        updateCursor()
     }
 
     // ===== 保存 =====
@@ -447,6 +519,20 @@
     }
 
     // ===== 模式开关 =====
+    // 操作条居中显示；若窗口宽度不足以完整放下一行控件，请主进程把窗口加宽
+    // （受屏幕工作区限制，加宽后仍放不下时操作条才会自然换行）。
+    function fitBar() {
+        if (!active || !bar || !hook || !hook.widenWindow) return
+        const prevWidth = bar.style.width
+        const prevMax = bar.style.maxWidth
+        bar.style.width = 'max-content'
+        bar.style.maxWidth = 'none'
+        const need = Math.ceil(bar.getBoundingClientRect().width) + 20
+        bar.style.width = prevWidth
+        bar.style.maxWidth = prevMax
+        const avail = document.documentElement.clientWidth || window.innerWidth
+        if (need > avail) hook.widenWindow(need)
+    }
     function start() {
         if (active) return
         const f = hook && hook.currentFile ? hook.currentFile() : ''
@@ -455,16 +541,20 @@
         file = f
         dateInfo = null
         drag = null
+        hover = false
         bar.classList.remove('hidden')
         if (menuItem) menuItem.textContent = '退出添加水印'
         loadDate()
         sync()
-        info('拖动水印可调整位置；「保存」按原图分辨率输出到 watermarked 文件夹')
+        // 等浏览器完成布局后再量操作条自然宽度
+        if (window.requestAnimationFrame) window.requestAnimationFrame(fitBar)
+        else setTimeout(fitBar, 0)
     }
     function exit() {
         if (!active) return
         active = false
         drag = null
+        hover = false
         dateSeq++
         if (bar) bar.classList.add('hidden')
         if (canvas) {
@@ -489,10 +579,9 @@
         menuItem = document.querySelector('#ctxmenu .cm-item[data-cmd="watermark"]')
         textEl = el('wm-text')
         dateEl = el('wm-date')
-        dateNoteEl = el('wm-date-note')
         posEl = el('wm-position')
         opacityEl = el('wm-opacity')
-        opacityValEl = el('wm-opacity-val')
+        weightEl = el('wm-weight')
         colorEl = el('wm-color')
 
         loadCfg()
@@ -508,15 +597,13 @@
             saveCfg()
             draw()
         })
-        opacityEl.addEventListener('input', () => {
-            opacityValEl.textContent = clampNum(opacityEl.value, 0, 100, OPACITY_DEF) + '%'
-            draw()
-        })
+        opacityEl.addEventListener('input', draw)
         opacityEl.addEventListener('change', saveCfg)
+        weightEl.addEventListener('input', draw)
+        weightEl.addEventListener('change', saveCfg)
         colorEl.addEventListener('input', draw)
         colorEl.addEventListener('change', saveCfg)
         el('wm-save').addEventListener('click', save)
-        el('wm-exit').addEventListener('click', exit)
 
         // 操作条里的输入不触发全局快捷键（翻页 / 删除等），Esc 仍可退出
         bar.addEventListener('keydown', (e) => {
@@ -528,6 +615,7 @@
         canvas.addEventListener('pointermove', onPointerMove)
         canvas.addEventListener('pointerup', onPointerUp)
         canvas.addEventListener('pointercancel', onPointerUp)
+        canvas.addEventListener('pointerleave', onPointerLeave)
         canvas.addEventListener('lostpointercapture', () => onPointerUp(null))
     }
 

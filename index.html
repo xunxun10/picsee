@@ -76,9 +76,8 @@
     <!-- 添加水印操作条：进入水印模式后显示；水印直接画在图片上，拖动即可调整位置 -->
     <div id="wm-bar" class="hidden">
       <span id="wm-bar-hint">添加水印</span>
-      <input type="text" id="wm-text" maxlength="200" placeholder="水印文字（{date} 表示日期）" value="{date}">
+      <input type="text" id="wm-text" maxlength="200" placeholder="水印文字（{date} 表示日期，\n 换行）" value="{date}">
       <label class="wm-opt" title="日期优先取 EXIF 拍摄时间，其次从文件名解析（支持 20230615、2023-06-15、10 位 epoch 秒 / 13 位 epoch 毫秒），最后用文件修改时间"><input type="checkbox" id="wm-date" checked> 日期</label>
-      <span id="wm-date-note" class="wm-note hidden"></span>
       <label class="wm-field">位置
         <select id="wm-position">
           <option value="bottom-center">下中</option>
@@ -88,13 +87,10 @@
           <option value="custom">自定义</option>
         </select>
       </label>
-      <label class="wm-field">不透明度
-        <input type="range" id="wm-opacity" min="0" max="100" step="1" value="55">
-        <span id="wm-opacity-val">55%</span>
-      </label>
+      <label class="wm-field">不透明度<input type="number" id="wm-opacity" min="0" max="100" step="1" value="55"></label>
+      <label class="wm-field">粗细<input type="number" id="wm-weight" min="100" max="900" step="100" value="400" title="文字线条粗细：100 最细，900 最粗"></label>
       <label class="wm-field">颜色<input type="color" id="wm-color" value="#ffffff"></label>
       <button class="btn primary" id="wm-save" title="保存水印图片（按原图分辨率输出到 watermarked 文件夹）" aria-label="保存水印图片"><svg class="ico"><use href="#ico-save" /></svg></button>
-      <button class="btn" id="wm-exit" title="退出添加水印" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
     </div>
   </div>
 
@@ -366,7 +362,7 @@
           <p><b>支持格式</b>：常规 bmp、png、jpg、jpeg、jfif、gif、webp、avif、svg、ico、tiff、tif；RAW crw、cr2、nef、raf、arw、rw2、dng、orf</p>
           <p><b>文件操作</b>：<kbd>Delete</kbd> 删除（优先放入回收站，回收站不可用时移动到同目录的 _del 目录）；复制到 _copied 并放入剪贴板；移动到 _moved</p>
           <p><b>格式与压缩</b>：格式转换（JPG/BMP/PNG/GIF/TIFF/WebP）输出到 typechanged，RAW 转换使用全尺寸解码数据；压缩输出到 compressed（微信压缩为 compressedwx，仅处理 jpg）</p>
-          <p><b>添加水印</b>：右键菜单「添加水印」进入水印模式，水印直接显示在图片上，按住拖动即可调整位置（「位置」里的下中 / 下左 / 下右 / 全屏重复 / 自定义可选）；操作条可设置文字、附加日期（优先 EXIF 拍摄时间，其次从文件名解析，支持 20230615、2023-06-15、10 位 epoch 秒 / 13 位 epoch 毫秒等写法，最后用文件修改时间；文字中可用 <code>{date}</code> 指定日期位置；由文件名或修改时间得到的日期会标注为推测）、不透明度与颜色；「保存」按原图分辨率输出到图片所在目录的 watermarked 子文件夹</p>
+          <p><b>添加水印</b>：右键菜单「添加水印」进入水印模式，水印直接显示在图片上，按住水印文字即可拖动调整位置（「位置」里的下中 / 下左 / 下右 / 全屏重复 / 自定义可选；只有指针在水印上时才能拖动）；操作条居中显示，可设置文字（用 <code>\n</code> 换行，每行居中）、附加日期（优先 EXIF 拍摄时间，其次从文件名解析，支持 20230615、2023-06-15、10 位 epoch 秒 / 13 位 epoch 毫秒等写法，最后用文件修改时间；文字中可用 <code>{date}</code> 指定日期位置；由文件名或修改时间得到的日期会在底部状态栏标注为推测）、不透明度、文字粗细与颜色；「保存」按原图分辨率输出到图片所在目录的 watermarked 子文件夹；再次右键「退出添加水印」或按 <kbd>Esc</kbd> 退出</p>
         </div>
         <div class="help-sec">
           <div class="help-sec-title">其他</div>
