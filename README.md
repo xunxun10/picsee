@@ -91,7 +91,10 @@ picsee/
 ├── renderer.js                # 渲染进程：模式渲染、交互、菜单、快捷键
 ├── index.html                 # 主界面
 ├── styles.css                 # 样式
-├── util/                      # EXIF 解析、RAW 线程池/旋转、JPEG 重编码、图标生成、插件加载
+├── util/                      # EXIF 解析、RAW 线程池/旋转、JPEG 重编码、插件加载
+├── render/                    # 独立功能模块（只通过全局对象与 renderer.js 交互）
+│   ├── icon-gen.js            # 图标生成：参数弹窗、取景遮罩、ICO/PNG 输出
+│   └── draw.js                # 标记绘图：操作条、笔画与文字标注、参数记忆
 ├── rawcache-worker.js         # RAW 解码 worker
 ├── native/                    # RAW 解码 N-API 插件
 │   ├── binding.gyp            # node-gyp 构建脚本

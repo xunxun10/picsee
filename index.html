@@ -27,6 +27,23 @@
     <div id="focus-borders" class="hidden"></div>
     <!-- 提示信息 -->
     <div id="toast" class="hidden"></div>
+
+    <!-- 标记绘图操作条：进入标记绘图后显示；颜色/粗细/字号收在「设置」里，避免操作条过长 -->
+    <div id="draw-bar" class="hidden">
+      <span id="draw-bar-hint">标记绘图</span>
+      <input type="text" id="draw-text" placeholder="文字内容（点击画面放置）" maxlength="200">
+      <button class="btn" id="draw-set" title="颜色 / 线条粗细 / 文字字号">设置</button>
+      <button class="btn" id="draw-undo" title="撤销最后一次标注">回退</button>
+      <button class="btn" id="draw-clear">清除标注</button>
+      <button class="btn primary" id="draw-save">保存画面为图片</button>
+      <button class="btn" id="draw-exit">退出</button>
+      <!-- 设置面板：点「设置」展开，三项参数纵排；再点「设置」或点面板外收起 -->
+      <div id="draw-set-panel" class="hidden">
+        <label class="draw-row">颜色<input type="color" id="draw-color" value="#ff1a00"></label>
+        <label class="draw-row">线条粗细<input type="number" id="draw-width" min="1" max="50" step="1" value="5"></label>
+        <label class="draw-row">文字字号<input type="number" id="draw-font" min="8" max="120" step="1" value="24"></label>
+      </div>
+    </div>
   </div>
 
   <!-- 区域选择(截屏)遮罩：窗口级覆盖并置顶，避免被工具栏/菜单/浏览区交互干扰 -->
@@ -87,8 +104,6 @@
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
         <div class="cm-item" data-cmd="drawline">标记绘图</div>
-        <div class="cm-item" data-cmd="cleandraw">清除标注</div>
-        <div class="cm-item" data-cmd="savescreen">保存画面为图片</div>
         <div class="cm-item" data-cmd="saverot">旋转后保存</div>
         <div class="cm-item" data-cmd="makeicon">生成图标</div>
       </div>
@@ -284,7 +299,8 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">标注与截屏</div>
-          <p><b>标记绘图</b>：右键菜单开启后按住左键绘制，「清除标注」清空；「保存画面为图片」导出当前画面</p>
+          <p><b>标记绘图</b>：右键菜单开启后按住鼠标绘制（仅相框模式 / 原图模式可用）；颜色、线条粗细与文字字号收在操作条的「设置」里（点「设置」展开，点面板外收起）。在输入框写好文字后点击画面即可放置（放完自动清空输入框，回到自由绘制）。「回退」撤销最后一次标注，「清除标注」清空全部标注，「保存画面为图片」导出当前画面，「退出」关闭并清空标注</p>
+          <p><b>保存画面为图片</b>：按原图像素尺寸导出，标注按比例映射到原图对应位置（线宽、字号同步缩放），不包含界面底色与相框边距；照片被缩小显示时也不会降低输出的分辨率与清晰度；旋转过则按当前显示方向输出（宽高交换）</p>
           <p><b>截屏</b>：右键菜单「截屏」后拖动选择区域，<kbd>Enter</kbd> 截取并放入剪贴板，<kbd>Esc</kbd> 取消</p>
         </div>
         <div class="help-sec">
@@ -346,7 +362,9 @@
   </div>
 
   <script src="util/jpeg-encode.js"></script>
-  <script src="util/icon-gen.js"></script>
+  <!-- render/ 下为独立的功能模块：图标生成、标记绘图，均只通过全局对象与 renderer.js 交互 -->
+  <script src="render/icon-gen.js"></script>
+  <script src="render/draw.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

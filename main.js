@@ -10,6 +10,55 @@ const { rotateBGRA } = require('./util/raw-rotate')
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
 
+// ===== 多开支持：隔离各实例会互相争抢锁的会话数据目录 =====
+// 多个 Electron 实例共享同一 userData 时，Chromium 的磁盘缓存 / LevelDB（Local Storage 等）
+// 会互相争抢文件锁，后启动的实例要等前一个释放锁，表现为「第二个窗口空白几秒才显示内容」。
+// 只把冲突的会话数据（Session 生成的缓存、Local Storage、Network 等）按实例分到子目录，
+// userData 本身保持共享，Preferences/窗口等配置不复制。
+// 第一个实例继续用默认目录（保留已有配置），之后依次尝试 <userData>/instances/2、<userData>/instances/3……
+// 并用「锁文件 + PID 存活检测」占用空闲槽位，不在 %APPDATA% 等顶层目录额外生成 picsee-2 之类的目录。
+// 正常退出删除锁文件；异常退出留下的旧锁会在下次启动时按 PID 判断后回收，槽位可重复使用。
+const MAX_INSTANCE_SLOTS = 16
+function PidAlive(pid) {
+    if (!pid) return false
+    try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } // EPERM 说明进程存在但无权限
+}
+function AcquireInstanceDataDir() {
+    // 启动器/用户显式指定 --user-data-dir 时尊重该设置，不再自动分配槽位
+    if (process.argv.some((a) => a.startsWith('--user-data-dir'))) return null
+    const base = app.getPath('userData')
+    for (let i = 1; i <= MAX_INSTANCE_SLOTS; i++) {
+        const dir = i === 1 ? base : path.join(base, 'instances', String(i))
+        const lock = path.join(dir, 'instance.lock')
+        try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { continue }
+        // 槽位已被存活实例占用则跳过
+        let holder = 0
+        try { holder = parseInt(fs.readFileSync(lock, 'utf8'), 10) || 0 } catch (e) { /* 无锁文件 */ }
+        if (holder && holder !== process.pid && PidAlive(holder)) continue
+        // 'wx' 抢占：两个实例同时启动时只有一个能创建成功
+        try {
+            fs.writeFileSync(lock, String(process.pid), { flag: 'wx' })
+        } catch (e) {
+            // 创建失败：若锁已被另一个存活实例持有则换下一个槽位，否则接管失效旧锁
+            let h = 0
+            try { h = parseInt(fs.readFileSync(lock, 'utf8'), 10) || 0 } catch (e2) { /* 读不到按失效处理 */ }
+            if (h && h !== process.pid && PidAlive(h)) continue
+            try { fs.writeFileSync(lock, String(process.pid)) } catch (e2) { continue }
+        }
+        return { dir, lock }
+    }
+    return null // 槽位用尽：退回默认目录（仍可运行，仅多开时可能重新出现缓存竞争）
+}
+const instanceData = AcquireInstanceDataDir()
+if (instanceData) {
+    try {
+        // 只切换 Session 数据目录：缓存、Local Storage、Network 等按实例隔离，
+        // userData 仍共享（Preferences 等不复制），避免整个档案目录都换成新目录
+        app.setPath('sessionData', instanceData.dir)
+        app.on('will-quit', () => { try { fs.unlinkSync(instanceData.lock) } catch (e) { /* 忽略 */ } })
+    } catch (e) { /* 设置失败时继续使用默认目录 */ }
+}
+
 let G_MAIN_WINDOW = null
 
 // 支持的图片后缀（与原生 GetFiles 保持一致，含 raw）

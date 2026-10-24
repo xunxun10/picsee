@@ -37,8 +37,6 @@
         overHeight: 0,      // 漫画模式滚动偏移
         tmpNormal: false,   // 临时进入原图模式
         hasImage: false,
-        drawing: false,     // 是否标记绘图
-        strokes: [],        // 标注笔画 {color,width,points[]}
         selecting: false,   // 是否区域选择(截屏)
         chooseLarge: null,  // 筛选模式放大展示单张的序号(null=并排对比)
         chooseZoom: 1,      // 筛选模式并排对比时的放大倍数(1=贴合原大小)
@@ -54,7 +52,7 @@
     imgSingle.draggable = false // 禁用原生拖拽，避免放大拖动平移时误触 document 的 drop 处理
     const gifCanvas = document.getElementById('gif-canvas')
     const gifCtx = gifCanvas.getContext('2d')
-    const annotCanvas = document.getElementById('annot-canvas')
+    // 标注画布由 render/draw.js 管理（尺寸、清空、绘制都在模块内），renderer 不再直接持有
     const cartoonStage = document.getElementById('stage-cartoon')
     const chooseStage = document.getElementById('stage-choose')
     const chooseRestore = document.getElementById('choose-restore')
@@ -1007,54 +1005,17 @@
     }
 
     // ============ 标注绘图 ============
-    function resizeAnnot() {
-        annotCanvas.width = viewW()
-        annotCanvas.height = viewH()
-        redrawStrokes()
-    }
-    function redrawStrokes() {
-        const ctx = annotCanvas.getContext('2d')
-        ctx.clearRect(0, 0, annotCanvas.width, annotCanvas.height)
-        for (const st of State.strokes) {
-            ctx.strokeStyle = st.color
-            ctx.lineWidth = st.width
-            ctx.lineCap = 'round'
-            ctx.lineJoin = 'round'
-            ctx.beginPath()
-            for (let i = 0; i < st.points.length; i++) {
-                const p = st.points[i]
-                if (i === 0) ctx.moveTo(p.x, p.y)
-                else ctx.lineTo(p.x, p.y)
-            }
-            ctx.stroke()
-        }
-    }
-
-    // 标注交互
-    let curStroke = null
-    annotCanvas.addEventListener('mousedown', (e) => {
-        if (!State.drawing) return
-        const r = annotCanvas.getBoundingClientRect()
-        // 起点即记录一个点，避免单击无痕迹
-        curStroke = { color: '#ff1a00', width: 5, points: [{ x: e.clientX - r.left, y: e.clientY - r.top }] }
-        State.strokes.push(curStroke)
-        e.preventDefault()
+    // 具体实现见 render/draw.js（操作条、颜色/粗细/字号、笔画与文字、参数记忆都在该模块内），
+    // 这里只注入宿主回调：提示、整屏重绘、导出当前画面与视口尺寸。
+    Draw.init({
+        info,
+        render,
+        saveScreen,
+        viewW,
+        viewH,
     })
-    annotCanvas.addEventListener('mousemove', (e) => {
-        if (!State.drawing || !curStroke) return
-        const r = annotCanvas.getBoundingClientRect()
-        curStroke.points.push({ x: e.clientX - r.left, y: e.clientY - r.top })
-        redrawStrokes()
-    })
-
-    function toggleDraw() {
-        State.drawing = !State.drawing
-        // 未绘图时必须让出指针事件，否则会遮挡筛选模式点击与漫画/原图拖拽
-        annotCanvas.style.pointerEvents = State.drawing ? 'auto' : 'none'
-        if (!State.drawing) curStroke = null
-        info(State.drawing ? '已开启标记绘图：按住左键绘制' : '已关闭标记绘图')
-    }
-    function cleanDraw() { if (State.strokes.length) { State.strokes = []; redrawStrokes(); info('已清除标注') } }
+    // 标注画布与视口等大，尺寸变化时交给模块重设（各重绘点仍按这个名字调用）
+    const resizeAnnot = () => Draw.resize()
 
     // ============ 保存画面 ============
     // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板（对应原 OnSaveScreen / OnCutScreenCut）
@@ -1084,52 +1045,59 @@
         if (act.indexOf('open') >= 0) API.Invoke({ type: 'open-external', path: p })
     }
 
-    // 将当前视图（含旋转/标注）合成到离屏 canvas
+    // 将当前图片（原图分辨率）与标注合成为离屏 canvas。
+    // 输出尺寸 = 原图像素尺寸，旋转后按当前显示方向交换宽高；
+    // 不再整屏截图，因此不会带上视口灰底与相框模式的 5px 边距，缩小展示的图片也不会降分辨率。
     function composeView() {
         return new Promise((resolve) => {
-            const w = viewW(), h = viewH()
-            const c = document.createElement('canvas')
-            c.width = w; c.height = h
-            const ctx = c.getContext('2d')
-            ctx.fillStyle = '#e6e6e6'
-            ctx.fillRect(0, 0, w, h)
-            // 画主图（仅当当前为单图模式）
-            if (currentFile() && (State.mode === 'NOT_OVERFLOW' || State.mode === 'NORMAL')) {
-                const angle = fmtAngle(State.curAngle)
-                const rect = imgSingle.getBoundingClientRect()
-                const dw = imgSingle.offsetWidth, dh = imgSingle.offsetHeight
-                const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
-                ctx.save()
-                ctx.translate(cx, cy)
-                ctx.rotate(angle * Math.PI / 2)
-                // GIF 自绘播放时画面在 #gif-canvas 上（#img-single 只是同几何的隐藏占位）
-                const shotEl = gif.visible ? gifCanvas : imgSingle
-                const ready = gif.visible || (imgSingle.currentSrc && imgSingle.complete && imgSingle.naturalWidth)
-                if (ready) {
-                    // 绘制图片（已旋转的中心）
-                    // 注意：若已旋转，宽高需交换
-                    const swap = (angle % 2) ? true : false
-                    const drawW = swap ? dh : dw
-                    const drawH = swap ? dw : dh
-                    try {
-                        ctx.drawImage(shotEl, -drawW / 2, -drawH / 2, drawW, drawH)
-                    } catch (e) {}
-                }
-                ctx.restore()
+            const angle = fmtAngle(State.curAngle)
+            const natW2 = imgSingle.naturalWidth
+            const natH2 = imgSingle.naturalHeight
+            // GIF 自绘播放时画面在 #gif-canvas（同样按原图尺寸绘制），否则用 #img-single
+            const shotEl = gif.visible ? gifCanvas : imgSingle
+            const ready = currentFile() && natW2 && natH2 &&
+                (gif.visible || (imgSingle.currentSrc && imgSingle.complete))
+            if (!ready) {
+                // 图片还没就绪（罕见）：只输出标注，尺寸退回视口，至少不丢标注
+                const c = document.createElement('canvas')
+                c.width = viewW(); c.height = viewH()
+                Draw.paint(c.getContext('2d'))
+                resolve(c)
+                return
             }
-            // 画标注
-            for (const st of State.strokes) {
-                ctx.strokeStyle = st.color
-                ctx.lineWidth = st.width
-                ctx.lineCap = 'round'
-                ctx.lineJoin = 'round'
-                ctx.beginPath()
-                for (let i = 0; i < st.points.length; i++) {
-                    const p = st.points[i]
-                    if (i === 0) ctx.moveTo(p.x, p.y)
-                    else ctx.lineTo(p.x, p.y)
-                }
-                ctx.stroke()
+
+            const outW = (angle % 2) ? natH2 : natW2
+            const outH = (angle % 2) ? natW2 : natH2
+            const c = document.createElement('canvas')
+            c.width = outW; c.height = outH
+            const ctx = c.getContext('2d')
+
+            // 1) 图片：按原图像素绘制，再按当前显示方向旋转（不铺底色，透明区域保持透明）
+            ctx.save()
+            ctx.translate(outW / 2, outH / 2)
+            ctx.rotate(angle * Math.PI / 2)
+            try {
+                ctx.drawImage(shotEl, -natW2 / 2, -natH2 / 2, natW2, natH2)
+            } catch (e) {}
+            ctx.restore()
+
+            // 2) 标注：视口坐标 -> 输出坐标。输出就是「屏幕上图片所占矩形」按 1/s 放大，
+            //    所以只需等比缩放 + 平移（不旋转，文字在导出图里保持水平，与屏幕一致）。
+            const dw = imgSingle.offsetWidth, dh = imgSingle.offsetHeight
+            const rect = imgSingle.getBoundingClientRect()
+            const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
+            const s = dw / natW2                    // 显示像素 / 原图像素
+            if (isFinite(s) && s > 0) {
+                // 旋转后图片在屏幕上的外接矩形（宽高在 90°/270° 时交换）
+                const boxW = (angle % 2) ? dh : dw
+                const boxH = (angle % 2) ? dw : dh
+                const left = cx - boxW / 2
+                const top = cy - boxH / 2
+                ctx.save()
+                // 线宽、字号随缩放一起放大，导出后的相对粗细与屏幕上看到的成比例
+                ctx.setTransform(1 / s, 0, 0, 1 / s, -left / s, -top / s)
+                Draw.paint(ctx)
+                ctx.restore()
             }
             resolve(c)
         })
@@ -1924,7 +1892,7 @@
     }
 
     // ============ 图标生成 ============
-    // 具体实现见 util/icon-gen.js（弹窗、取景遮罩、形状裁剪、ICO 组装与参数记忆都在该模块内），
+    // 具体实现见 render/icon-gen.js（弹窗、取景遮罩、形状裁剪、ICO 组装与参数记忆都在该模块内），
     // 这里只负责提供当前图片与取景所需的布局信息。
     function showIconDlg() {
         const file = currentFile()
@@ -2191,6 +2159,9 @@
         if (stMode) stMode.textContent = (MODE_NAMES[State.mode] || State.mode) + '模式'
     }
     function setMode(m, anchor) {
+        // 标记绘图只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
+        // 否则标注坐标对应的是上一个视图，保存会与画面错位
+        if ((m === 'CARTOON' || m === 'CHOOSE') && Draw.isActive()) Draw.reset()
         State.mode = m
         cartoonSyncScroll()
         State.chooseLarge = null
@@ -2528,26 +2499,28 @@
     }, { passive: true })
 
     // 拖拽平移（原图模式）
+    // 标记绘图期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (State.mode === 'NORMAL' && !State.drawing && !ctxmenu.classList.contains('hidden') === false) {
+        if (Draw.isActive()) return
+        if (State.mode === 'NORMAL' && !ctxmenu.classList.contains('hidden') === false) {
             dragStart = { x: e.clientX, y: e.clientY }
         }
     })
     document.addEventListener('mousemove', (e) => {
-        if (State.mode === 'CARTOON' && e.buttons === 1 && !State.drawing) {
+        if (State.mode === 'CARTOON' && e.buttons === 1 && !Draw.isActive()) {
             applyPanDrag(e)
             return
         }
-        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !State.drawing) {
+        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
             applyPan()
         }
     })
-    document.addEventListener('mouseup', () => { dragStart = null; cartoonDragY = null; curStroke = null })
+    document.addEventListener('mouseup', () => { dragStart = null; cartoonDragY = null })
 
     // 漫画模式上下拖动滚动（对应原 OnMouseMove 的 CARTOON 分支，位移放大 2 倍）
     let cartoonDragY = null
@@ -2701,9 +2674,10 @@
             case 'movefile': moveCurFile(); break
             case 'mark': markCur(); break
             case 'savedel': goMark(); break
-            case 'drawline': toggleDraw(); break
-            case 'cleandraw': cleanDraw(); break
-            case 'savescreen': saveScreen(); break
+            case 'drawline':
+                // 标记绘图针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('标记绘图仅支持相框模式 / 原图模式'); break }
+                Draw.toggle(); break
             case 'changetype': showChangeTypeDlg(); break
             case 'compression': showCompressionDlg(true); break
             case 'compressall': showCompressionDlg(false); break
