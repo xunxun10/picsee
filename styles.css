@@ -204,12 +204,24 @@ html, body {
     white-space: normal;
 }
 #draw-bar-hint { margin-right: 4px; }
-#draw-bar .btn { padding: 3px 12px; vertical-align: middle; }
+#draw-bar .btn { padding: 4px 8px; vertical-align: middle; }
+/* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
+#draw-bar .ico {
+    display: block;
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
 /* 回退按钮：没有可撤销的标注时置灰 */
 #draw-bar .btn:disabled { opacity: 0.45; cursor: default; }
 #draw-bar .btn:disabled:hover { background: #f5f5f5; }
-/* 设置按钮展开中：高亮表示面板已打开 */
-#draw-set.on { background: #e8a200; border-color: #d29100; color: #fff; }
+/* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
+#draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#draw-bar .btn.on:hover { background: #e8a200; }
 /* 设置面板：挂在操作条下方，颜色 / 粗细 / 字号逐行排列（block，不用 flex） */
 #draw-set-panel {
     position: absolute;

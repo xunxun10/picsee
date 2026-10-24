@@ -659,6 +659,20 @@ async function HandleInvoke(msg) {
             }
             case 'fit-window':
                 return await FitWindowToImage(msg.path)
+            case 'pick-save-path': {
+                // 只弹保存对话框并返回路径，不编码：渲染端按扩展名决定存 PNG（无损）还是 JPEG，
+                // 避免一律 PNG 让照片体积膨胀近十倍。默认格式由 defaultPath 的扩展名决定。
+                const png = { name: 'PNG 图片（无损）', extensions: ['png'] }
+                const jpg = { name: 'JPEG 图片', extensions: ['jpg', 'jpeg'] }
+                const filters = msg.filterExt === 'jpg' ? [jpg, png] : [png, jpg]
+                filters.push({ name: '所有图片', extensions: ['png', 'jpg', 'jpeg'] })
+                const { canceled, filePath } = await dialog.showSaveDialog(G_MAIN_WINDOW, {
+                    title: '保存图片',
+                    defaultPath: msg.defaultPath || 'image.png',
+                    filters,
+                })
+                return { canceled, filePath: filePath || '' }
+            }
             case 'app-dir':
                 return __dirname
             case 'file-size': {
@@ -728,13 +742,19 @@ async function HandleWebMsg(msg) {
             break
         }
         case 'save-image': {
-            // msg: { defaultName, filterExt, dataUrl } canvas dataURL -> 文件
-            const { canceled, filePath } = await dialog.showSaveDialog(G_MAIN_WINDOW, {
-                title: '保存图片',
-                defaultPath: msg.defaultPath || msg.defaultName || 'image.png',
-                filters: [{ name: '图片', extensions: [msg.filterExt || 'png'] }],
-            })
-            if (canceled || !filePath || !msg.dataUrl) break
+            // msg: { path?, defaultName, filterExt, dataUrl } canvas dataURL -> 文件
+            // 带 path 时直接写入（配合 pick-save-path 两段式保存），不再弹对话框
+            let filePath = msg.path || ''
+            if (!filePath) {
+                const r = await dialog.showSaveDialog(G_MAIN_WINDOW, {
+                    title: '保存图片',
+                    defaultPath: msg.defaultPath || msg.defaultName || 'image.png',
+                    filters: [{ name: '图片', extensions: [msg.filterExt || 'png'] }],
+                })
+                if (r.canceled) break
+                filePath = r.filePath || ''
+            }
+            if (!filePath || !msg.dataUrl) break
             try {
                 const b64 = msg.dataUrl.split(',')[1]
                 const buf = Buffer.from(b64, 'base64')

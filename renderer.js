@@ -1020,6 +1020,8 @@
     // ============ 保存画面 ============
     // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
+    // 保存时若要给用户额外说明（如透明画面被改存为 PNG），在此暂存并在保存完成后提示
+    let pendingSaveNote = ''
     // 默认文件名用当前日期时间（如 20260912_153045.png），避免固定名称反复覆盖
     function shotName() {
         const d = new Date()
@@ -1027,11 +1029,51 @@
         return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' +
             p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png'
     }
+    // 保存格式：默认沿用原图（照片 / RAW 仍存 jpg，体积正常），PNG 保持无损；
+    // 其余格式（GIF / BMP 等）默认 PNG，避免把动图或未知格式伪装成静态 jpg
+    function defaultSaveExt(file) {
+        const e = file ? getExt(file) : ''
+        return (e === 'jpg' || e === 'jpeg' || isRaw(file)) ? 'jpg' : 'png'
+    }
+    // 画面里是否有透明像素：JPEG 不支持透明（透明区域会变黑），只能存 PNG。
+    // 照片等本身不透明的格式直接跳过全图像素扫描，避免保存大图时白等。
+    function canvasHasAlpha(c) {
+        const e = currentFile() ? getExt(currentFile()) : ''
+        if (e !== 'png' && e !== 'webp' && e !== 'gif' && e !== 'avif' && e !== 'ico') return false
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+        for (let i = 3; i < d.length; i += 4) if (d[i] < 255) return true
+        return false
+    }
+    // 两段式保存：先选路径，再按扩展名编码。扩展名 .png 无损、.jpg/.jpeg 有损（质量见
+    // JPG_REENCODE_Q），避免像以前那样一律存 PNG 让照片体积膨胀近十倍。
     async function saveScreen() {
         if (!State.hasImage && !hasAnyImage()) { info('没有可保存的画面'); return }
+        const defExt = defaultSaveExt(currentFile())
+        const base = currentFile() ? fileBase(currentFile()).replace(/\.[^.]*$/, '') : shotName().replace(/\.png$/, '')
+        const picked = await API.Invoke({ type: 'pick-save-path', defaultPath: base + '.' + defExt, filterExt: defExt })
+        if (!picked || picked.canceled || !picked.filePath) return
         const c = await composeView()
+        pendingSaveNote = ''
+        let outPath = picked.filePath
+        let ext = getExt(outPath)
+        // 用户没写扩展名时按默认格式补上，避免存出无扩展名的文件
+        if (ext !== 'png' && ext !== 'jpg' && ext !== 'jpeg') {
+            outPath += '.' + defExt
+            ext = defExt
+        }
+        let dataUrl
+        if ((ext === 'jpg' || ext === 'jpeg') && canvasHasAlpha(c)) {
+            // 带透明区域：改存 PNG 并同步改文件名，否则透明处会变成黑色
+            outPath = outPath.replace(/\.(jpe?g)$/i, '.png')
+            dataUrl = c.toDataURL('image/png')
+            pendingSaveNote = '画面含透明区域，已改存为 PNG'
+        } else if (ext === 'jpg' || ext === 'jpeg') {
+            dataUrl = c.toDataURL('image/jpeg', JPG_REENCODE_Q)
+        } else {
+            dataUrl = c.toDataURL('image/png')
+        }
         pendingAfterSave = 'open'
-        API.CallSys({ type: 'save-image', defaultPath: (currentFile() ? fileBase(currentFile()).replace(/\.[^.]*$/, '') + '.png' : shotName()), filterExt: 'png', dataUrl: c.toDataURL('image/png') })
+        API.CallSys({ type: 'save-image', path: outPath, dataUrl })
     }
     function continueSave(dataUrl, after) {
         pendingAfterSave = after || null
@@ -1040,6 +1082,10 @@
     function afterSaved(p) {
         const act = pendingAfterSave
         pendingAfterSave = null
+        if (pendingSaveNote && p) {
+            info('已保存（' + pendingSaveNote + '）: ' + p)
+            pendingSaveNote = ''
+        }
         if (!act || !p) return
         if (act.indexOf('clip') >= 0) API.Invoke({ type: 'clipboard-put-files', files: [p] })
         if (act.indexOf('open') >= 0) API.Invoke({ type: 'open-external', path: p })
