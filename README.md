@@ -6,30 +6,33 @@
 
 对操作体验进行了特别优化，特别是大图、长图的使用体验。
 
-![PicSee 界面预览](res/desc.jpg)
+![1.00](res/desc.jpg)
 
 ## 功能特性
 
-- **四种浏览模式**（右键菜单或状态栏切换，`Alt+B/N/M/X`）
-  - 相框模式：等比完整显示
-  - 原图模式：按照原图大小进行展示，可拖动、缩放、平移
-  - 漫画模式：多图纵向连排，滚轮/方向键整屏翻页
-  - 筛选模式：两张图并排对比，单击同步放大进行比对
-- **浏览操作**：`←`/`→` 翻页、`Ctrl+滚轮`或工具栏缩放
-- **旋转**：左旋/右旋（`Ctrl+←`/`Ctrl+→`），支持旋转后保存
-- **多格式浏览**：常规图片 bmp、png、jpg/jfif、gif、webp、avif、svg、ico、tiff，RAW 见下
-- **RAW 支持**：支持CR2等图片预览
-- **标注与截屏**：支持标记、截屏
-- **文件操作**：删除、复制、移动、打开所在文件夹
-- **格式与压缩**：格式转换（JPG/BMP/PNG/GIF/TIFF/WebP），支持单张 / 整个文件夹压缩
-- **其他**：GIF 播放/暂停、全屏
+**浏览模式**（右键菜单或状态栏切换，`Alt+B/N/M/X`）
+
+| 模式 | 说明                         |
+| -- | -------------------------- |
+| 相框 | 等比完整显示                     |
+| 原图 | 按原图大小、以点击位置为中心展示，可拖动、缩放、平移 |
+| 漫画 | 多图纵向连排，滚轮 / 方向键翻滚，适合看长图    |
+| 筛选 | 两图并排对比，单击同步放大进行比对筛选        |
+
+**浏览操作**：滚轮或 `←` / `→` 翻页 · `Ctrl+滚轮` 或工具栏缩放 · GIF 播放/暂停 · 全屏
+
+**旋转与标注**：左旋/右旋（`Ctrl+←` / `Ctrl+→`）并支持旋转后保存 · 标记 · 截屏
+
+**格式与压缩**：bmp、png、jpg/jfif、gif、webp、avif、svg、ico、tiff 多格式浏览 · CR2 等 RAW 预览 · 格式转换（JPG/BMP/PNG/GIF/TIFF/WebP） · 单张或整个文件夹批量压缩 · 图标生成（圆形 / 圆角正方形，原图上拖动遮罩取景，四周透明，输出 PNG 与 ICO）
+
+**文件管理**：删除、复制、移动、打开所在文件夹
 
 ## 支持的图片格式
 
-| 类别  | 格式                              |
-| --- | ------------------------------- |
+| 类别  | 格式                                                   |
+| --- | ---------------------------------------------------- |
 | 常规  | bmp、png、jpg、jpeg、jfif、gif、webp、avif、svg、ico、tiff、tif |
-| RAW | crw、cr2、nef、raf、arw、rw2、dng、orf |
+| RAW | crw、cr2、nef、raf、arw、rw2、dng、orf                      |
 
 ## 快捷键
 
@@ -56,10 +59,10 @@ npm start           # 本地运行（已内联 build:native，直接跑也可以
 
 `build:native` 的编译前置条件：
 
-| 平台          | 前置条件                                                  |
-| ----------- | ----------------------------------------------------- |
-| Windows x64 | Visual Studio Build Tools 2022（含“使用 C++ 的桌面开发”工作负载）+ Python 3 |
-| Linux x86_64 / ARM64 | `build-essential`（gcc/g++、make）+ Python 3 |
+| 平台                   | 前置条件                                                          |
+| -------------------- | ------------------------------------------------------------- |
+| Windows x64          | Visual Studio Build Tools 2022（含“使用 C++ 的桌面开发”工作负载）+ Python 3 |
+| Linux x86_64 / ARM64 | `build-essential`（gcc/g++、make）+ Python 3                     |
 
 RAW 解码插件的源码全部内置在仓库 `native/deps/` 下（LibRaw / zlib / libjpeg-turbo），
 编译过程不联网、不下载预编译二进制。若插件缺失或编译失败，应用仍可运行，
@@ -88,7 +91,7 @@ picsee/
 ├── renderer.js                # 渲染进程：模式渲染、交互、菜单、快捷键
 ├── index.html                 # 主界面
 ├── styles.css                 # 样式
-├── util/                      # EXIF 解析、RAW 线程池/旋转、JPEG 重编码、插件加载
+├── util/                      # EXIF 解析、RAW 线程池/旋转、JPEG 重编码、图标生成、插件加载
 ├── rawcache-worker.js         # RAW 解码 worker
 ├── native/                    # RAW 解码 N-API 插件
 │   ├── binding.gyp            # node-gyp 构建脚本
@@ -102,22 +105,22 @@ picsee/
 
 ## 依赖组件
 
-| 组件                                                       | 版本     | 用途                                              |
-| -------------------------------------------------------- | ------ | ----------------------------------------------- |
-| [Electron](https://www.electronjs.org/)                  | 22.x   | 跨平台桌面运行时                                        |
-| [LibRaw](https://www.libraw.org/)                        | 0.22.2 | RAW 解码（源码内置于 `native/deps/LibRaw`，经自研 N-API 插件调用） |
-| [libjpeg-turbo](https://libjpeg-turbo.org/)              | 3.2.0  | LibRaw 解 JPEG 有损压缩 RAW（源码内置于 `native/deps/libjpeg-turbo`） |
-| [zlib](https://zlib.net/)                                | 1.3.1  | LibRaw 解 deflate 压缩 DNG（源码内置于 `native/deps/zlib`） |
-| [sharp](https://sharp.pixelplumbing.com/)                | 0.32.6 | RAW 缓存 JPG 的缩放与编码                                |
+| 组件                                          | 版本     | 用途                                                        |
+| ------------------------------------------- | ------ | --------------------------------------------------------- |
+| [Electron](https://www.electronjs.org/)     | 22.x   | 跨平台桌面运行时                                                  |
+| [LibRaw](https://www.libraw.org/)           | 0.22.2 | RAW 解码（源码内置于 `native/deps/LibRaw`，经自研 N-API 插件调用）         |
+| [libjpeg-turbo](https://libjpeg-turbo.org/) | 3.2.0  | LibRaw 解 JPEG 有损压缩 RAW（源码内置于 `native/deps/libjpeg-turbo`） |
+| [zlib](https://zlib.net/)                   | 1.3.1  | LibRaw 解 deflate 压缩 DNG（源码内置于 `native/deps/zlib`）         |
+| [sharp](https://sharp.pixelplumbing.com/)   | 0.32.6 | RAW 缓存 JPG 的缩放与编码                                         |
 
 ## 第三方许可
 
-| 组件            | 许可协议                                                                      |
-| ------------- | ------------------------------------------------------------------------- |
-| LibRaw        | LGPL-2.1 或 CDDL-1.0 二选一（本项目采用 CDDL-1.0，以允许静态链接，源码随仓库提供）                  |
-| libjpeg-turbo | IJG / BSD-3-Clause / zlib（详见 `native/deps/libjpeg-turbo/LICENSE.md`）       |
-| zlib          | zlib License（详见 `native/deps/zlib/LICENSE`）                               |
-| sharp         | Apache-2.0                                                                |
+| 组件            | 许可协议                                                                 |
+| ------------- | -------------------------------------------------------------------- |
+| LibRaw        | LGPL-2.1 或 CDDL-1.0 二选一（本项目采用 CDDL-1.0，以允许静态链接，源码随仓库提供）              |
+| libjpeg-turbo | IJG / BSD-3-Clause / zlib（详见 `native/deps/libjpeg-turbo/LICENSE.md`） |
+| zlib          | zlib License（详见 `native/deps/zlib/LICENSE`）                          |
+| sharp         | Apache-2.0                                                           |
 
 ## 许可证
 

@@ -401,6 +401,88 @@ body.fullscreen #viewport { bottom: 0; }
 #dlg-help .modal-box { width: 760px; max-width: 88vw; }
 /* 格式转换对话框：6 个格式选项 + 提示行，加宽避免换行拥挤 */
 #dlg-changetype .modal-box { width: 420px; max-width: 88vw; }
+
+/* 图标生成对话框 */
+#dlg-icon .modal-box { width: 420px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+.icon-row { margin-bottom: 8px; line-height: 24px; font-size: 13px; }
+.icon-row > label:first-child:not(.icon-opt) { display: inline-block; width: 76px; }
+.icon-row.disabled > label:first-child, .icon-row.disabled .icon-hint { color: #bbb; }
+.icon-hint { margin-left: 8px; font-size: 12px; color: #999; }
+.icon-quick { margin: 0 0 8px 76px; font-size: 12px; color: #777; }
+.icon-quick-label { margin-right: 2px; }
+.icon-quick-opt {
+    display: inline-block;
+    padding: 0 7px;
+    margin-right: 5px;
+    line-height: 20px;
+    border: 1px solid #ddd;
+    border-radius: 3px;
+    color: #777;
+    cursor: pointer;
+}
+.icon-quick-opt:hover { color: #d29100; border-color: #e8c37a; }
+.icon-quick-opt.on { color: #fff; background: #e8a200; border-color: #d29100; }
+.icon-preview-wrap { margin-top: 10px; text-align: center; }
+#icon-preview {
+    display: block;
+    width: 128px;
+    height: 128px;
+    margin: 0 auto;
+    border: 1px solid #ddd;
+    /* 棋盘格底纹：canvas 的透明区域直接透出，便于确认四周是否透明 */
+    background: repeating-conic-gradient(#eaeaea 0% 25%, #fff 0% 50%) 50% / 16px 16px;
+}
+.icon-preview-tip { margin-top: 4px; font-size: 12px; color: #999; }
+
+/* 图标取景遮罩：全窗口覆盖，形状内透明、形状外压暗；遮罩块可拖动 */
+#icon-mask-layer {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 190;
+}
+#icon-mask {
+    position: absolute;
+    box-sizing: border-box;
+    /* 白框用内阴影画（不占布局），否则 absolute 子元素的百分比会按 padding box 计算而整体内缩 2px */
+    box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.9), 0 0 0 9999px rgba(0, 0, 0, 0.45);
+    cursor: grab;
+    touch-action: none;
+}
+#icon-mask.dragging { cursor: grabbing; }
+/* 四角缩放手柄：圆形的落在 45° 圆周上，方形落在四角（位置由脚本按形状设定） */
+#icon-mask .icon-mask-h {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    margin: -6px 0 0 -6px;
+    box-sizing: border-box;
+    border: 2px solid rgba(0, 0, 0, 0.55);
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 3px rgba(0, 0, 0, 0.5);
+    touch-action: none;
+}
+#icon-mask .icon-mask-h[data-corner="nw"],
+#icon-mask .icon-mask-h[data-corner="se"] { cursor: nwse-resize; }
+#icon-mask .icon-mask-h[data-corner="ne"],
+#icon-mask .icon-mask-h[data-corner="sw"] { cursor: nesw-resize; }
+#icon-mask-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 48px;
+    transform: translateX(-50%);
+    padding: 7px 12px;
+    background: rgba(0, 0, 0, 0.75);
+    border-radius: 6px;
+    color: #eee;
+    font-size: 13px;
+    white-space: nowrap;
+}
+#icon-mask-hint { margin-right: 6px; }
+#icon-mask-bar .btn { padding: 3px 14px; margin-left: 8px; }
 .help-body { max-height: 60vh; overflow-y: auto; line-height: 1.8; }
 .help-body p { margin: 0 0 6px; }
 .help-body b { color: #333; }

@@ -1923,6 +1923,45 @@
         }
     }
 
+    // ============ 图标生成 ============
+    // 具体实现见 util/icon-gen.js（弹窗、取景遮罩、形状裁剪、ICO 组装与参数记忆都在该模块内），
+    // 这里只负责提供当前图片与取景所需的布局信息。
+    function showIconDlg() {
+        const file = currentFile()
+        if (!file) { info('请先打开图片'); return }
+        // 取景遮罩需要单图布局：漫画/筛选模式下先切回相框模式（setMode 内同步 render）
+        if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') setMode('NOT_OVERFLOW')
+        IconGen.open({
+            file,
+            src: srcUrl(file),
+            info,
+            log: pushAppLog,
+            invoke: (msg) => API.Invoke(msg),
+            getView: iconViewInfo,
+        })
+    }
+
+    // 图标取景遮罩用的布局：显示尺寸、显示中心（视口坐标）与旋转步数。
+    // 与 drawSingle 用同一套计算（singleCenter），保证遮罩与图片位置严丝合缝。
+    function iconViewInfo() {
+        if (!State.hasImage || !natW || !natH) return null
+        if (State.mode !== 'NORMAL' && State.mode !== 'NOT_OVERFLOW') return null
+        const f = State.curTimes || 0
+        const w = natW * f
+        const h = natH * f
+        if (!w || !h) return null
+        const c = singleCenter(w, h)
+        return {
+            natW,
+            natH,
+            dispW: w,
+            dispH: h,
+            centerX: c.x,
+            centerY: c.y,
+            angle: fmtAngle(State.curAngle),
+        }
+    }
+
     // ============ 截屏 ============
     // 取屏由主进程注册的 setDisplayMediaRequestHandler 提供（Electron 未内置 getDisplayMedia 的默认实现，
     // 不注册处理器会直接抛 NotSupportedError）。流程与原 OnCutScreenSwitch 一致：
@@ -2671,6 +2710,7 @@
             case 'compresswx': compressionWx(true); break
             case 'compresswxall': compressionWx(false); break
             case 'saverot': saveRotal(); break
+            case 'makeicon': showIconDlg(); break
             case 'screenshot': doScreenshot(); break
             case 'cancut': exitScreenshot(); break
             case 'gifswitch': toggleGif(); break

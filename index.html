@@ -36,6 +36,22 @@
     <div id="sel-hint">拖动鼠标选择区域；右键 / Enter 剪切保存；Esc 取消</div>
   </div>
 
+  <!-- 图标取景遮罩：弹窗确定后覆盖到图片上，拖动形状选择要生成的内容 -->
+  <div id="icon-mask-layer" class="hidden">
+    <div id="icon-mask">
+      <i class="icon-mask-h" data-corner="nw"></i>
+      <i class="icon-mask-h" data-corner="ne"></i>
+      <i class="icon-mask-h" data-corner="se"></i>
+      <i class="icon-mask-h" data-corner="sw"></i>
+    </div>
+    <div id="icon-mask-bar">
+      <span id="icon-mask-size"></span>
+      <span id="icon-mask-hint">拖动遮罩移动取景，拖四角缩放；Enter 生成，Esc 取消</span>
+      <button class="btn primary" id="icon-mask-ok">生成</button>
+      <button class="btn" id="icon-mask-cancel">取消</button>
+    </div>
+  </div>
+
   <!-- 底部操作工具栏 -->
   <div id="toolbar">
     <div class="tb-btn" data-act="pre" title="后退"><img src="res/icos/left.png"><span>后退</span></div>
@@ -74,6 +90,7 @@
         <div class="cm-item" data-cmd="cleandraw">清除标注</div>
         <div class="cm-item" data-cmd="savescreen">保存画面为图片</div>
         <div class="cm-item" data-cmd="saverot">旋转后保存</div>
+        <div class="cm-item" data-cmd="makeicon">生成图标</div>
       </div>
     </div>
     <div class="cm-item cm-parent">文件操作<span class="cm-arrow">&gt;</span>
@@ -168,6 +185,55 @@
     </div>
   </div>
 
+  <!-- 图标生成对话框：以当前图片为素材，生成四周透明的 PNG / ICO 图标 -->
+  <div id="dlg-icon" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-title">生成图标</div>
+      <div class="modal-body">
+        <div class="icon-row">
+          <label for="icon-size">尺寸(px)：</label>
+          <input type="number" id="icon-size" value="256" min="16" max="256" step="1">
+        </div>
+        <div class="icon-quick" id="icon-quick">
+          <span class="icon-quick-label">常用：</span>
+          <span class="icon-quick-opt" data-s="16">16</span>
+          <span class="icon-quick-opt" data-s="32">32</span>
+          <span class="icon-quick-opt" data-s="48">48</span>
+          <span class="icon-quick-opt" data-s="64">64</span>
+          <span class="icon-quick-opt" data-s="128">128</span>
+          <span class="icon-quick-opt" data-s="256">256</span>
+        </div>
+        <div class="icon-row">
+          <label for="icon-margin">边距(px)：</label>
+          <input type="number" id="icon-margin" value="0" min="0" max="120" step="1">
+          <span class="icon-hint">形状外侧留空，即透明区域</span>
+        </div>
+        <div class="icon-row">
+          <label>内部形状：</label>
+          <label class="icon-opt"><input type="radio" name="icon-shape" value="circle" checked> 圆形</label>
+          <label class="icon-opt"><input type="radio" name="icon-shape" value="square"> 圆角正方形</label>
+        </div>
+        <div class="icon-row disabled" id="icon-radius-row">
+          <label for="icon-radius">圆角(px)：</label>
+          <input type="number" id="icon-radius" value="48" min="0" max="128" step="1" disabled>
+          <span class="icon-hint">0 为直角</span>
+        </div>
+        <div class="icon-row">
+          <label class="icon-opt"><input type="checkbox" id="icon-out-png" checked> 同时输出同尺寸 PNG（Linux 图标）</label>
+        </div>
+        <div class="icon-preview-wrap">
+          <canvas id="icon-preview" width="128" height="128"></canvas>
+          <div class="icon-preview-tip">效果预览（棋盘格为透明区域）</div>
+        </div>
+        <div class="ct-tip" id="icon-tip"></div>
+      </div>
+      <div class="modal-btns">
+        <button class="btn primary" id="icon-ok">确定</button>
+        <button class="btn" id="icon-cancel">取消</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 转换中提示（冻结界面，防止转换期间重复操作） -->
   <div id="dlg-busy" class="modal hidden">
     <div class="modal-box busy-box">
@@ -229,7 +295,8 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">其他</div>
-          <p>右键菜单可打开所在文件夹、全屏、GIF 播放/暂停；支持拖放图片到窗口打开</p>
+          <p><b>其他</b>：右键菜单可打开所在文件夹、全屏、GIF 播放/暂停；支持拖放图片到窗口打开</p>
+          <p><b>图标生成</b>：右键菜单「图片处理 → 生成图标」，按需填写尺寸（16~256）、边距与内部形状（圆形 / 圆角正方形），确定后原图上会出现同形状的取景遮罩，拖动遮罩选择内容、拖四角调整取景大小，选好后按 <kbd>Enter</kbd>（或点「生成」）输出，四周自动透明；结果在图片所在目录的 iconed 子文件夹，生成 ICO（内嵌 PNG，Windows）并可同时输出同名 PNG（Linux）。参数会被记住，下次打开自动沿用</p>
         </div>
       </div>
       <div class="modal-btns">
@@ -279,6 +346,7 @@
   </div>
 
   <script src="util/jpeg-encode.js"></script>
+  <script src="util/icon-gen.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>
