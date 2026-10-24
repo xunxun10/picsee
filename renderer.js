@@ -224,6 +224,8 @@
         }
         // GIF 自绘画布跟随同一套几何（缩放/旋转）
         gifSyncGeom()
+        // 水印画布同样跟随图片几何，并重绘水印
+        Watermark.sync()
     }
 
     function showFocusBorder(cx, cy, w, h, angle) {
@@ -277,6 +279,8 @@
 
     // 无图片（或未选择图片）时显示默认索引图：按视口等比缩放贴合，避免四周留白过大
     function showPlaceholder() {
+        // 没有可操作的图片时退出水印模式，避免画布停留在占位图上
+        if (Watermark.isActive()) Watermark.exit()
         chooseStage.style.display = 'none'
         cartoonStage.style.display = 'none'
         focusBorders.classList.add('hidden')
@@ -1017,6 +1021,17 @@
     // 标注画布与视口等大，尺寸变化时交给模块重设（各重绘点仍按这个名字调用）
     const resizeAnnot = () => Draw.resize()
 
+    // ============ 添加水印 ============
+    // 具体实现见 render/watermark.js（操作条、文字/日期/位置/不透明度/颜色、拖动定位、
+    // 参数记忆与保存都在该模块内），这里只注入宿主回调。
+    Watermark.init({
+        info,
+        invoke: API.Invoke,
+        loadFull: loadFullImage,
+        currentFile,
+        normFromClient: imgNormFromClient,
+    })
+
     // ============ 保存画面 ============
     // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
@@ -1664,6 +1679,19 @@
         })
     }
 
+    // 保存类操作用的全尺寸图片：RAW 优先取全尺寸解码缓存（raw.cache/xx.CR2.full.jpg），
+    // 失败时回退半尺寸显示缓存；其它格式原样加载。水印等处理用它避免输出被缩小。
+    async function loadFullImage(file) {
+        let p = file
+        if (isRaw(file)) {
+            try {
+                const full = await API.Invoke({ type: 'raw-full-path', path: file })
+                if (full) p = full
+            } catch (e) { /* 回退显示缓存 */ }
+        }
+        return await loadImg(p)
+    }
+
     // 单张压缩：统一输出为 jpg 到目标目录
     async function compressOneFile(file, quality, outDir) {
         const base = fileBase(file).replace(/\.[^.]*$/, '')
@@ -2208,6 +2236,8 @@
         // 标记绘图只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
         // 否则标注坐标对应的是上一个视图，保存会与画面错位
         if ((m === 'CARTOON' || m === 'CHOOSE') && Draw.isActive()) Draw.reset()
+        // 水印画布贴在单张图片上，切到多图模式后同样没有意义
+        if ((m === 'CARTOON' || m === 'CHOOSE') && Watermark.isActive()) Watermark.exit()
         State.mode = m
         cartoonSyncScroll()
         State.chooseLarge = null
@@ -2472,6 +2502,9 @@
             e.preventDefault()
             return
         }
+        // 模态对话框打开时屏蔽视图快捷键：输入框里的方向键、文字键、Delete 等
+        // 都只作用于弹窗自身，不再翻页 / 平移 / 删除背后的图片
+        if (document.querySelector('.modal:not(.hidden)')) return
         // 菜单打开时忽略
         if (!ctxmenu.classList.contains('hidden') || !modemenu.classList.contains('hidden')) {
             if (e.key === 'Escape') { hideCtxMenu(); hideModeMenu() }
@@ -2517,6 +2550,8 @@
         img.style.left = (c.x - w / 2) + 'px'
         img.style.top = (c.y - h / 2) + 'px'
         gifSyncGeom()
+        // 原图模式下方向键平移同样要带动水印画布，否则水印会留在原位
+        Watermark.sync()
     }
 
     // 鼠标滚轮
@@ -2549,17 +2584,19 @@
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (Draw.isActive()) return
+        if (Draw.isActive() || Watermark.isActive()) return
+        // 操作条上的拖动（如不透明度滑块）不能带动图片平移
+        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar')) return
         if (State.mode === 'NORMAL' && !ctxmenu.classList.contains('hidden') === false) {
             dragStart = { x: e.clientX, y: e.clientY }
         }
     })
     document.addEventListener('mousemove', (e) => {
-        if (State.mode === 'CARTOON' && e.buttons === 1 && !Draw.isActive()) {
+        if (State.mode === 'CARTOON' && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive()) {
             applyPanDrag(e)
             return
         }
-        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive()) {
+        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
@@ -2723,7 +2760,16 @@
             case 'drawline':
                 // 标记绘图针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('标记绘图仅支持相框模式 / 原图模式'); break }
+                if (Watermark.isActive()) Watermark.exit()
                 Draw.toggle(); break
+            case 'watermark': {
+                // 水印同样只针对单张图片
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('添加水印仅支持相框模式 / 原图模式'); break }
+                if (!currentFile()) { info('请先打开一张图片'); break }
+                if (Draw.isActive()) Draw.reset()
+                Watermark.toggle()
+                break
+            }
             case 'changetype': showChangeTypeDlg(); break
             case 'compression': showCompressionDlg(true); break
             case 'compressall': showCompressionDlg(false); break

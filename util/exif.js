@@ -527,4 +527,31 @@ function embedExifApp1(bytes, app1) {
     return out
 }
 
-module.exports = { ReadExifInfo, buildExifText, orientationAngle, RawExifOrientation: rawExifOrientation, buildRawExifApp1, embedExifApp1 }
+// ============ EXIF 拍摄日期 ============
+// 这里只负责把 EXIF 里的原始日期字符串取出来（形如 "2023:06:15 14:30:25"）。
+// 日期校验、格式化、文件名解析与文件修改时间回退都放在 util/image-date.js，
+// 避免把文件系统逻辑混进 EXIF 解析里。
+
+// 读取图片的 EXIF 拍摄日期原文；读不到（非 JPG/RAW、无 EXIF、解析失败）返回空字符串。
+// RAW 用自研 LibRaw 插件读时间戳（与 readRawExif 同一套逻辑）。
+async function ReadExifDate(fp) {
+    try {
+        const ext = pathExt(fp)
+        if (ext === 'jpg' || ext === 'jpeg') {
+            const e = parseJpegExif(fs.readFileSync(fp))
+            return e.DateTimeOriginal || e.DateTime || ''
+        }
+        if (RAW_EXT.includes(ext)) {
+            const e = await readRawExif(fp)
+            return e.DateTime || ''
+        }
+        return ''
+    } catch (e) {
+        return ''
+    }
+}
+
+module.exports = {
+    ReadExifInfo, ReadExifDate, buildExifText, orientationAngle,
+    RawExifOrientation: rawExifOrientation, buildRawExifApp1, embedExifApp1,
+}

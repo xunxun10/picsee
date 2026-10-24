@@ -3,6 +3,7 @@ const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, shell, nativeImage
 const fs = require('fs')
 const path = require('path')
 const Exif = require('./util/exif')
+const ImageDate = require('./util/image-date')
 const JpegEncode = require('./util/jpeg-encode')
 const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
@@ -608,6 +609,9 @@ async function HandleInvoke(msg) {
                 return await OpenExternal(msg.path)
             case 'exif-info':
                 return Exif.ReadExifInfo(msg.path)
+            case 'image-date':
+                // 水印日期：EXIF → 文件名 → 文件修改时间，返回 { ok, date, source, guessed }
+                return await ImageDate.ReadImageDate(msg.path)
             case 'jpeg-source': {
                 // 供渲染进程的内置编码器复用原图参数：量化表(DQT)、霍夫曼表(DHT)、
                 // 分量与采样因子、以及 APPn 段（EXIF/ICC 等原样搬过去）

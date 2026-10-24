@@ -57,6 +57,14 @@ html, body {
     /* 默认让出指针事件，仅在开启标记绘图时由脚本打开，避免遮挡其它模式交互 */
     pointer-events: none;
 }
+/* 水印画布：几何由脚本复制 #img-single（含缩放 / 旋转），在水印模式下接收拖动 */
+#wm-canvas {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 2;
+    pointer-events: none;
+    display: none;
+}
 
 /* 漫画模式 */
 .cartoon-img {
@@ -186,9 +194,12 @@ html, body {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+/* 水印操作条较宽且居中，提示信息挪到操作条下方（操作条最窄时约 62px 高，76px 可避开），
+   避免遮住文字 / 位置 / 不透明度等控件 */
+#viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
 
-/* 标记绘图操作条：进入标记绘图后显示，提供清除标注与保存画面（原为两个右键菜单项） */
-#draw-bar {
+/* 标记绘图 / 添加水印操作条：进入对应模式后显示（两者共用一套外观，只显示其中一个） */
+#draw-bar, #wm-bar {
     position: absolute;
     top: 10px;
     left: 10px;
@@ -203,10 +214,10 @@ html, body {
     /* 窗口较窄时允许换行（不用 flex，inline-block 自然回流） */
     white-space: normal;
 }
-#draw-bar-hint { margin-right: 4px; }
-#draw-bar .btn { padding: 4px 8px; vertical-align: middle; }
+#draw-bar-hint, #wm-bar-hint { margin-right: 4px; }
+#draw-bar .btn, #wm-bar .btn { padding: 4px 8px; vertical-align: middle; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico {
+#draw-bar .ico, #wm-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -520,6 +531,70 @@ body.fullscreen #viewport { bottom: 0; }
     background: repeating-conic-gradient(#eaeaea 0% 25%, #fff 0% 50%) 50% / 16px 16px;
 }
 .icon-preview-tip { margin-top: 4px; font-size: 12px; color: #999; }
+
+/* 添加水印操作条：文字 / 日期 / 位置 / 不透明度 / 颜色 + 保存 / 退出（深色条，参数直接调） */
+#wm-bar { padding-right: 6px; }
+#wm-bar-hint { margin-right: 8px; }
+#wm-text {
+    width: 170px;
+    height: 24px;
+    margin-right: 8px;
+    padding: 0 6px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#wm-bar .wm-opt {
+    display: inline-block;
+    margin-right: 4px;
+    color: #ddd;
+    font-size: 12px;
+    vertical-align: middle;
+    cursor: pointer;
+}
+#wm-bar .wm-note {
+    display: inline-block;
+    margin-right: 8px;
+    font-size: 12px;
+    color: #bbb;
+    vertical-align: middle;
+}
+#wm-bar .wm-note.guess { color: #f0b34a; }
+#wm-bar .wm-field {
+    display: inline-block;
+    margin-right: 8px;
+    color: #ccc;
+    font-size: 12px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#wm-position {
+    height: 24px;
+    margin-left: 4px;
+    padding: 0 2px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#wm-opacity { width: 88px; margin: 0 4px; vertical-align: middle; }
+#wm-opacity-val { display: inline-block; width: 34px; font-size: 12px; color: #ddd; }
+#wm-bar input[type="color"] {
+    width: 30px;
+    height: 22px;
+    margin-left: 4px;
+    padding: 0;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: none;
+    vertical-align: middle;
+    cursor: pointer;
+}
 
 /* 图标取景遮罩：全窗口覆盖，形状内透明、形状外压暗；遮罩块可拖动 */
 #icon-mask-layer {
