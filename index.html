@@ -55,6 +55,10 @@
       <symbol id="ico-exit" viewBox="0 0 24 24">
         <line x1="6.5" y1="6.5" x2="17.5" y2="17.5" /><line x1="17.5" y1="6.5" x2="6.5" y2="17.5" />
       </symbol>
+      <!-- AI 填充：图标内直接写 AI 字样，用作启停开关（fill / stroke 需内联指定，use 的阴影内容不受外部选择器影响） -->
+      <symbol id="ico-ai" viewBox="0 0 24 24">
+        <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="16" font-weight="700" font-family="Segoe UI, Arial, Helvetica, sans-serif" fill="currentColor" stroke="none">AI</text>
+      </symbol>
     </svg>
     <!-- 标记绘图操作条：进入标记绘图后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
     <div id="draw-bar" class="hidden">
@@ -96,7 +100,7 @@
     </div>
     <!-- 内容识别填充操作条：移除 / 参考笔刷涂抹后应用；结果先预览在画面上，点保存才写入 inpainted 文件夹 -->
     <div id="inpaint-bar" class="hidden">
-      <span id="inpaint-bar-hint">内容识别填充</span>
+      <span id="inpaint-bar-hint">内容填充</span>
       <span class="inpaint-modes" role="group" aria-label="笔刷模式">
         <button class="btn inpaint-mode active" id="inpaint-mode-mask" aria-pressed="true" title="涂抹要移除的区域（红色）">移除</button>
         <button class="btn inpaint-mode" id="inpaint-mode-source" aria-pressed="false" title="涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样">参考</button>
@@ -110,12 +114,24 @@
           <option value="high">高质量</option>
         </select>
       </label>
+      <button class="btn" id="inpaint-ai" aria-pressed="false" title="AI 填充：已关闭，点击启用（需先在「AI 设置」填写 API Key，按张计费）" aria-label="AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
+      <button class="btn" id="inpaint-ai-set" title="AI 填充设置：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
       <span id="inpaint-status">涂抹要移除的区域</span>
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
-      <button class="btn primary" id="inpaint-apply" title="应用内容识别填充（Enter）">应用</button>
+      <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
       <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="inpaint-exit" title="退出（丢弃遮罩与结果，原图不变）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
+      <!-- AI 提示词：仅在勾选 AI 填充后显示；内容保存在本机，点「默认」恢复默认语句 -->
+      <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
+        <label for="inpaint-ai-prompt">AI 提示词</label>
+        <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词会保存在本机；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
+        <button class="btn inpaint-mini" id="inpaint-ai-reset" title="恢复默认提示词">默认</button>
+        <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
+        <span id="inpaint-ai-progress" class="inpaint-ai-progress hidden">
+          <i class="ai-progress-dot"></i><span id="inpaint-ai-progress-text">准备中…</span>
+        </span>
+      </div>
     </div>
   </div>
 
@@ -180,7 +196,7 @@
     <div class="cm-sep"></div>
     <div class="cm-item" data-cmd="drawline">标记绘图</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
-    <div class="cm-item" data-cmd="inpaint">内容识别填充</div>
+    <div class="cm-item" data-cmd="inpaint">内容填充</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -348,6 +364,72 @@
     </div>
   </div>
 
+  <!-- AI 填充设置：默认接阿里云百炼「通义万相 2.1」局部重绘，按量后付费 -->
+  <div id="dlg-ai" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-title">AI 填充设置</div>
+      <div class="modal-body ai-body">
+        <p class="ai-tip">使用阿里云百炼「通义万相 2.1」局部重绘（wanx2.1-imageedit）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按张后付费约 0.14 元/张，新用户通常有 500 张免费额度。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
+        <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在本机，点「默认」恢复。</p>
+        <label class="ai-row">百炼 API Host（通常以 /api/v1 结尾）
+          <input type="text" id="ai-endpoint" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/api/v1">
+        </label>
+        <label class="ai-row">百炼模型
+          <input type="text" id="ai-model" spellcheck="false" placeholder="wanx2.1-imageedit">
+        </label>
+        <label class="ai-row ai-row-check"><input type="checkbox" id="ai-full"> 上传整张图片（上下文更多，但更慢，且会完整上传原图）</label>
+        <label class="ai-row">API Key
+          <input type="password" id="ai-key" spellcheck="false" autocomplete="off" placeholder="sk-...">
+        </label>
+        <label class="ai-row ai-row-check"><input type="checkbox" id="ai-key-clear"> 清除已保存的 Key</label>
+        <p class="ai-note" id="ai-dlg-status"></p>
+        <p class="ai-note ai-count-line">
+          <span id="ai-count-info">本次打开后 AI 调用：成功 0 次 / 失败 0 次（关闭软件后清零）</span>
+          <button class="btn" id="ai-count-reset" title="把本次打开后的 AI 调用统计清零">清零</button>
+        </p>
+      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-help">帮助</button>
+        <button class="btn" id="ai-cancel">取消</button>
+        <button class="btn primary" id="ai-save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI 填充帮助：申请 / 接入步骤、收费与效果说明；从「AI 设置」里的帮助按钮打开 -->
+  <div id="dlg-ai-help" class="modal hidden">
+    <div class="modal-box ai-help-box">
+      <div class="modal-title">AI 填充帮助</div>
+      <div class="modal-body ai-help-body">
+        <p class="ai-help-sec">1. 申请与接入</p>
+        <ol>
+          <li>注册 / 登录阿里云，完成实名认证。</li>
+          <li>进入「大模型服务平台百炼」，地域选「华北2（北京）」，开通服务。</li>
+          <li>在 <a href="#" id="ai-help-key-link">百炼 API-KEY 页面</a> 创建 Key，复制以 <code>sk-</code> 开头的完整字符串。</li>
+          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充 → 点滑杆按钮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
+        </ol>
+        <p class="ai-help-sec">2. 收费情况</p>
+        <ul>
+          <li><code>wanx2.1-imageedit</code> 按成功生成的张数后付费，约 <b>0.14 元/张</b>，新用户通常有 <b>500 张免费额度</b>（有效期 90 天），以控制台实际价格为准。</li>
+          <li>每点一次「应用」消耗一张，任务失败通常不计费；操作条显示本次运行的调用次数和阶段耗时，成功 / 失败统计可在设置里查看并清零。</li>
+        </ul>
+        <p class="ai-help-sec">3. 效果与注意事项</p>
+        <ul>
+          <li>每次进入内容填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留。</li>
+          <li>启用后 AI 按钮高亮，操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「默认」可恢复，留空也使用默认语句。</li>
+          <li>默认只传遮罩附近的 ROI（外扩约 1 倍边长、最多 512px，长边压到 2048px 内）；背景复杂时可在设置勾选「上传整张图片」，但更慢且会完整上传原图。</li>
+          <li>上传前会先用本机 PatchMatch 粗填红色遮罩，避免模型参考残留物体；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。</li>
+          <li>API Key 只保存在应用数据目录的 <code>ai-inpaint.json</code>（优先系统加密，Linux 无密钥环时明文 0600），不写入 localStorage，可在设置勾选「清除已保存的 Key」删除。图片会上传至服务商，敏感图片请勿使用。</li>
+        </ul>
+      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-help-key">打开 API Key 页面</button>
+        <button class="btn" id="ai-help-console">打开百炼控制台</button>
+        <button class="btn primary" id="ai-help-close">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 帮助对话框 -->
   <div id="dlg-help" class="modal hidden">
     <div class="modal-box wide">
@@ -385,7 +467,8 @@
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
           <p><b>添加水印</b>：右键「添加水印」进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
-          <p><b>内容识别填充</b>：右键「内容识别填充」进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
+          <p><b>内容填充</b>：右键「内容填充」进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
+          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，旁边的滑杆按钮是 AI 设置。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
           <p><b>旋转后保存</b>：工具栏左旋 / 右旋或 <kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd>；「旋转后保存」（<kbd>Ctrl+S</kbd>）输出到 rotaled 文件夹。JPEG 会真实旋转像素并沿用原图量化表 / 霍夫曼表重编码，手机照片的 EXIF 朝向也会写入像素，成品不依赖 EXIF 即可正确显示</p>

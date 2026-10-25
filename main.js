@@ -10,6 +10,7 @@ const { IMG_QUALITY } = require('./util/constants')
 const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
 const { loadInpaintAddon } = require('./util/inpaint')
+const AiInpaint = require('./util/ai-inpaint')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
@@ -607,6 +608,15 @@ function createWindow() {
         }
     }
 
+    // 窗口图标：打包后 res/ 里的图标位于 app.asar 内，Windows 创建窗口时需要真实文件路径，
+    // 会把 asar 里的图标解压成 %TEMP%\{GUID}.tmp.ico（Electron 只在重启时清），每启动一次多一份。
+    // extraResources 已把 icon.ico / icon.png 复制到 resources/，打包后直接用真实路径。
+    // Windows 用多尺寸 .ico；Linux 用 .png（GTK 对 ICO 支持不稳定）。开发环境仍用 res/ 下的同名文件。
+    const WINDOW_ICON_FILE = process.platform === 'win32' ? 'icon.ico' : 'icon.png'
+    const WINDOW_ICON = app.isPackaged
+        ? path.join(process.resourcesPath, WINDOW_ICON_FILE)
+        : path.join(__dirname, 'res', WINDOW_ICON_FILE)
+
     G_MAIN_WINDOW = new BrowserWindow({
         width: 1200,
         height: 800,
@@ -614,7 +624,7 @@ function createWindow() {
         minWidth: MIN_WIN_W,
         minHeight: MIN_WIN_H,
         autoHideMenuBar: false,
-        icon: path.join(__dirname, 'res', 'icon.ico'),
+        icon: WINDOW_ICON,
         backgroundColor: '#e6e6e6',
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
@@ -749,7 +759,7 @@ async function HandleInvoke(msg) {
                 // 这里再校验一次尺寸与长度，避免异常输入导致越界或超大内存分配。
                 const addonInfo = loadInpaintAddon()
                 if (!addonInfo.addon) {
-                    return { ok: false, err: '内容识别填充插件未加载: ' + addonInfo.error }
+                    return { ok: false, err: '内容填充插件未加载: ' + addonInfo.error }
                 }
                 const width = Number(msg.width) | 0
                 const height = Number(msg.height) | 0
@@ -773,6 +783,34 @@ async function HandleInvoke(msg) {
                 } catch (e) {
                     return { ok: false, err: (e && e.message) || String(e) }
                 }
+            }
+            case 'open-bailian-console': {
+                // AI 填充设置里的固定入口：打开百炼控制台 / API-KEY 页面，不接收任意 URL。
+                // API Key 页面固定到华北2（北京），与 wanx2.1-imageedit 的地域要求一致。
+                const url = (msg && msg.page === 'api-key')
+                    ? 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key'
+                    : 'https://bailian.console.aliyun.com/'
+                try {
+                    await shell.openExternal(url)
+                    return { ok: true }
+                } catch (e) {
+                    return { ok: false, err: (e && e.message) || String(e) }
+                }
+            }
+            case 'ai-inpaint-config-get':
+                // AI 填充设置：只返回端点 / 模型 / 提示词和「是否已保存 Key」，不返回完整 Key
+                return AiInpaint.GetConfig()
+            case 'ai-inpaint-config-save':
+                return AiInpaint.SaveConfig(msg)
+            case 'ai-inpaint-run': {
+                // AI 填充：渲染进程上传遮罩附近的 ROI（base 图 + 黑白遮罩），
+                // 主进程调用通义万相局部重绘并下载结果，Key 不会进入渲染进程。
+                // 创建任务 / 排队 / 生成 / 下载的进度通过独立事件回传，渲染端显示阶段和耗时。
+                return await AiInpaint.Run(msg, (p) => {
+                    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
+                    const wc = G_MAIN_WINDOW.webContents
+                    if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)
+                })
             }
             case 'read-file-bytes': {
                 try { return new Uint8Array(fs.readFileSync(msg.path)) } catch (e) { return null }

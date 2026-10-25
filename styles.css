@@ -211,6 +211,8 @@ body.cursor-none * { cursor: none !important; }
 #viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
 /* 内容识别填充操作条同样贴近顶部，提示信息下移，避免遮住笔刷 / 状态文字 */
 #viewport:has(#inpaint-bar:not(.hidden)) #toast { top: 76px; }
+/* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
+#viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个） */
 #draw-bar, #wm-bar, #inpaint-bar {
@@ -721,6 +723,160 @@ body.fullscreen #viewport { bottom: 0; }
 #inpaint-bar .btn:disabled:hover { background: #f5f5f5; }
 /* 「应用 / 处理中…」文字长度不同，固定最小宽度，处理时不撑宽操作条 */
 #inpaint-apply { min-width: 78px; }
+/* AI 填充是图标开关按钮：启用时高亮（与绘图操作条一致）；关闭时也可随时点「AI 设置」 */
+#inpaint-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#inpaint-bar .btn.on:hover { background: #e8a200; }
+#inpaint-bar .btn.on:disabled { opacity: 0.6; }
+
+/* AI 提示词：勾选 AI 填充后作为第二行显示；输入内容保存在本机 */
+.inpaint-ai-row {
+    display: block;
+    margin-top: 5px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(255, 255, 255, 0.18);
+    white-space: nowrap;
+}
+.inpaint-ai-row label {
+    margin-right: 6px;
+    color: #ccc;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
+#inpaint-ai-prompt {
+    width: 460px;
+    max-width: calc(100vw - 220px);
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#inpaint-ai-prompt:disabled { opacity: 0.6; }
+#inpaint-ai-reset {
+    margin-left: 6px;
+    padding: 2px 7px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.inpaint-ai-count,
+.inpaint-ai-progress {
+    margin-left: 10px;
+    color: #ccc;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.inpaint-ai-progress { color: #ffd; }
+.ai-progress-dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 4px;
+    border: 2px solid rgba(255, 255, 255, 0.3);
+    border-top-color: #e8a200;
+    border-radius: 50%;
+    animation: ai-progress-spin 0.8s linear infinite;
+    vertical-align: middle;
+}
+@keyframes ai-progress-spin { to { transform: rotate(360deg); } }
+/* AI 设置里的累计调用统计 + 清零 */
+.ai-count-line { color: #777; }
+#ai-count-reset {
+    margin-left: 8px;
+    padding: 2px 7px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+
+/* AI 填充设置对话框 */
+#dlg-ai .modal-box { width: 480px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+.ai-tip {
+    margin: 0 0 12px;
+    color: #777;
+    font-size: 12px;
+    line-height: 1.6;
+}
+/* 用 #dlg-ai 提高优先级，覆盖 .modal-body label 的 inline-block / margin-right */
+#dlg-ai .ai-row {
+    display: block;
+    margin-right: 0;
+    margin-bottom: 10px;
+    color: #333;
+    font-size: 13px;
+    line-height: 22px;
+}
+#dlg-ai .ai-row > input[type="text"],
+#dlg-ai .ai-row > input[type="password"] {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 4px;
+    padding: 5px 7px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    color: #333;
+    font-size: 13px;
+}
+#dlg-ai .ai-row-check {
+    color: #666;
+    font-size: 12px;
+    cursor: pointer;
+}
+#dlg-ai .ai-row-check input {
+    position: relative;
+    top: -1px;
+    margin: 0 4px 0 0;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.ai-note {
+    min-height: 18px;
+    margin: 2px 0 0;
+    color: #999;
+    font-size: 12px;
+    line-height: 1.5;
+}
+.ai-note.err { color: #d33; }
+.ai-note.ok { color: #3a8a3a; }
+
+/* AI 填充帮助：步骤 / 收费 / 注意事项；不用 flex，列表自然排版 */
+#dlg-ai-help { z-index: 90; }
+#dlg-ai-help .modal-box { width: 580px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+.ai-help-body {
+    color: #333;
+    font-size: 13px;
+    line-height: 1.7;
+}
+.ai-help-body p { margin: 0 0 6px; }
+.ai-help-body .ai-help-sec {
+    margin: 14px 0 6px;
+    color: #333;
+    font-weight: bold;
+}
+.ai-help-body .ai-help-sec:first-child { margin-top: 0; }
+.ai-help-body ol,
+.ai-help-body ul {
+    margin: 4px 0 10px 22px;
+    padding: 0;
+}
+.ai-help-body li {
+    margin-bottom: 5px;
+    line-height: 1.65;
+}
+.ai-help-body code {
+    padding: 0 3px;
+    border-radius: 2px;
+    background: #f2f2f2;
+    color: #c7254e;
+    font-size: 12px;
+    word-break: break-all;
+}
+.ai-tip code { word-break: break-all; }
 
 /* 图标取景遮罩：全窗口覆盖，形状内透明、形状外压暗；遮罩块可拖动 */
 #icon-mask-layer {
