@@ -51,8 +51,19 @@ function runStep(args) {
   if (r.status !== 0) process.exit(r.status && r.status > 0 ? r.status : 1)
 }
 
+// Node 22+ 的官方 Windows 版本身是用 clang-cl 构建的，process.config 里 clang=1；
+// node-gyp 会据此生成 PlatformToolset=ClangCL 的工程，要求本机装有 ClangCL 工具集，
+// 否则 configure 出来的工程直接报 MSB8020 无法构建。
+// 本插件的源码与所用头文件都是纯 C/C++，用 MSVC 编译产物与 N-API 完全兼容，
+// 这里在 Windows 上显式按 MSVC（clang=0）配置，避免依赖 VS 的 ClangCL 组件。
+function configureArgs() {
+  const args = ['configure', '-C', 'native']
+  if (process.platform === 'win32') args.push('--clang=0')
+  return args
+}
+
 if (needsConfigure()) {
-  runStep(['configure', '-C', 'native'])
+  runStep(configureArgs())
   fs.mkdirSync(path.dirname(FP_FILE), { recursive: true })
   fs.writeFileSync(FP_FILE, currentFingerprint())
   console.log('[ensure-configure] 已重新 configure（配置输入变化）')

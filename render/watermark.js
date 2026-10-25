@@ -26,6 +26,8 @@
     'use strict'
 
     const CFG_KEY = 'picsee.watermark-cfg'
+    // 保存时的重编码质量（共享常量见 util/constants.js，与格式转换 / 旋转保存 / 填充一致）
+    const { IMG_QUALITY } = PICSEE_CONST
     const FONT_FAMILY = '"Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif'
     const DATE_TOKEN = '{date}'
     const TEXT_DEF = '{date}'   // 默认只显示日期
@@ -558,8 +560,8 @@
             paint(ctx, 0, 0, c.width, c.height, o)
             const ext = outputExt(f)
             let dataUrl
-            if (ext === 'jpg') dataUrl = c.toDataURL('image/jpeg', 0.95)
-            else if (ext === 'webp') dataUrl = c.toDataURL('image/webp', 0.95)
+            if (ext === 'jpg') dataUrl = c.toDataURL('image/jpeg', IMG_QUALITY.ULTRA)
+            else if (ext === 'webp') dataUrl = c.toDataURL('image/webp', IMG_QUALITY.ULTRA)
             else dataUrl = c.toDataURL('image/png')
             const bytes = dataUrlToBytes(dataUrl)
             const p = splitPath(f)

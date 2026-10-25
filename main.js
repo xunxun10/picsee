@@ -6,8 +6,10 @@ const os = require('os')
 const Exif = require('./util/exif')
 const ImageDate = require('./util/image-date')
 const JpegEncode = require('./util/jpeg-encode')
+const { IMG_QUALITY } = require('./util/constants')
 const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
+const { loadInpaintAddon } = require('./util/inpaint')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
@@ -32,7 +34,7 @@ function ScreenshotDir() {
 // 文件名沿用截屏时间戳，重名时追加 _1、_2……，不会覆盖旧截图。
 function ScreenshotSavePath(fileName) {
     const dir = ScreenshotDir()
-    const ext = path.extname(fileName) || '.png'
+    const ext = path.extname(fileName) || '.jpg'
     const base = path.basename(fileName, ext) || 'screenshot'
     let p = path.join(dir, base + ext)
     for (let i = 1; fs.existsSync(p); i++) p = path.join(dir, base + '_' + i + ext)
@@ -210,7 +212,8 @@ function WriteEmbeddedFallback(fp, cache, maxSide) {
     const orientation = Exif.RawExifOrientation(fp)
     if (orientation > 1) out = RotateNativeImage(out, orientation)
     fs.mkdirSync(path.dirname(cache), { recursive: true })
-    fs.writeFileSync(cache, out.toJPEG(90))
+    // 内嵌预览只作兜底显示，用 FINE（精细）档即可；nativeImage.toJPEG 取 0~100 整数
+    fs.writeFileSync(cache, out.toJPEG(Math.round(IMG_QUALITY.FINE * 100)))
     return true
 }
 
@@ -739,6 +742,38 @@ async function HandleInvoke(msg) {
                     return { ok: true }
                 } catch (e) { return { ok: false, err: e.message } }
             }
+            case 'inpaint-run': {
+                // 内容识别填充：渲染进程只传遮罩外接框附近的 ROI（RGBA + 1 字节遮罩，
+                // 涂了参考区域时再带一份 1 字节参考遮罩），
+                // 原生插件在 libuv 线程池里计算，主进程事件循环不会被长时间占用。
+                // 这里再校验一次尺寸与长度，避免异常输入导致越界或超大内存分配。
+                const addonInfo = loadInpaintAddon()
+                if (!addonInfo.addon) {
+                    return { ok: false, err: '内容识别填充插件未加载: ' + addonInfo.error }
+                }
+                const width = Number(msg.width) | 0
+                const height = Number(msg.height) | 0
+                const rgba = msg.rgba
+                const mask = msg.mask
+                if (!rgba || !mask || typeof rgba.length !== 'number' || typeof mask.length !== 'number') {
+                    return { ok: false, err: '参数不完整' }
+                }
+                const pixels = width * height
+                // 渲染进程正常只发 ROI（通常几 MB）；这里再设 5000 万像素硬上限，
+                // 防止异常调用让主进程一次性分配过大的 RGBA 副本
+                if (width <= 0 || height <= 0 || pixels > 50000000) {
+                    return { ok: false, err: '图片尺寸异常' }
+                }
+                if (rgba.length < pixels * 4 || mask.length < pixels) {
+                    return { ok: false, err: '像素数据长度不足' }
+                }
+                try {
+                    const r = await addonInfo.addon.inpaint(rgba, width, height, mask, msg.options || {})
+                    return { ok: true, data: r.data, width: r.width, height: r.height, stats: r.stats }
+                } catch (e) {
+                    return { ok: false, err: (e && e.message) || String(e) }
+                }
+            }
             case 'read-file-bytes': {
                 try { return new Uint8Array(fs.readFileSync(msg.path)) } catch (e) { return null }
             }
@@ -916,7 +951,7 @@ async function HandleWebMsg(msg) {
             let filePath = msg.path || ''
             if (!filePath && msg.autoDir === 'screenshot') {
                 try {
-                    filePath = ScreenshotSavePath(msg.defaultPath || 'screenshot.png')
+                    filePath = ScreenshotSavePath(msg.defaultPath || 'screenshot.jpg')
                 } catch (e) {
                     SendToWeb('send-to-web', { type: 'save-failed', data: '无法创建截图目录: ' + e.message })
                     break

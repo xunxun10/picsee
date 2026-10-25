@@ -56,10 +56,57 @@
         "VCCLCompilerTool": {
           "ExceptionHandling": 1,
           # /utf-8：源文件为 UTF-8（含中文错误消息），默认代码页 936 会误解析出换行符
-          "AdditionalOptions": ["/std:c++17", "/utf-8"]
+          "AdditionalOptions": ["/utf-8"]
         }
       },
+      "conditions": [
+        # Node 22+（node_module_version >= 127）自带的 common.gypi 会注入 -std:c++20，
+        # 这里再传 /std:c++17 会让 cl 对每个编译单元报 D9025（后一个生效，只是噪音）。
+        # 低版本 Node 不保证语言标准，仍显式指定 node-addon-api 需要的 C++17。
+        ["node_module_version < 127", {
+          "msvs_settings": {
+            "VCCLCompilerTool": {
+              "AdditionalOptions": ["/std:c++17"]
+            }
+          }
+        }]
+      ],
       # Electron 4+ 在 Windows 上必需，否则加载时报 "Module did not self-register"
+      "win_delay_load_hook": "true"
+    },
+    {
+      # PatchMatch 内容识别填充：纯标准库实现，不依赖任何第三方源码或预编译库
+      "target_name": "picsee_inpaint",
+      "sources": [
+        "src/picsee_inpaint.cc"
+      ],
+      "include_dirs": [
+        "<!@(node ./get-napi-include.js)"
+      ],
+      "defines": [
+        "NAPI_VERSION=8"
+      ],
+      "cflags_cc": ["-std=c++17", "-fexceptions"],
+      "cflags_cc!": ["-fno-exceptions"],
+      "cflags!": ["-fno-exceptions"],
+      "msvs_settings": {
+        "VCCLCompilerTool": {
+          "ExceptionHandling": 1,
+          # 源文件为 UTF-8（含中文错误消息），/utf-8 避免默认代码页 936 误解析
+          "AdditionalOptions": ["/utf-8"]
+        }
+      },
+      "conditions": [
+        # 与 picsee_raw 保持同一策略：Node 22+ 的 common.gypi 已注入 -std:c++20，
+        # 不再额外传 /std:c++17，避免每个编译单元都报 D9025
+        ["node_module_version < 127", {
+          "msvs_settings": {
+            "VCCLCompilerTool": {
+              "AdditionalOptions": ["/std:c++17"]
+            }
+          }
+        }]
+      ],
       "win_delay_load_hook": "true"
     }
   ]

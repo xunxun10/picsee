@@ -57,6 +57,14 @@ html, body {
     /* 默认让出指针事件，仅在开启标记绘图时由脚本打开，避免遮挡其它模式交互 */
     pointer-events: none;
 }
+/* 内容识别填充遮罩画布：同样与视口等大，仅在该模式下接收指针；红色涂抹由脚本绘制 */
+#inpaint-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 3;
+    pointer-events: none;
+}
 /* 水印画布：几何由脚本复制 #img-single（含缩放 / 旋转），在水印模式下接收拖动 */
 #wm-canvas {
     position: absolute;
@@ -201,9 +209,11 @@ body.cursor-none * { cursor: none !important; }
 /* 水印操作条较宽且居中，提示信息挪到操作条下方（操作条最窄时约 62px 高，76px 可避开），
    避免遮住文字 / 位置 / 不透明度等控件 */
 #viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
+/* 内容识别填充操作条同样贴近顶部，提示信息下移，避免遮住笔刷 / 状态文字 */
+#viewport:has(#inpaint-bar:not(.hidden)) #toast { top: 76px; }
 
-/* 标记绘图 / 添加水印操作条：进入对应模式后显示（两者共用一套外观，只显示其中一个） */
-#draw-bar, #wm-bar {
+/* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个） */
+#draw-bar, #wm-bar, #inpaint-bar {
     position: absolute;
     top: 6px;
     left: 10px;
@@ -218,16 +228,16 @@ body.cursor-none * { cursor: none !important; }
     /* 窗口较窄时允许换行（不用 flex，inline-block 自然回流） */
     white-space: normal;
 }
-#draw-bar-hint, #wm-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint { margin-right: 4px; }
 /* 标记绘图操作条同样在视口顶部水平居中 */
 #draw-bar {
     left: 50%;
     transform: translateX(-50%);
     width: max-content;
 }
-#draw-bar .btn, #wm-bar .btn { padding: 4px 8px; vertical-align: middle; }
+#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn { padding: 4px 8px; vertical-align: middle; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico, #wm-bar .ico {
+#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -629,6 +639,88 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     cursor: pointer;
 }
+
+/* 内容识别填充操作条：笔刷 / 质量 / 状态 + 回退 / 清除 / 应用 / 保存 / 退出 */
+#inpaint-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    padding-right: 6px;
+}
+#inpaint-bar-hint { margin-right: 8px; }
+/* 笔刷模式切换：移除（红）/ 参考（蓝），选中态用对应颜色，提示当前涂的是什么 */
+.inpaint-modes {
+    display: inline-block;
+    margin-right: 8px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.inpaint-modes .btn {
+    margin-left: 0;
+    border-radius: 0;
+}
+.inpaint-modes .btn:first-child { border-radius: 3px 0 0 3px; }
+.inpaint-modes .btn:last-child { margin-left: -1px; border-radius: 0 3px 3px 0; }
+#inpaint-mode-mask.active { background: #ff3b30; border-color: #e12d24; color: #fff; }
+#inpaint-mode-mask.active:hover { background: #ff3b30; }
+#inpaint-mode-source.active { background: #2f7bff; border-color: #2567d8; color: #fff; }
+#inpaint-mode-source.active:hover { background: #2f7bff; }
+/* 只清除蓝色参考区域的小按钮（与「清除全部」区分开） */
+#inpaint-bar .inpaint-mini {
+    margin-left: 0;
+    padding: 4px 6px;
+    font-size: 12px;
+}
+.inpaint-field {
+    display: inline-block;
+    margin-right: 8px;
+    color: #ccc;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#inpaint-brush {
+    width: 58px;
+    height: 24px;
+    margin-left: 4px;
+    padding: 0 4px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#inpaint-quality {
+    height: 24px;
+    margin-left: 4px;
+    padding: 0 2px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+/* 状态文字可能较长（错误信息），固定宽度避免切换「移除 / 参考」时整条操作条跳动；完整内容走 toast */
+#inpaint-status {
+    display: inline-block;
+    width: 180px;
+    margin-right: 6px;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: #ffd;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#inpaint-bar .btn:disabled { opacity: 0.45; cursor: default; }
+#inpaint-bar .btn:disabled:hover { background: #f5f5f5; }
+/* 「应用 / 处理中…」文字长度不同，固定最小宽度，处理时不撑宽操作条 */
+#inpaint-apply { min-width: 78px; }
 
 /* 图标取景遮罩：全窗口覆盖，形状内透明、形状外压暗；遮罩块可拖动 */
 #icon-mask-layer {

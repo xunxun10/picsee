@@ -13,10 +13,11 @@ const path = require('path')
 
 const Exif = require('./util/exif')
 const { loadRawAddon } = require('./util/raw-addon')
+const { IMG_QUALITY } = require('./util/constants')
 
 // RAW 缓存 JPG 的编码质量（显示缓存与全尺寸转换缓存共用）；
-// 与渲染端格式转换输出质量 JPG_REENCODE_Q（renderer.js）取值一致
-const RAW_CACHE_JPEG_Q = 95
+// 与渲染端共用 util/constants.js 的 IMG_QUALITY.ULTRA，sharp 用 0~100 整数
+const RAW_CACHE_JPEG_Q = Math.round(IMG_QUALITY.ULTRA * 100)
 
 // 显示缓存的长边上限（半尺寸解码后再按 inside 缩放，不放大）
 const DISPLAY_CACHE_MAX_EDGE = 3200

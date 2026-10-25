@@ -3,10 +3,9 @@
     'use strict'
 
     // ============ 常量 ============
-    // JPEG 重编码质量。0.95 属于"视觉无损"档位，与压缩功能的默认值保持一致。
-    // 切忌用 1.0：编码器会把原图早已丢弃的高频细节连同 JPEG 自身的压缩痕迹一起
-    // 重新花大量比特保留，体积成倍膨胀（实测 1312x736 的图：原 101KB，q=1.0 重编码后 436KB）
-    const JPG_REENCODE_Q = 0.95
+    // 图像重编码质量（共享档位见 util/constants.js，格式转换、旋转保存、水印、
+    // 内容识别填充共用同一档，避免前后端各写一份数值导致行为漂移）。
+    const { IMG_QUALITY } = PICSEE_CONST
 
     // 微信压缩（compressionWx）阈值，独立变量便于按需调整。
     // 微信压缩策略（目标 ≤500KB）：
@@ -229,6 +228,8 @@
         gifSyncGeom()
         // 水印画布同样跟随图片几何，并重绘水印
         Watermark.sync()
+        // 内容识别填充的遮罩 / 结果覆盖层也跟随图片几何
+        Inpaint.sync()
     }
 
     function showFocusBorder(cx, cy, w, h, angle) {
@@ -282,8 +283,9 @@
 
     // 无图片（或未选择图片）时显示默认索引图：按视口等比缩放贴合，避免四周留白过大
     function showPlaceholder() {
-        // 没有可操作的图片时退出水印模式，避免画布停留在占位图上
+        // 没有可操作的图片时退出水印 / 填充模式，避免画布停留在占位图上
         if (Watermark.isActive()) Watermark.exit()
+        if (Inpaint.isActive()) Inpaint.exit(true)
         chooseStage.style.display = 'none'
         cartoonStage.style.display = 'none'
         focusBorders.classList.add('hidden')
@@ -685,6 +687,8 @@
 
     // ============ 打开图片 ============
     async function openFile(p, reload) {
+        // 填充遮罩绑定的是某一张具体图片，换图 / 换目录时先退出（不弹提示，马上会重绘新图）
+        if (Inpaint.isActive()) Inpaint.exit(true)
         const res = await API.Invoke({ type: 'scan-folder', path: p })
         if (!res || !res.files) { info('该文件夹无图片'); return false }
         // 传入的是具体文件（拖入/双击）且父目录扫不出任何图片：真实原因是文件本身格式不支持
@@ -738,6 +742,8 @@
     }
 
     function loadAndApply() {
+        // 换图后遮罩尺寸 / 内容都会失效，先退出填充模式（静默，随后的 render 会重绘）
+        if (Inpaint.isActive()) Inpaint.exit(true)
         const f = currentFile()
         if (!f) { showIndexPic(); State.hasImage = false; return Promise.resolve() }
         chooseStage.style.display = 'none'
@@ -1078,18 +1084,36 @@
         ensureRoom: ensureBarRoom,
     })
 
+    // ============ 内容识别填充 ============
+    // 具体实现见 render/inpaint.js（遮罩笔刷、质量档位、应用/保存/撤销都在该模块内），
+    // 这里只注入宿主回调：原图加载、坐标换算、主进程调用与操作条腾挪窗口。
+    Inpaint.init({
+        info,
+        render,
+        invoke: API.Invoke,
+        loadFull: loadFullImage,
+        currentFile,
+        normFromClient: imgNormFromClient,
+        angle: () => fmtAngle(State.curAngle),
+        viewW,
+        viewH,
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        ensureRoom: ensureBarRoom,
+    })
+
     // ============ 保存画面 ============
     // 保存完成后的附加动作：open=在当前窗口重新打开保存结果、clip=放入剪贴板并在新窗口打开截图进入标注
     //（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
     // 保存时若要给用户额外说明（如透明画面被改存为 PNG），在此暂存并在保存完成后提示
     let pendingSaveNote = ''
-    // 默认文件名用当前日期时间（如 20260912_153045.png），避免固定名称反复覆盖
-    function shotName() {
+    // 默认文件名用当前日期时间（如 20260912_153045.jpg），避免固定名称反复覆盖。
+    // 截图默认存 JPG：整屏截图没有透明区域，JPG 体积远小于 PNG，画质按 ULTRA 档基本无损。
+    function shotName(ext) {
         const d = new Date()
         const p = (n) => String(n).padStart(2, '0')
         return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' +
-            p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png'
+            p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.' + (ext || 'jpg')
     }
     // 保存格式：默认沿用原图（照片 / RAW 仍存 jpg，体积正常），PNG 保持无损；
     // 其余格式（GIF / BMP 等）默认 PNG，避免把动图或未知格式伪装成静态 jpg
@@ -1119,10 +1143,10 @@
         }
     }
     // 两段式保存：先选路径，再按扩展名编码。扩展名 .png 无损、.jpg/.jpeg 有损（质量见
-    // JPG_REENCODE_Q），避免像以前那样一律存 PNG 让照片体积膨胀近十倍。
+    // IMG_QUALITY.ULTRA），避免像以前那样一律存 PNG 让照片体积膨胀近十倍。
     async function doSaveScreen() {
         const defExt = defaultSaveExt(currentFile())
-        const base = currentFile() ? fileBase(currentFile()).replace(/\.[^.]*$/, '') : shotName().replace(/\.png$/, '')
+        const base = currentFile() ? fileBase(currentFile()).replace(/\.[^.]*$/, '') : shotName().replace(/\.[^.]*$/, '')
         const picked = await API.Invoke({ type: 'pick-save-path', defaultPath: base + '.' + defExt, filterExt: defExt })
         if (!picked || picked.canceled || !picked.filePath) return
         const c = await composeView()
@@ -1141,7 +1165,7 @@
             dataUrl = c.toDataURL('image/png')
             pendingSaveNote = '画面含透明区域，已改存为 PNG'
         } else if (ext === 'jpg' || ext === 'jpeg') {
-            dataUrl = c.toDataURL('image/jpeg', JPG_REENCODE_Q)
+            dataUrl = c.toDataURL('image/jpeg', IMG_QUALITY.ULTRA)
         } else {
             dataUrl = c.toDataURL('image/png')
         }
@@ -1151,8 +1175,8 @@
     function continueSave(dataUrl, after) {
         pendingAfterSave = after || null
         // 截屏不再弹保存框：直接写入默认截图目录（系统图片目录 / picsee截图），
-        // 重名自动加序号；剪贴板与新窗口标注流程保持不变
-        API.CallSys({ type: 'save-image', autoDir: 'screenshot', defaultPath: shotName(), filterExt: 'png', dataUrl: dataUrl })
+        // 默认存 JPG（有损 ULTRA 档），重名自动加序号；剪贴板与新窗口标注流程保持不变
+        API.CallSys({ type: 'save-image', autoDir: 'screenshot', defaultPath: shotName('jpg'), filterExt: 'jpg', dataUrl: dataUrl })
     }
     function afterSaved(p) {
         const act = pendingAfterSave
@@ -1646,7 +1670,7 @@
                 if (exif) return exif
                 // 源不是 JPEG（RAW 等）：canvas 编码会丢 EXIF，把 RAW 的拍摄参数做成 APP1 段补回去
                 const app1 = await API.Invoke({ type: 'exif-app1', path: file })
-                const blob = await blobify(c2.toDataURL('image/jpeg', JPG_REENCODE_Q))
+                const blob = await blobify(c2.toDataURL('image/jpeg', IMG_QUALITY.ULTRA))
                 if (app1 && app1.length) {
                     const merged = await injectApp1(blob, app1)
                     if (merged) return merged
@@ -1654,7 +1678,7 @@
                 return blob
             }
             case 'png': return await blobify(c2.toDataURL('image/png'))
-            case 'webp': return await blobify(c2.toDataURL('image/webp', JPG_REENCODE_Q))
+            case 'webp': return await blobify(c2.toDataURL('image/webp', IMG_QUALITY.ULTRA))
             case 'bmp': return encodeBMP(imgData)
             case 'gif': return encodeGIF(imgData)
             case 'tiff': return encodeTIFF(imgData)
@@ -1779,7 +1803,7 @@
         c.width = im.naturalWidth
         c.height = im.naturalHeight
         c.getContext('2d').drawImage(im, 0, 0)
-        const q = Math.max(0, Math.min(100, quality || 95)) / 100
+        const q = Math.max(0, Math.min(100, quality || IMG_QUALITY.ULTRA * 100)) / 100
         API.CallSys({ type: 'save-format', path: outPath, dataUrl: c.toDataURL('image/jpeg', q) })
     }
 
@@ -2001,7 +2025,7 @@
         // 非 jpg 源图用 png 承载旋转结果，避免扩展名与内容不一致（PNG 无损）
         const outName = isJpg ? fileBase(file) : fileBase(file).replace(/\.[^.]*$/, '') + '.png'
         const outPath = folder + '\\rotaled\\' + outName
-        API.CallSys({ type: 'save-format', path: outPath, dataUrl: c.toDataURL(mime, isJpg ? JPG_REENCODE_Q : undefined) })
+        API.CallSys({ type: 'save-format', path: outPath, dataUrl: c.toDataURL(mime, isJpg ? IMG_QUALITY.ULTRA : undefined) })
         State.curAngle = 0
         render()
         info('图片已旋转保存到rotaled文件夹！')
@@ -2296,8 +2320,8 @@
         c.height = srcRect.sh
         const ctx = c.getContext('2d')
         ctx.drawImage(screenCanvasData, srcRect.sx, srcRect.sy, srcRect.sw, srcRect.sh, 0, 0, srcRect.sw, srcRect.sh)
-        // 保存到图片并放入剪贴板（对应原 OnCutScreenCut）
-        continueSave(c.toDataURL('image/png'), 'clip')
+        // 保存到图片并放入剪贴板（对应原 OnCutScreenCut）；截图默认存 JPG
+        continueSave(c.toDataURL('image/jpeg', IMG_QUALITY.ULTRA), 'clip')
         exitScreenshot()
         info('截图已保存并放入剪贴板')
     }
@@ -2403,6 +2427,8 @@
         if ((m === 'CARTOON' || m === 'CHOOSE') && Draw.isActive()) Draw.reset()
         // 水印画布贴在单张图片上，切到多图模式后同样没有意义
         if ((m === 'CARTOON' || m === 'CHOOSE') && Watermark.isActive()) Watermark.exit()
+        // 填充遮罩只针对单张图片，多图模式没有可对齐的画布
+        if ((m === 'CARTOON' || m === 'CHOOSE') && Inpaint.isActive()) Inpaint.exit(true)
         State.mode = m
         cartoonSyncScroll()
         State.chooseLarge = null
@@ -2681,8 +2707,15 @@
         // 焦点在水印操作条里时由它自己处理（该操作条会 stopPropagation），这里覆盖其余情况。
         // 输入法正在组字时（中文输入的确认键也是 Enter）不触发保存。
         if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+            if (Inpaint.isActive()) { e.preventDefault(); Inpaint.apply(); return }
             if (Draw.isActive()) { e.preventDefault(); saveScreen(); return }
             if (Watermark.isActive()) { e.preventDefault(); Watermark.save(); return }
+        }
+        // 填充模式下按 Esc 退出并丢弃结果
+        if (e.key === 'Escape' && Inpaint.isActive()) {
+            e.preventDefault()
+            Inpaint.exit()
+            return
         }
         // 水印模式下按 Esc 退出（操作条已不再提供退出按钮）
         if (e.key === 'Escape' && Watermark.isActive()) {
@@ -2732,6 +2765,8 @@
         gifSyncGeom()
         // 原图模式下方向键平移同样要带动水印画布，否则水印会留在原位
         Watermark.sync()
+        // 填充遮罩 / 结果预览同样跟随平移
+        Inpaint.sync()
     }
 
     // 鼠标滚轮
@@ -2741,6 +2776,9 @@
     document.addEventListener('wheel', (e) => {
         // 弹框打开时忽略滚轮，避免滚动弹框内容时背景图片翻页/缩放
         if (document.querySelector('.modal:not(.hidden)')) return
+        // 内容识别填充期间滚轮整体失效：默认滚轮是翻页，一滚就会换图并丢弃遮罩与填充结果；
+        // 这里不做缩放也不翻页，涂抹时不会误操作，需要缩放请用工具栏按钮
+        if (Inpaint.isActive()) return
         if (State.mode === 'CARTOON') {
             // 只累积目标偏移，由动画帧缓动逼近并统一做越界翻页判定
             const delta = Math.abs(e.deltaY) * 100 / 60
@@ -2764,19 +2802,19 @@
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (Draw.isActive() || Watermark.isActive()) return
+        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive()) return
         // 操作条上的拖动（如不透明度滑块）不能带动图片平移
-        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar')) return
+        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar')) return
         if (State.mode === 'NORMAL' && !ctxmenu.classList.contains('hidden') === false) {
             dragStart = { x: e.clientX, y: e.clientY }
         }
     })
     document.addEventListener('mousemove', (e) => {
-        if (State.mode === 'CARTOON' && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive()) {
+        if (State.mode === 'CARTOON' && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive()) {
             applyPanDrag(e)
             return
         }
-        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive()) {
+        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
@@ -2929,6 +2967,12 @@
         })
     })
     function runCmd(cmd) {
+        // 填充结果只是画面上的预览，还没写入文件；此时执行其它图片处理命令会处理原始图片，
+        // 用户容易误以为结果已经包含在内，因此先提示保存或退出
+        if (Inpaint.isActive() && ['changetype', 'compression', 'compressall', 'compresswx', 'compresswxall', 'saverot', 'makeicon'].includes(cmd)) {
+            info('请先保存或退出内容识别填充')
+            return
+        }
         switch (cmd) {
             case 'del': delCurFile(); break
             case 'open': openImageDialog(); break
@@ -2943,13 +2987,24 @@
                 // 标记绘图针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('标记绘图仅支持相框模式 / 原图模式'); break }
                 if (Watermark.isActive()) Watermark.exit()
+                if (Inpaint.isActive()) Inpaint.exit()
                 Draw.toggle(); break
             case 'watermark': {
                 // 水印同样只针对单张图片
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('添加水印仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 if (Draw.isActive()) Draw.reset()
+                if (Inpaint.isActive()) Inpaint.exit()
                 Watermark.toggle()
+                break
+            }
+            case 'inpaint': {
+                // 内容识别填充只针对单张图片
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容识别填充仅支持相框模式 / 原图模式'); break }
+                if (!currentFile()) { info('请先打开一张图片'); break }
+                if (Draw.isActive()) Draw.reset()
+                if (Watermark.isActive()) Watermark.exit()
+                Inpaint.toggle()
                 break
             }
             case 'changetype': showChangeTypeDlg(); break
@@ -3005,7 +3060,7 @@
         })
     }
     D('comp-ok').onclick = () => {
-        const q = parseInt(D('comp-quality').value, 10) || 95
+        const q = parseInt(D('comp-quality').value, 10) || IMG_QUALITY.ULTRA * 100
         if (D('dlg-compression').dataset.single === '1') compression(true, q)
         else compression(false, q)
         D('dlg-compression').classList.add('hidden')
@@ -3013,13 +3068,15 @@
     D('comp-cancel').onclick = () => D('dlg-compression').classList.add('hidden')
 
     // 各转换格式的说明提示（随弹窗内选中格式切换）
+    // 有损格式的默认质量取自共享档位 IMG_QUALITY.ULTRA，避免文案里的数字与实现脱节
+    const CT_TIP_QUALITY = Math.round(IMG_QUALITY.ULTRA * 100)
     const CT_TIPS = {
-        jpg: '有损压缩（质量 95）：体积小、画质好，照片和日常分享首选。',
+        jpg: `有损压缩（质量 ${CT_TIP_QUALITY}）：体积小、画质好，照片和日常分享首选。`,
         bmp: '无压缩：体积最大（约为 宽×高×3 字节），仅特殊用途使用。',
         png: '无损压缩：截图、图形、文字类首选；照片噪点难压缩，体积会非常大（全尺寸可达数十 MB）。',
         gif: '256 色索引色：仅适合简单图形与动图，照片会严重失真。',
         tiff: '低压缩：适合印刷与存档，体积较大。',
-        webp: '有损压缩（质量 95）：比 JPG 体积更小、画质相当，适合分享。',
+        webp: `有损压缩（质量 ${CT_TIP_QUALITY}）：比 JPG 体积更小、画质相当，适合分享。`,
     }
     function updateCtTip() {
         const sel = document.querySelector('input[name="ct"]:checked')
