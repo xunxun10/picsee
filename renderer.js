@@ -118,8 +118,11 @@
         // 缓存名保留原始文件名（含原后缀）：xx.CR2 -> raw.cache/xx.CR2.jpg，与主进程一致
         return dir + '\\raw.cache\\' + fileBase(p) + '.jpg'
     }
-    // 显示用 URL：RAW 走缓存 JPG
-    function srcUrl(p) { return fileUrl(displayPath(p)) }
+    // 显示用 URL：RAW 走缓存 JPG；v 非空时附加查询串，强制浏览器重新读取（覆盖保存后重开用）
+    function srcUrl(p, v) {
+        const u = fileUrl(displayPath(p))
+        return v ? u + '?v=' + v : u
+    }
 
     // ============ 应用日志 ============
     // 后台解码等日志走专用 app-log 频道收集到内存缓冲，通过右键菜单「应用日志」弹窗查看，不进状态栏
@@ -681,13 +684,13 @@
     function showIndexPic() { showPlaceholder() }
 
     // ============ 打开图片 ============
-    async function openFile(p) {
+    async function openFile(p, reload) {
         const res = await API.Invoke({ type: 'scan-folder', path: p })
-        if (!res || !res.files) { info('该文件夹无图片'); return }
+        if (!res || !res.files) { info('该文件夹无图片'); return false }
         // 传入的是具体文件（拖入/双击）且父目录扫不出任何图片：真实原因是文件本身格式不支持
         if (res.files.length === 0) {
             info(getExt(p) ? '不支持的图片格式: ' + fileBase(p) : '该文件夹无图片')
-            return
+            return false
         }
         if (res.curIndex < 0) info('不支持的图片格式: ' + fileBase(p))
         State.files = res.files
@@ -705,7 +708,7 @@
         resetChooseZoom()
         gif.paused = false   // 换图后重新播放
         try {
-            await loadImage(imgSingle, srcUrl(currentFile()))
+            await loadImage(imgSingle, srcUrl(currentFile(), reload ? Date.now() : 0))
             natW = imgSingle.naturalWidth
             natH = imgSingle.naturalHeight
             State.hasImage = true
@@ -717,6 +720,7 @@
         resetAngle()
         chooseStage.style.display = 'none'
         render()
+        return true
     }
 
     // 依拍摄方向自动摆正（对应原 SetAngleWithExif）。
@@ -832,6 +836,15 @@
         if (el) el.textContent = v
     }
     let lastExifKey = ''
+    // 没有拍摄信息时，状态栏改为显示日期，取值规则与水印一致：
+    // EXIF 拍摄时间 → 文件名 → 文件修改时间（见 util/image-date.js）。
+    // 非 EXIF 来源属于推测，标注出来便于用户判断是否可信。
+    const DATE_SOURCE_TEXT = { exif: 'EXIF', name: '文件名', mtime: '修改时间' }
+    function dateStatusText(d) {
+        if (!d || !d.ok || !d.date) return '无拍摄信息'
+        const src = DATE_SOURCE_TEXT[d.source] || '文件'
+        return '日期：' + d.date + '（' + src + (d.guessed ? '推测' : '') + '）'
+    }
     function readExif() {
         const f = currentFile()
         if (!f) return
@@ -839,8 +852,16 @@
         if (key === lastExifKey) return
         lastExifKey = key
         API.Invoke({ type: 'exif-info', path: f }).then(ei => {
-            if (!ei || !ei.ok || !currentFile() || currentFile() !== f) return
-            setSt('st-exif', ei.text || '无拍摄信息')
+            if (!currentFile() || currentFile() !== f) return
+            if (ei && ei.ok && ei.text) {
+                setSt('st-exif', ei.text)
+                return
+            }
+            // 无拍摄信息：按水印的日期规则补一个日期，仍取不到则保持「无拍摄信息」
+            return API.Invoke({ type: 'image-date', path: f }).then(d => {
+                if (!currentFile() || currentFile() !== f) return
+                setSt('st-exif', dateStatusText(d))
+            })
         }).catch(() => {})
     }
 
@@ -1058,7 +1079,7 @@
     })
 
     // ============ 保存画面 ============
-    // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板并在新窗口打开截图进入标注
+    // 保存完成后的附加动作：open=在当前窗口重新打开保存结果、clip=放入剪贴板并在新窗口打开截图进入标注
     //（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
     // 保存时若要给用户额外说明（如透明画面被改存为 PNG），在此暂存并在保存完成后提示
@@ -1085,10 +1106,21 @@
         for (let i = 3; i < d.length; i += 4) if (d[i] < 255) return true
         return false
     }
+    // Enter 连发 / 连续点击「保存」只处理一次，避免叠出多个保存对话框
+    let saveScreenBusy = false
+    async function saveScreen() {
+        if (saveScreenBusy) return
+        if (!State.hasImage && !hasAnyImage()) { info('没有可保存的画面'); return }
+        saveScreenBusy = true
+        try {
+            await doSaveScreen()
+        } finally {
+            saveScreenBusy = false
+        }
+    }
     // 两段式保存：先选路径，再按扩展名编码。扩展名 .png 无损、.jpg/.jpeg 有损（质量见
     // JPG_REENCODE_Q），避免像以前那样一律存 PNG 让照片体积膨胀近十倍。
-    async function saveScreen() {
-        if (!State.hasImage && !hasAnyImage()) { info('没有可保存的画面'); return }
+    async function doSaveScreen() {
         const defExt = defaultSaveExt(currentFile())
         const base = currentFile() ? fileBase(currentFile()).replace(/\.[^.]*$/, '') : shotName().replace(/\.png$/, '')
         const picked = await API.Invoke({ type: 'pick-save-path', defaultPath: base + '.' + defExt, filterExt: defExt })
@@ -1118,23 +1150,35 @@
     }
     function continueSave(dataUrl, after) {
         pendingAfterSave = after || null
-        API.CallSys({ type: 'save-image', defaultPath: shotName(), filterExt: 'png', dataUrl: dataUrl })
+        // 截屏不再弹保存框：直接写入默认截图目录（系统图片目录 / picsee截图），
+        // 重名自动加序号；剪贴板与新窗口标注流程保持不变
+        API.CallSys({ type: 'save-image', autoDir: 'screenshot', defaultPath: shotName(), filterExt: 'png', dataUrl: dataUrl })
     }
     function afterSaved(p) {
         const act = pendingAfterSave
         pendingAfterSave = null
-        if (pendingSaveNote && p) {
-            info('已保存（' + pendingSaveNote + '）: ' + p)
-            pendingSaveNote = ''
+        const note = pendingSaveNote
+        pendingSaveNote = ''
+        if (!act || !p) {
+            if (note && p) info('已保存（' + note + '）: ' + p)
+            return
         }
-        if (!act || !p) return
-        if (act.indexOf('open') >= 0) API.Invoke({ type: 'open-external', path: p })
+        if (act.indexOf('open') >= 0) {
+            // 标注保存后直接在当前窗口打开刚保存的图片：不再交给系统默认程序，
+            // 否则关联程序（包括 picsee 自身）会再拉起一个新窗口。
+            if (Draw.isActive()) Draw.reset()
+            openFile(p, true).then((ok) => {
+                if (ok) info('已保存' + (note ? '（' + note + '）' : '') + '并重新打开: ' + p)
+            })
+            return
+        }
+        if (note) info('已保存（' + note + '）: ' + p)
         // 截屏保存（clip）：放入剪贴板的同时，用新实例打开刚保存的截图并直接进入标记绘图。
         // 开新窗口而不是替换当前画面，当前窗口的浏览位置、模式与缩放都不受影响。
         if (act.indexOf('clip') >= 0) {
             API.Invoke({ type: 'clipboard-put-files', files: [p] })
             API.Invoke({ type: 'open-in-new-instance', path: p, draw: true }).then((r) => {
-                if (r && r.ok) info('截图已保存，已在新窗口打开并进入标注')
+                if (r && r.ok) info('截图已保存到 picsee截图，已在新窗口打开并进入标注')
                 else info('截图已保存，但新窗口打开失败' + (r && r.err ? ': ' + r.err : ''))
             })
         }
@@ -2040,54 +2084,116 @@
 
     // ============ 截屏 ============
     // 取屏由主进程注册的 setDisplayMediaRequestHandler 提供（Electron 未内置 getDisplayMedia 的默认实现，
-    // 不注册处理器会直接抛 NotSupportedError）。流程与原 OnCutScreenSwitch 一致：
-    // 最小化窗口 -> 抓取整屏 -> 恢复窗口并全屏 -> 拖动选择区域。
+    // 不注册处理器会直接抛 NotSupportedError）。流程：Windows 10 2004+ 直接全屏并把窗口从捕获中排除；
+    // 其他系统仍是最小化窗口 -> 抓取整屏 -> 恢复窗口并全屏。最后都进入拖动选择区域。
     let screenCanvasData = null
-    async function doScreenshot() {
-        info('截屏中…')
-        let restored = false
-        const restoreWin = () => { if (!restored) { restored = true; API.CallSys({ type: 'restore-window' }) } }
+    // 建立屏幕捕获流并等首帧可用
+    async function openScreenStream() {
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true })
+        const track = stream.getVideoTracks()[0]
+        const v = document.createElement('video')
+        v.muted = true
+        v.srcObject = stream
         try {
-            // 最小化窗口，避免把自身截进去
-            API.CallSys({ type: 'minimize-window' })
-            // 延迟以确保窗口收起
-            await new Promise(r => setTimeout(r, 300))
-            const stream = await navigator.mediaDevices.getDisplayMedia({ video: true })
-            const track = stream.getVideoTracks()[0]
-            const v = document.createElement('video')
-            v.muted = true
-            v.srcObject = stream
             await new Promise((res, rej) => {
                 v.onloadedmetadata = () => v.play().then(res, rej)
                 v.onerror = () => rej(new Error('无法读取屏幕画面'))
             })
-            // 等首帧真正到位，否则 drawImage 可能画出空白（未挂到文档的视频可能不触发 RVFC，故加超时兜底）
+            // 等首帧到位，否则 drawImage 可能画出空白。优先用已解码帧/视频帧回调，
+            // 都不可用时才用短超时兜底（原来的固定 300ms 基本每次都会等满）
             await new Promise(res => {
                 let done = false
                 const finish = () => { if (!done) { done = true; res() } }
+                if (v.readyState >= 2) { finish(); return }
                 if (typeof v.requestVideoFrameCallback === 'function') v.requestVideoFrameCallback(finish)
-                setTimeout(finish, 300)
+                v.addEventListener('loadeddata', finish, { once: true })
+                setTimeout(finish, 120)
             })
-            const c = document.createElement('canvas')
-            c.width = v.videoWidth
-            c.height = v.videoHeight
-            if (c.width <= 0 || c.height <= 0) throw new Error('屏幕分辨率为空')
-            c.getContext('2d').drawImage(v, 0, 0)
-            try { track.stop() } catch (e) { /* 停止失败不影响截图数据 */ }
-            restoreWin()
-            screenCanvasData = c
-            // 选区内不显示工具栏；清掉上一次的选区状态
+            return { track, v }
+        } catch (e) {
+            // 初始化失败时释放捕获流，避免屏幕捕获指示一直亮着
+            try { stream.getTracks().forEach((t) => t.stop()) } catch (err) { /* 忽略 */ }
+            throw e
+        }
+    }
+    function snapshotStreamVideo(v) {
+        const c = document.createElement('canvas')
+        c.width = v.videoWidth
+        c.height = v.videoHeight
+        if (c.width <= 0 || c.height <= 0) throw new Error('屏幕分辨率为空')
+        c.getContext('2d').drawImage(v, 0, 0)
+        return c
+    }
+    let screenshotCaps = null
+    let screenshotBusy = false
+    async function doScreenshot() {
+        if (screenshotBusy) return   // 取屏过程中忽略重复触发
+        screenshotBusy = true
+        info('截屏中…')
+        let restored = false
+        const restoreWin = () => { if (!restored) { restored = true; API.CallSys({ type: 'restore-window' }) } }
+        let excluded = false
+        let enteredFullscreen = false
+        let stream = null
+        try {
+            if (!screenshotCaps) screenshotCaps = await API.Invoke({ type: 'screenshot-caps' })
+            excluded = !!(screenshotCaps && screenshotCaps.excludeCapture)
+            // 取屏期间就显示黑底遮罩：避免用户看到旧画面/全屏动画，同时清掉上一次的选区
             toolbar.classList.remove('show')
             selDrag = null
             selRectPx = null
             selRectEl.classList.add('hidden')
             selMask.classList.remove('hidden')
-            resizeSel(c)
-            API.CallSys({ type: 'fullscreen', on: true })
+            selCanvas.getContext('2d').clearRect(0, 0, selCanvas.width, selCanvas.height)
+
+            if (excluded) {
+                // Windows 10 2004+：不最小化，窗口直接全屏并把自身从捕获中排除；
+                // 全屏后鼠标一定落在本窗口内，配合 cursor:none 不会把指针截进去
+                API.CallSys({ type: 'content-protection', on: true })
+                document.body.classList.add('cursor-none')
+                enteredFullscreen = true
+                const fsP = API.Invoke({ type: 'enter-fullscreen' })
+                stream = await openScreenStream()
+                await fsP
+                // 全屏完成后稍等，确保画面里的窗口与鼠标都已消失
+                await new Promise(r => setTimeout(r, 120))
+            } else {
+                // Linux/旧 Windows：最小化窗口避免截到自己；取屏与最小化动画并行
+                const hideAt = Date.now()
+                API.CallSys({ type: 'minimize-window' })
+                stream = await openScreenStream()
+                const left = 200 - (Date.now() - hideAt)
+                if (left > 0) await new Promise(r => setTimeout(r, left))
+            }
+            const c = snapshotStreamVideo(stream.v)
+            try { stream.track.stop() } catch (e) { /* 停止失败不影响截图数据 */ }
+            // 取屏完成后立即恢复鼠标显示，选区阶段仍然显示十字光标
+            document.body.classList.remove('cursor-none')
+            screenCanvasData = c
+            selPaintKey = ''
+            restored = true
+            if (excluded) {
+                // 已经是全屏，直接绘制冻结画面
+                resizeSel(c)
+            } else {
+                // 恢复窗口并全屏，由 fullscreen-state / resize 触发后续绘制
+                API.CallSys({ type: 'restore-fullscreen' })
+                // 兜底：极小概率下窗口尺寸事件没有触发，延迟再补一次绘制（同尺寸会被跳过）
+                setTimeout(() => {
+                    if (screenCanvasData === c && !selMask.classList.contains('hidden')) resizeSel(c)
+                }, 500)
+            }
             info('拖动鼠标选择区域；右键/Enter 剪切保存；Esc取消')
         } catch (e) {
+            if (stream) { try { stream.track.stop() } catch (err) { /* 忽略 */ } }
+            document.body.classList.remove('cursor-none')
+            API.CallSys({ type: 'content-protection', on: false })
+            if (enteredFullscreen) API.CallSys({ type: 'fullscreen', on: false })
             restoreWin()
+            selMask.classList.add('hidden')
             info('截屏失败: ' + ((e && e.message) ? e.message : e))
+        } finally {
+            screenshotBusy = false
         }
     }
 
@@ -2095,6 +2201,7 @@
     let selMap = null
     let selRectPx = null    // 已确定的选区（CSS 像素，相对 #sel-mask）
     let selDrag = null      // 拖动起点（CSS 像素，相对 #sel-mask）
+    let selPaintKey = ''    // 已绘制的画布尺寸/DPI，同尺寸重复调用不再重绘
 
     // 把截图画布铺满遮罩：背衬按设备像素，高 DPI 屏不被 CSS 放大而发虚；
     // 之后一律按 CSS 像素绘制，与鼠标坐标一致。此处只画底图，选区由 DOM 元素负责。
@@ -2102,13 +2209,18 @@
         // 窗口最小化/尺寸切换过程中会读到 0，此时保持上一帧，避免把画布清成空白
         const w = selCanvas.clientWidth, h = selCanvas.clientHeight
         if (!srcCanvas || w <= 0 || h <= 0) return
-        selDpr = window.devicePixelRatio || 1
+        const dpr = window.devicePixelRatio || 1
+        // 恢复窗口、全屏切换、resize 会连续触发多次；尺寸没变就不必再把整屏重绘一遍
+        const key = w + 'x' + h + '@' + dpr
+        if (key === selPaintKey) return
+        selDpr = dpr
         selCanvas.width = Math.round(w * selDpr)
         selCanvas.height = Math.round(h * selDpr)
         const ctx = selCanvas.getContext('2d')
         // 设过 width/height 后变换会重置，故此处重设
         ctx.setTransform(selDpr, 0, 0, selDpr, 0, 0)
-        ctx.imageSmoothingQuality = 'high'
+        // 截屏底图只用于选区参考，medium 足够且比 high 少一次高质量缩放采样
+        ctx.imageSmoothingQuality = 'medium'
         const s = Math.min(w / srcCanvas.width, h / srcCanvas.height)
         const dw = srcCanvas.width * s, dh = srcCanvas.height * s
         const ox = (w - dw) / 2, oy = (h - dh) / 2
@@ -2116,6 +2228,7 @@
         ctx.fillRect(0, 0, w, h)
         ctx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, ox, oy, dw, dh)
         selMap = { ox, oy, s, srcW: srcCanvas.width, srcH: srcCanvas.height }
+        selPaintKey = key
     }
 
     // 选区用独立 DOM 元素表示：不参与画布重绘，窗口尺寸变化/画布重画都不会把它抹掉
@@ -2193,8 +2306,14 @@
         selDrag = null
         selRectPx = null
         selMap = null
+        selPaintKey = ''
+        // 释放整屏画布占用的内存
+        selCanvas.width = 0
+        selCanvas.height = 0
         selRectEl.classList.add('hidden')
         selMask.classList.add('hidden')
+        document.body.classList.remove('cursor-none')
+        API.CallSys({ type: 'content-protection', on: false })
         API.CallSys({ type: 'fullscreen', on: false })
     }
 
@@ -2214,6 +2333,18 @@
             return
         }
         API.CallSys({ type: 'dir-select', path: f })
+    }
+    async function openAppDataDir() {
+        // 应用数据目录（配置、缓存、日志等）
+        const dir = await API.Invoke({ type: 'app-data-dir' })
+        if (dir) API.CallSys({ type: 'open-dir', path: dir })
+        else info('无法获取应用数据目录')
+    }
+    async function openShotDir() {
+        // 右键菜单「数据 → 打开截图目录」：默认截图保存位置，不存在时主进程会创建
+        const dir = await API.Invoke({ type: 'screenshot-dir' })
+        if (dir) API.CallSys({ type: 'open-dir', path: dir })
+        else info('无法获取截图目录')
     }
 
     // ============ 右键菜单 ============
@@ -2530,6 +2661,8 @@
 
     document.addEventListener('keydown', (e) => {
         if (selMask.classList.contains('hidden') === false) {
+            // 取屏尚未完成：屏蔽所有按键（包括 Esc），避免在画面就绪前退出后又被重新显示
+            if (screenshotBusy) { e.preventDefault(); return }
             // 截屏选择中屏蔽程序快捷键，避免误触删除/翻页等
             if (e.key === 'Escape') { exitScreenshot(); return }
             if (e.key === 'Enter') { cutScreen(); return }
@@ -2543,6 +2676,13 @@
         if (!ctxmenu.classList.contains('hidden') || !modemenu.classList.contains('hidden')) {
             if (e.key === 'Escape') { hideCtxMenu(); hideModeMenu() }
             return
+        }
+        // 标记绘图 / 添加水印模式：Enter 等同于点操作条上的「保存」。
+        // 焦点在水印操作条里时由它自己处理（该操作条会 stopPropagation），这里覆盖其余情况。
+        // 输入法正在组字时（中文输入的确认键也是 Enter）不触发保存。
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+            if (Draw.isActive()) { e.preventDefault(); saveScreen(); return }
+            if (Watermark.isActive()) { e.preventDefault(); Watermark.save(); return }
         }
         // 水印模式下按 Esc 退出（操作条已不再提供退出按钮）
         if (e.key === 'Escape' && Watermark.isActive()) {
@@ -2793,6 +2933,8 @@
             case 'del': delCurFile(); break
             case 'open': openImageDialog(); break
             case 'opendir': openCurDir(); break
+            case 'opendatadir': openAppDataDir(); break
+            case 'openshotdir': openShotDir(); break
             case 'copyfile': copyCurFile(); break
             case 'movefile': moveCurFile(); break
             case 'mark': markCur(); break
@@ -2925,10 +3067,14 @@
                 // 否则全屏时底部留白、图片不铺满（退出全屏时图片底部被状态栏遮挡同理）。
                 // 若窗口尺寸变化尚未生效，随后的 resize 事件也会触发 render，两次重绘幂等。
                 requestAnimationFrame(() => {
+                    // 截屏取屏/选择中：遮罩盖住整个窗口，只需按最终视口重算选区画布；
+                    // 底下的图片/标注不必重排重绘，省掉进入截屏时的一帧大图绘制
+                    if (!selMask.classList.contains('hidden')) {
+                        if (screenCanvasData) resizeSel(screenCanvasData)
+                        return
+                    }
                     resizeAnnot()
                     render()
-                    // 截屏选择中：全屏切换后按最终视口重算选区画布，保证清晰度与坐标映射
-                    if (screenCanvasData && !selMask.classList.contains('hidden')) resizeSel(screenCanvasData)
                 })
                 break
             case 'dialog-closed':
@@ -2938,6 +3084,9 @@
             case 'unsupported-file':
                 // 打开对话框/启动参数里出现不受支持的文件类型
                 info('不支持的图片格式: ' + (msg.data || ''))
+                break
+            case 'save-failed':
+                info('保存失败: ' + (msg.data || '写入文件出错'))
                 break
             case 'raw-cache-ready':
                 // RAW 缓存后台生成完毕，若当前正显示则该刷新
@@ -2996,8 +3145,12 @@
 
     // 视口尺寸变化
     window.addEventListener('resize', () => {
-        // 截屏选择中：重算选区画布，保证鼠标坐标与截图像素的映射正确（进出全屏会改变窗口尺寸）
-        if (screenCanvasData && !selMask.classList.contains('hidden')) resizeSel(screenCanvasData)
+        // 截屏取屏/选择中：遮罩覆盖整个窗口，只需要重算选区画布，
+        // 不必同时重排底下的图片/标注（进出全屏会改变窗口尺寸）
+        if (!selMask.classList.contains('hidden')) {
+            if (screenCanvasData) resizeSel(screenCanvasData)
+            return
+        }
         resizeAnnot()
         render()
     })

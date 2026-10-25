@@ -64,7 +64,7 @@
       <input type="text" id="draw-text" placeholder="文字内容（点击画面放置）" maxlength="200">
       <button class="btn" id="draw-undo" title="回退：撤销最后一次标注" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="draw-clear" title="清除标注：清空全部标注" aria-label="清除标注"><svg class="ico"><use href="#ico-clear" /></svg></button>
-      <button class="btn primary" id="draw-save" title="保存画面为图片" aria-label="保存画面为图片"><svg class="ico"><use href="#ico-save" /></svg></button>
+      <button class="btn primary" id="draw-save" title="保存画面为图片（Enter）" aria-label="保存画面为图片"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="draw-exit" title="退出标记绘图（标注会被清除）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
       <!-- 设置面板：点「设置」展开，三项参数纵排；再点「设置」或点面板外收起 -->
       <div id="draw-set-panel" class="hidden">
@@ -90,7 +90,7 @@
       <label class="wm-field">不透明度<input type="number" id="wm-opacity" min="0" max="100" step="1" value="55"></label>
       <label class="wm-field">粗细<input type="number" id="wm-weight" min="100" max="900" step="100" value="400" title="文字线条粗细：100 最细，900 最粗"></label>
       <label class="wm-field">颜色<input type="color" id="wm-color" value="#ffffff"></label>
-      <button class="btn primary" id="wm-save" title="保存水印图片（按原图分辨率输出到 watermarked 文件夹）" aria-label="保存水印图片"><svg class="ico"><use href="#ico-save" /></svg></button>
+      <button class="btn primary" id="wm-save" title="保存水印图片（Enter，按原图分辨率输出到 watermarked 文件夹）" aria-label="保存水印图片"><svg class="ico"><use href="#ico-save" /></svg></button>
     </div>
   </div>
 
@@ -189,6 +189,12 @@
       </div>
     </div>
     <div class="cm-sep"></div>
+    <div class="cm-item cm-parent">数据<span class="cm-arrow">&gt;</span>
+      <div class="cm-sub">
+        <div class="cm-item" data-cmd="opendatadir">打开数据目录</div>
+        <div class="cm-item" data-cmd="openshotdir">打开截图目录</div>
+      </div>
+    </div>
     <div class="cm-item cm-parent">关于<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
         <div class="cm-item" data-cmd="license">许可证</div>
@@ -347,13 +353,13 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">标注与截屏</div>
-          <p><b>标记绘图</b>：右键「标记绘图」开启（仅相框 / 原图模式）。操作条从左到右为设置、方框、圆形、直线、文字、回退、清除、保存、退出；颜色、线宽、字号在设置面板中调整。点选方框 / 圆形 / 直线后按住拖动绘制，按住 <kbd>Shift</kbd> 可约束为正方形 / 正圆 / 水平垂直或 45°；直线不按 <kbd>Shift</kbd> 时也会吸附近水平、垂直方向。在输入框写好文字后点画面放置。「回退」撤销上一次，「清除」清空，「保存」导出当前画面，「退出」关闭并清空</p>
-          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+D</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。保存完成后自动在新窗口打开刚保存的截图并进入标记绘图，可直接圈画标注，当前窗口不受影响</p>
+          <p><b>标记绘图</b>：右键「标记绘图」开启（仅相框 / 原图模式）。操作条从左到右为设置、方框、圆形、直线、文字、回退、清除、保存、退出；颜色、线宽、字号在设置面板中调整。点选方框 / 圆形 / 直线后按住拖动绘制，按住 <kbd>Shift</kbd> 可约束为正方形 / 正圆 / 水平垂直或 45°；直线不按 <kbd>Shift</kbd> 时也会吸附近水平、垂直方向。在输入框写好文字后点画面放置。「回退」撤销上一次，「清除」清空，「保存」（或 <kbd>Enter</kbd>）导出当前画面并在当前窗口重新打开保存结果（不会另开窗口），「退出」关闭并清空</p>
+          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+D</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。截图自动保存到系统图片目录下的 <code>picsee截图</code> 文件夹，不再弹出保存框；保存完成后自动在新窗口打开刚保存的截图并进入标记绘图，可直接圈画标注，当前窗口不受影响</p>
         </div>
 
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
-          <p><b>添加水印</b>：右键「添加水印」进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
+          <p><b>添加水印</b>：右键「添加水印」进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
           <p><b>旋转后保存</b>：工具栏左旋 / 右旋或 <kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd>；「旋转后保存」（<kbd>Ctrl+S</kbd>）输出到 rotaled 文件夹。JPEG 会真实旋转像素并沿用原图量化表 / 霍夫曼表重编码，手机照片的 EXIF 朝向也会写入像素，成品不依赖 EXIF 即可正确显示</p>
@@ -368,7 +374,7 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">其他</div>
-          <p><b>其他</b>：右键菜单可打开所在文件夹、全屏、GIF 播放/暂停；支持拖放图片到窗口打开</p>
+          <p><b>其他</b>：右键菜单可打开所在文件夹、全屏、GIF 播放/暂停；「数据」菜单可打开应用数据目录和默认截图目录；支持拖放图片到窗口打开</p>
         </div>
       </div>
       <div class="modal-btns">

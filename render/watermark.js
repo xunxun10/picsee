@@ -20,6 +20,7 @@
 //   Watermark.toggle()      开关水印模式
 //   Watermark.isActive()    是否处于水印模式（renderer 用来屏蔽平移等）
 //   Watermark.sync()        drawSingle 之后调用：同步画布几何并重绘
+//   Watermark.save()        保存水印图片（操作条「保存」与 Enter 共用）
 //   Watermark.exit()        退出水印模式
 (function (root) {
     'use strict'
@@ -233,9 +234,14 @@
         const m = measureTextBlock(ctx, o, size)
         const tw = m.tw
         const th = m.th
-        const pad = Math.max(2, Math.min(w, h) * 0.035)
+        const pad = Math.max(2, Math.min(w, h) * 0.025)
+        // 行框高度是字号的 1.5 倍，而中文字形的可见高度约为一个字号，
+        // 所以行框底边到可见文字底边还有 (行高 - 字号) / 2 的空白。
+        // 这里把它扣掉，让「看得见的底边」到图片底部正好是 pad；
+        // 否则大图上这段空白会随字号一起放大，底部显得很空。
+        const slack = (m.lh - size) / 2
         let cx = w / 2
-        let cy = h - pad - th / 2
+        let cy = h - pad - th / 2 + slack
         if (o.position === 'custom') {
             cx = o.x * w
             cy = o.y * h
@@ -244,9 +250,17 @@
         } else if (o.position === 'bottom-right') {
             cx = w - pad - tw / 2
         }
-        // 收敛到图片内；文字比图片还宽 / 高时居中，避免跑出画面
-        cx = (tw + pad * 2 >= w) ? w / 2 : Math.min(Math.max(cx, tw / 2 + pad), w - tw / 2 - pad)
-        cy = (th + pad * 2 >= h) ? h / 2 : Math.min(Math.max(cy, th / 2 + pad), h - th / 2 - pad)
+        // 收敛到图片内；文字比图片还宽 / 高时居中，避免跑出画面。
+        // 预设位置（下中 / 下左 / 下右）保留 pad，左右也留 pad；
+        // 自定义位置按「可见文字」而不是 1.5 倍行高的外框限制，这样拖到最下面 /
+        // 最左边时文字能真正贴边，不会留下看不见的最小边距。
+        const custom = o.position === 'custom'
+        const minCx = tw / 2 + (custom ? 0 : pad)
+        const maxCx = w - tw / 2 - (custom ? 0 : pad)
+        cx = (minCx >= maxCx) ? w / 2 : Math.min(Math.max(cx, minCx), maxCx)
+        const minCy = th / 2 + (custom ? -slack : pad)
+        const maxCy = h - th / 2 + (custom ? slack : 0)
+        cy = (minCy >= maxCy) ? h / 2 : Math.min(Math.max(cy, minCy), maxCy)
         return { cx, cy, w: tw, h: th, size, lines: m.lines, lh: m.lh }
     }
     // 从外框顶部算起，每行文字的中心 y；所有行共用同一中心线，形成居中的文字块
@@ -485,6 +499,17 @@
     function onPointerUp(e) {
         if (!drag) return
         drag = null
+        // 拖到边缘时 textBox 会把中心收回来；把实际显示的中心存下来，
+        // 避免保存值与显示值不一致导致下次拖动时跳一下。
+        if (canvas) {
+            const w = canvas.clientWidth
+            const h = canvas.clientHeight
+            if (w && h) {
+                const b = textBox(canvas.getContext('2d'), w, h, watermarkOptions())
+                customX = clamp01(b.cx / w, customX)
+                customY = clamp01(b.cy / h, customY)
+            }
+        }
         saveCfg()
         draw()
         if (e && e.pointerId !== undefined) {
@@ -653,10 +678,15 @@
         colorEl.addEventListener('change', saveCfg)
         el('wm-save').addEventListener('click', save)
 
-        // 操作条里的输入不触发全局快捷键（翻页 / 删除等），Esc 仍可退出
+        // 操作条里的输入不触发全局快捷键（翻页 / 删除等）；Esc 退出，Enter 保存。
+        // 输入法组字时的确认 Enter 不算保存。
         bar.addEventListener('keydown', (e) => {
             e.stopPropagation()
             if (e.key === 'Escape') exit()
+            else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault()
+                save()
+            }
         })
 
         canvas.addEventListener('pointerdown', onPointerDown)
@@ -667,5 +697,5 @@
         canvas.addEventListener('lostpointercapture', () => onPointerUp(null))
     }
 
-    root.Watermark = { init, toggle, isActive, sync, exit }
+    root.Watermark = { init, toggle, isActive, sync, save, exit }
 })(typeof self !== 'undefined' ? self : this)

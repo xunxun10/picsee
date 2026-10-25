@@ -133,6 +133,10 @@ html, body {
 /* 并排对比左侧那张：按钮左移，避开画面中央的「还原大小」与提示 */
 .choose-del.choose-del-shift { right: 52px; }
 
+/* 截屏取屏期间隐藏鼠标指针（Windows 全屏排除方案下使用） */
+body.cursor-none,
+body.cursor-none * { cursor: none !important; }
+
 /* 区域选择遮罩 */
 #sel-mask {
     position: fixed;

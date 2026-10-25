@@ -2,6 +2,7 @@
 const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, shell, nativeImage, screen, desktopCapturer, session } = require('electron')
 const fs = require('fs')
 const path = require('path')
+const os = require('os')
 const Exif = require('./util/exif')
 const ImageDate = require('./util/image-date')
 const JpegEncode = require('./util/jpeg-encode')
@@ -10,6 +11,33 @@ const { rotateBGRA } = require('./util/raw-rotate')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
+
+// Windows 10 2004（build 19041）起 WDA_EXCLUDEFROMCAPTURE 才会把窗口真正从捕获画面里移除；
+// 更旧的系统会表现为黑块，因此截屏只在受支持的系统上走「不最小化」流程。
+function CanExcludeFromCapture() {
+    if (!is_windows) return false
+    const m = /^10\.0\.(\d+)/.exec(os.release() || '')
+    return !!m && parseInt(m[1], 10) >= 19041
+}
+
+// 截屏默认保存目录：系统图片目录下的 picsee截图（自动创建）。
+function ScreenshotDir() {
+    let dir
+    try { dir = path.join(app.getPath('pictures'), 'picsee截图') }
+    catch (e) { dir = path.join(app.getPath('home'), 'picsee截图') }
+    fs.mkdirSync(dir, { recursive: true })
+    return dir
+}
+
+// 文件名沿用截屏时间戳，重名时追加 _1、_2……，不会覆盖旧截图。
+function ScreenshotSavePath(fileName) {
+    const dir = ScreenshotDir()
+    const ext = path.extname(fileName) || '.png'
+    const base = path.basename(fileName, ext) || 'screenshot'
+    let p = path.join(dir, base + ext)
+    for (let i = 1; fs.existsSync(p); i++) p = path.join(dir, base + '_' + i + ext)
+    return p
+}
 
 // ===== 多开支持：隔离各实例会互相争抢锁的会话数据目录 =====
 // 多个 Electron 实例共享同一 userData 时，Chromium 的磁盘缓存 / LevelDB（Local Storage 等）
@@ -61,6 +89,8 @@ if (instanceData) {
 }
 
 let G_MAIN_WINDOW = null
+// 截屏进入全屏的序号：退出截屏/普通全屏切换时递增，用于作废之前排队的全屏重试
+let G_CAPTURE_FS_SEQ = 0
 
 // 支持的图片后缀（与原生 GetFiles 保持一致，含 raw）
 const PIC_EXT = ['bmp', 'png', 'jpg', 'jpeg', 'jfif', 'gif', 'webp', 'avif', 'svg', 'ico', 'tiff', 'tif', 'crw', 'cr2', 'nef', 'raf', 'arw', 'rw2', 'dng', 'orf']
@@ -589,6 +619,9 @@ function createWindow() {
             contextIsolation: true,
             // 允许渲染进程加载本地图片文件，并严格限制为图片可被 <img>/canvas 读取
             webSecurity: true,
+            // 截屏回退路径会短暂最小化窗口，若让 Chromium 在后台节流定时器/rAF，
+            // 取屏与恢复窗口的工作会积压到还原后才执行，表现为「卡一下」
+            backgroundThrottling: false,
         }
     })
 
@@ -673,8 +706,10 @@ async function HandleInvoke(msg) {
                 return IsExist(msg.path)
             case 'dir-select':
                 return await OpenDirSelect(msg.path)
-            case 'open-dir':
-                try { shell.openPath(msg.path); return true } catch (e) { return false }
+            case 'open-dir': {
+                // shell.openPath 返回 Promise<string>：成功为空串，失败为错误描述，必须 await 才知道结果
+                try { return !(await shell.openPath(msg.path)) } catch (e) { return false }
+            }
             case 'open-external':
                 return await OpenExternal(msg.path)
             case 'open-in-new-instance':
@@ -758,6 +793,15 @@ async function HandleInvoke(msg) {
             }
             case 'app-dir':
                 return __dirname
+            case 'app-data-dir': {
+                // 应用数据目录（配置、缓存、日志等），不存在时创建，保证能打开
+                const dir = app.getPath('userData')
+                try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { /* 打不开时由渲染端提示 */ }
+                return dir
+            }
+            case 'screenshot-dir':
+                // 默认截图目录，不存在时创建
+                return ScreenshotDir()
             case 'file-size': {
                 if (!IsExist(msg.path)) return 0
                 try { return fs.statSync(msg.path).size } catch (e) { return 0 }
@@ -771,6 +815,29 @@ async function HandleInvoke(msg) {
                     author: 'xunxun10',
                     license: 'MIT',
                 }
+            case 'screenshot-caps':
+                // excludeCapture：可在不最小化窗口的情况下把自己从屏幕捕获中排除
+                return { excludeCapture: CanExcludeFromCapture() }
+            case 'enter-fullscreen': {
+                // 截屏用：切全屏并等 enter-full-screen 事件真正完成，避免取屏时窗口还没铺满
+                const win = G_MAIN_WINDOW
+                if (!win || win.isDestroyed()) return false
+                const notify = () => SendToWeb('send-to-web', { type: 'fullscreen-state', data: win.isFullScreen() })
+                if (win.isFullScreen()) { notify(); return true }
+                return await new Promise((resolve) => {
+                    let done = false
+                    const finish = (ok) => {
+                        if (done) return
+                        done = true
+                        notify()
+                        resolve(ok)
+                    }
+                    win.once('enter-full-screen', () => finish(true))
+                    win.setFullScreen(true)
+                    // 兜底：某些平台/窗口管理器不派发 enter-full-screen
+                    setTimeout(() => finish(win.isFullScreen()), 900)
+                })
+            }
             case 'license-text':
                 try { return fs.readFileSync(path.join(__dirname, 'LICENSE'), 'utf8') } catch (e) { return '' }
             default:
@@ -784,6 +851,24 @@ async function HandleInvoke(msg) {
 async function HandleWebMsg(msg) {
     if (!msg || !msg.type) return
     switch (msg.type) {
+        case 'open-dir': {
+            // 用系统文件管理器打开目录。渲染端通过 CallSys 单向发送，
+            // 只挂在 HandleInvoke 上会收不到，导致右键菜单点击无反应。
+            try {
+                const err = await shell.openPath(msg.path)
+                if (err) SendToWeb('trace', { level: 'error', msg: '打开目录失败: ' + err })
+            } catch (e) {
+                SendToWeb('trace', { level: 'error', msg: '打开目录失败: ' + e.message })
+            }
+            break
+        }
+        case 'dir-select': {
+            // 打开文件所在目录并选中该文件
+            try { await OpenDirSelect(msg.path) } catch (e) {
+                SendToWeb('trace', { level: 'error', msg: '打开所在文件夹失败: ' + e.message })
+            }
+            break
+        }
         case 'open-image-dialog': {
             const { canceled, filePaths } = await dialog.showOpenDialog(G_MAIN_WINDOW, {
                 title: '打开图片',
@@ -825,9 +910,18 @@ async function HandleWebMsg(msg) {
             break
         }
         case 'save-image': {
-            // msg: { path?, defaultName, filterExt, dataUrl } canvas dataURL -> 文件
-            // 带 path 时直接写入（配合 pick-save-path 两段式保存），不再弹对话框
+            // msg: { path?, defaultName, filterExt, dataUrl, autoDir } canvas dataURL -> 文件
+            // 带 path 时直接写入（配合 pick-save-path 两段式保存），不再弹对话框；
+            // autoDir='screenshot' 时写入默认截图目录，也不弹对话框
             let filePath = msg.path || ''
+            if (!filePath && msg.autoDir === 'screenshot') {
+                try {
+                    filePath = ScreenshotSavePath(msg.defaultPath || 'screenshot.png')
+                } catch (e) {
+                    SendToWeb('send-to-web', { type: 'save-failed', data: '无法创建截图目录: ' + e.message })
+                    break
+                }
+            }
             if (!filePath) {
                 const r = await dialog.showSaveDialog(G_MAIN_WINDOW, {
                     title: '保存图片',
@@ -845,6 +939,7 @@ async function HandleWebMsg(msg) {
                 SendToWeb('image-saved', filePath)
             } catch (e) {
                 SendToWeb('trace', { level: 'error', msg: '保存失败: ' + e.message })
+                SendToWeb('send-to-web', { type: 'save-failed', data: e.message })
             }
             break
         }
@@ -854,6 +949,36 @@ async function HandleWebMsg(msg) {
         case 'restore-window':
             if (G_MAIN_WINDOW) G_MAIN_WINDOW.restore()
             break
+        case 'restore-fullscreen': {
+            // 截屏用：先还原窗口，等还原完成后再切全屏。
+            // 在最小化状态下直接 setFullScreen 会被系统忽略，且紧跟 restore 调用也可能被吞掉，
+            // 所以以 'restore' 事件为准，事件后稍等再进全屏。
+            const win = G_MAIN_WINDOW
+            if (!win || win.isDestroyed()) break
+            const seq = ++G_CAPTURE_FS_SEQ
+            let entered = false
+            const enter = () => {
+                if (entered || win.isDestroyed() || seq !== G_CAPTURE_FS_SEQ) return
+                entered = true
+                if (!win.isFullScreen()) win.setFullScreen(true)
+                SendToWeb('send-to-web', { type: 'fullscreen-state', data: win.isFullScreen() })
+                // 还原动画刚结束时 setFullScreen 偶尔会被系统吞掉，稍后确认并同步一次真实状态
+                setTimeout(() => {
+                    if (seq !== G_CAPTURE_FS_SEQ || win.isDestroyed()) return
+                    if (!win.isFullScreen()) win.setFullScreen(true)
+                    SendToWeb('send-to-web', { type: 'fullscreen-state', data: win.isFullScreen() })
+                }, 250)
+            }
+            if (win.isMinimized()) {
+                win.once('restore', () => setTimeout(enter, 60))
+                // 兜底：个别窗口管理器不派发 restore 事件
+                setTimeout(() => { if (!win.isDestroyed() && !win.isMinimized()) enter() }, 600)
+                win.restore()
+            } else {
+                enter()
+            }
+            break
+        }
         case 'maximize-window':
             if (G_MAIN_WINDOW) {
                 if (G_MAIN_WINDOW.isMinimized()) G_MAIN_WINDOW.restore() // 先还原再最大化
@@ -863,8 +988,14 @@ async function HandleWebMsg(msg) {
         case 'set-window-title':
             if (G_MAIN_WINDOW && msg.title) G_MAIN_WINDOW.setTitle(msg.title)
             break
+        case 'content-protection':
+            // Windows 10 2004+：把窗口从屏幕捕获里排除（WDA_EXCLUDEFROMCAPTURE），
+            // 截屏时就不必最小化窗口，也不会把自身截进去
+            if (G_MAIN_WINDOW) G_MAIN_WINDOW.setContentProtection(!!msg.on)
+            break
         case 'fullscreen': {
             if (!G_MAIN_WINDOW) return
+            G_CAPTURE_FS_SEQ++   // 作废截屏流程里排队的全屏重试
             if (msg.on) G_MAIN_WINDOW.setFullScreen(true)
             else G_MAIN_WINDOW.setFullScreen(false)
             SendToWeb('send-to-web', { type: 'fullscreen-state', data: G_MAIN_WINDOW.isFullScreen() })
