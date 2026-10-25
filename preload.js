@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 主进程 -> 渲染进程
     OnSysCall: (callback) => ipcRenderer.on('send-to-web', (_e, d) => callback(d)),
     OnError: (callback) => ipcRenderer.on('error-on-bg', (_e, d) => callback(d)),
-    OnStartupOpenImage: (callback) => ipcRenderer.on('startup-open-image', (_e, p) => callback(p)),
+    OnStartupOpenImage: (callback) => ipcRenderer.on('startup-open-image', (_e, p, draw) => callback(p, !!draw)),
     OnOpenImageFiles: (callback) => ipcRenderer.on('open-image-files', (_e, p) => callback(p)),
     OnImageSaved: (callback) => ipcRenderer.on('image-saved', (_e, p) => callback(p)),
     OnTrace: (callback) => ipcRenderer.on('trace', (_e, p) => callback(p)),

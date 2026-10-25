@@ -201,7 +201,7 @@ html, body {
 /* 标记绘图 / 添加水印操作条：进入对应模式后显示（两者共用一套外观，只显示其中一个） */
 #draw-bar, #wm-bar {
     position: absolute;
-    top: 10px;
+    top: 6px;
     left: 10px;
     z-index: 40;
     max-width: calc(100% - 20px);

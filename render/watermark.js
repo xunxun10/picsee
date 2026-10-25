@@ -28,7 +28,6 @@
     const FONT_FAMILY = '"Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif'
     const DATE_TOKEN = '{date}'
     const TEXT_DEF = '{date}'   // 默认只显示日期
-    const DATE_DEF = true
     const OPACITY_DEF = 55
     const WEIGHT_DEF = 400      // 文字线条粗细（font-weight），默认常规，比原来的粗体细
     const WEIGHT_MIN = 100
@@ -115,16 +114,17 @@
             weight: clampNum(weightEl.value, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF),
         }
     }
-    // 组装最终水印文字：勾选日期时把 {date} 替换为日期，没有占位符则追加在末尾
+    // 组装最终水印文字：勾选日期时把 {date} 替换为日期。
+    // {date} 是显示占位符，只有文字里保留它才会显示日期，不再自动追加到末尾。
     function watermarkOptions() {
         const st = currentStyle()
         // 输入框是单行，支持用字面量 \n 表示换行（也兼容直接粘贴进来的真实换行）
         let text = textEl.value.replace(/\\n/g, '\n').trim()
         const withDate = dateEl.checked
         const date = dateInfo && dateInfo.date ? dateInfo.date : ''
+        const useDate = !!(withDate && date && text.indexOf(DATE_TOKEN) >= 0)
         if (withDate && date) {
-            if (text.indexOf(DATE_TOKEN) >= 0) text = text.split(DATE_TOKEN).join(date)
-            else text = text ? text + ' ' + date : date
+            if (useDate) text = text.split(DATE_TOKEN).join(date)
         } else {
             // 未勾选日期，或日期还没解析出来时，占位符不显示，
             // 避免把 {date} 原样印到图上；逐行清理，保留换行结构
@@ -141,16 +141,15 @@
             weight: st.weight,
             x: customX,
             y: customY,
-            dateUsed: !!(withDate && date),
-            dateSource: withDate && date ? dateInfo.source : '',
-            dateGuessed: !!(withDate && date && dateInfo.guessed),
+            dateUsed: useDate,
+            dateSource: useDate ? dateInfo.source : '',
+            dateGuessed: !!(useDate && dateInfo.guessed),
         }
     }
     function saveCfg() {
         try {
             localStorage.setItem(CFG_KEY, JSON.stringify({
                 text: textEl.value,
-                date: dateEl.checked,
                 position: posEl.value,
                 opacity: clampNum(opacityEl.value, 0, 100, OPACITY_DEF),
                 weight: clampNum(weightEl.value, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF),
@@ -167,13 +166,46 @@
         // 没有配置（首次打开 / 存储被清空）时回落到默认值：
         // 文字只显示日期、位置下右、不透明度 55%、常规粗细、白色
         textEl.value = typeof o.text === 'string' ? o.text : TEXT_DEF
-        dateEl.checked = typeof o.date === 'boolean' ? o.date : DATE_DEF
+        // 复选框以文字里是否保留 {date} 为准，载入时也保持一致
+        dateEl.checked = textEl.value.indexOf(DATE_TOKEN) >= 0
         posEl.value = POSITIONS.includes(o.position) ? o.position : POSITION_DEF
         opacityEl.value = isFinite(o.opacity) ? clampNum(o.opacity, 0, 100, OPACITY_DEF) : OPACITY_DEF
         weightEl.value = isFinite(o.weight) ? clampNum(o.weight, WEIGHT_MIN, WEIGHT_MAX, WEIGHT_DEF) : WEIGHT_DEF
         colorEl.value = /^#[0-9a-f]{6}$/i.test(o.color || '') ? o.color : COLOR_DEF
         customX = clamp01(o.x, 0.5)
         customY = clamp01(o.y, 0.92)
+    }
+
+    // ===== 日期占位符 =====
+    // 勾选日期：文字里没有 {date} 就补到末尾；空文字则只保留占位符
+    function addDateToken() {
+        if (textEl.value.indexOf(DATE_TOKEN) >= 0) return
+        const v = textEl.value
+        if (!v.trim()) {
+            textEl.value = DATE_TOKEN
+            return
+        }
+        textEl.value = v.replace(/[ \t]+$/, '') + ' ' + DATE_TOKEN
+    }
+    // 取消日期：移除文字里的 {date}；占位符独占一行时整行删掉，避免留下空行
+    function removeDateToken() {
+        if (textEl.value.indexOf(DATE_TOKEN) < 0) return
+        const out = []
+        textEl.value.split('\n').forEach((line) => {
+            if (line.indexOf(DATE_TOKEN) < 0) { out.push(line); return }
+            const cleaned = line.split(DATE_TOKEN).join('').replace(/[ \t]{2,}/g, ' ').trim()
+            if (cleaned) out.push(cleaned)
+        })
+        textEl.value = out.join('\n').trim()
+    }
+
+    // 文字里是否还有 {date}，日期复选框跟着同步：
+    // 手动删掉占位符时取消勾选，手动加回来时自动勾选
+    function syncDateCheckbox() {
+        const has = textEl.value.indexOf(DATE_TOKEN) >= 0
+        if (dateEl.checked === has) return
+        dateEl.checked = has
+        updateDateNote()
     }
 
     // ===== 水印排版 =====
@@ -478,12 +510,14 @@
         const f = hook && hook.currentFile ? hook.currentFile() : ''
         if (!f) { info('请先打开一张图片'); return }
         file = f
-        // 日期还没解析完就保存会漏掉日期，先等解析结果
-        if (dateEl.checked && dateLoading) { info('正在解析日期，请稍候'); return }
+        // 日期还没解析完就保存会漏掉日期，先等解析结果。
+        // 只有文字里保留 {date} 占位符时才需要等，否则日期根本不会显示。
+        const needDate = dateEl.checked && textEl.value.indexOf(DATE_TOKEN) >= 0
+        if (needDate && dateLoading) { info('正在解析日期，请稍候'); return }
         const o = watermarkOptions()
         if (!o.text) {
-            if (dateEl.checked) info('未解析到可用日期，请输入水印文字')
-            else info('请输入水印文字，或勾选「日期」')
+            if (needDate && !dateInfo) info('未解析到可用日期，请输入水印文字')
+            else info('请输入水印文字（日期位置用 {date} 表示）')
             return
         }
         if (!hook.invoke || !hook.loadFull) return
@@ -520,9 +554,9 @@
 
     // ===== 模式开关 =====
     // 操作条居中显示；若窗口宽度不足以完整放下一行控件，请主进程把窗口加宽
-    // （受屏幕工作区限制，加宽后仍放不下时操作条才会自然换行）。
+    // （受屏幕工作区限制，加宽后仍放不下时操作条才会自然换行）；高度不够时再请求加高。
     function fitBar() {
-        if (!active || !bar || !hook || !hook.widenWindow) return
+        if (!active || !bar || !hook) return
         const prevWidth = bar.style.width
         const prevMax = bar.style.maxWidth
         bar.style.width = 'max-content'
@@ -531,7 +565,11 @@
         bar.style.width = prevWidth
         bar.style.maxWidth = prevMax
         const avail = document.documentElement.clientWidth || window.innerWidth
-        if (need > avail) hook.widenWindow(need)
+        const p = (need > avail && hook.widenWindow) ? hook.widenWindow(need) : null
+        // 宽度调整完成（或无需调整）后再量高度：换行与否会改变操作条高度
+        const room = () => { if (active && bar && hook.ensureRoom) hook.ensureRoom(bar) }
+        if (p && p.then) p.then(room, room)
+        else room()
     }
     function start() {
         if (active) return
@@ -586,9 +624,19 @@
 
         loadCfg()
 
-        textEl.addEventListener('input', draw)
-        textEl.addEventListener('change', saveCfg)
+        textEl.addEventListener('input', () => {
+            syncDateCheckbox()
+            draw()
+        })
+        textEl.addEventListener('change', () => {
+            syncDateCheckbox()
+            saveCfg()
+        })
         dateEl.addEventListener('change', () => {
+            // 勾选 / 取消日期时同步文字里的 {date} 占位符：
+            // 勾选时没有占位符就补上，取消时已有占位符就移除
+            if (dateEl.checked) addDateToken()
+            else removeDateToken()
             saveCfg()
             updateDateNote()
             draw()

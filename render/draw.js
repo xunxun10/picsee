@@ -397,9 +397,10 @@
     }
 
     // ===== 模式开关 =====
-    // 操作条居中显示；窗口宽度不足时请求主进程加宽（与添加水印操作条同一套逻辑）
+    // 操作条居中显示；窗口宽度不足时请求主进程加宽（与添加水印操作条同一套逻辑）；
+    // 高度不够时再请求加高，避免操作条压住图片。
     function fitBar() {
-        if (!active || !bar || !hook || !hook.widenWindow) return
+        if (!active || !bar || !hook) return
         const prevWidth = bar.style.width
         const prevMax = bar.style.maxWidth
         bar.style.width = 'max-content'
@@ -408,7 +409,11 @@
         bar.style.width = prevWidth
         bar.style.maxWidth = prevMax
         const avail = document.documentElement.clientWidth || window.innerWidth
-        if (need > avail) hook.widenWindow(need)
+        const p = (need > avail && hook.widenWindow) ? hook.widenWindow(need) : null
+        // 宽度调整完成（或无需调整）后再量高度：换行与否会改变操作条高度
+        const room = () => { if (active && bar && hook.ensureRoom) hook.ensureRoom(bar) }
+        if (p && p.then) p.then(room, room)
+        else room()
     }
     function start() {
         if (active) return

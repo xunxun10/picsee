@@ -1009,6 +1009,22 @@
         })
     }
 
+    // ============ 操作条空间 ============
+    // 标记绘图 / 添加水印的操作条浮在视口顶部。进入这两种模式时把窗口整体加高
+    // 2 倍「操作条高度 + 距顶部的边距」，给操作条腾出空间；
+    // 只改窗口尺寸，不改变原有的图片排版逻辑。
+    // 加过一次就不再重复加，避免反复进出模式让窗口一路长高。
+    let barRoomGrown = false
+    function ensureBarRoom(bar) {
+        if (barRoomGrown || !bar || bar.classList.contains('hidden')) return
+        // bottom = 操作条距视口顶部的边距 + 操作条高度，两倍后即为要增加的高度
+        const barBox = Math.round(bar.getBoundingClientRect().bottom)
+        if (barBox <= 0) return
+        API.Invoke({ type: 'grow-window', height: barBox * 2 }).then((r) => {
+            if (r && r.changed) barRoomGrown = true
+        })
+    }
+
     // ============ 标注绘图 ============
     // 具体实现见 render/draw.js（操作条、颜色/粗细/字号、笔画与文字、参数记忆都在该模块内），
     // 这里只注入宿主回调：提示、整屏重绘、导出当前画面与视口尺寸。
@@ -1018,8 +1034,10 @@
         saveScreen,
         viewW,
         viewH,
-        // 标记绘图操作条比窗口还宽时，同样请求主进程加宽窗口
+        // 操作条比窗口还宽时加宽窗口
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        // 进入标记绘图时把窗口整体加高 2 倍操作条高度，给操作条腾出空间
+        ensureRoom: ensureBarRoom,
     })
     // 标注画布与视口等大，尺寸变化时交给模块重设（各重绘点仍按这个名字调用）
     const resizeAnnot = () => Draw.resize()
@@ -1035,10 +1053,13 @@
         normFromClient: imgNormFromClient,
         // 水印操作条比窗口还宽时，让主进程把窗口加宽到能完整显示
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        // 进入水印模式时把窗口整体加高 2 倍操作条高度，给操作条腾出空间
+        ensureRoom: ensureBarRoom,
     })
 
     // ============ 保存画面 ============
-    // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板（对应原 OnSaveScreen / OnCutScreenCut）
+    // 保存完成后的附加动作：open=用系统默认程序打开、clip=放入剪贴板并在新窗口打开截图进入标注
+    //（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
     // 保存时若要给用户额外说明（如透明画面被改存为 PNG），在此暂存并在保存完成后提示
     let pendingSaveNote = ''
@@ -1107,8 +1128,16 @@
             pendingSaveNote = ''
         }
         if (!act || !p) return
-        if (act.indexOf('clip') >= 0) API.Invoke({ type: 'clipboard-put-files', files: [p] })
         if (act.indexOf('open') >= 0) API.Invoke({ type: 'open-external', path: p })
+        // 截屏保存（clip）：放入剪贴板的同时，用新实例打开刚保存的截图并直接进入标记绘图。
+        // 开新窗口而不是替换当前画面，当前窗口的浏览位置、模式与缩放都不受影响。
+        if (act.indexOf('clip') >= 0) {
+            API.Invoke({ type: 'clipboard-put-files', files: [p] })
+            API.Invoke({ type: 'open-in-new-instance', path: p, draw: true }).then((r) => {
+                if (r && r.ok) info('截图已保存，已在新窗口打开并进入标注')
+                else info('截图已保存，但新窗口打开失败' + (r && r.err ? ': ' + r.err : ''))
+            })
+        }
     }
 
     // 将当前图片（原图分辨率）与标注合成为离屏 canvas。
@@ -2789,7 +2818,6 @@
             case 'saverot': saveRotal(); break
             case 'makeicon': showIconDlg(); break
             case 'screenshot': doScreenshot(); break
-            case 'cancut': exitScreenshot(); break
             case 'gifswitch': toggleGif(); break
             case 'fullscreen': API.CallSys({ type: 'fullscreen', on: true }); break
             case 'help': showHelp(); break
@@ -2866,7 +2894,21 @@
 
     // 主进程事件：启动参数打开、对话框选择、保存完成
     // 注意：这些消息由主进程用各自频道下发，须用 preload 暴露的对应方法接收
-    API.OnStartupOpenImage((p) => { if (p) openFile(p) })
+    // 截屏保存后拉起的新实例带 --draw：打开图片后直接进入标记绘图，用户无需再点菜单
+    API.OnStartupOpenImage(async (p, draw) => {
+        if (!p) return
+        try {
+            await openFile(p)
+        } catch (e) {
+            info('无法显示: ' + ((e && e.message) || fileBase(p)))
+            return
+        }
+        if (!draw || !State.hasImage) return
+        if (!Draw.isActive()) Draw.toggle()
+        // 操作条显示后再按最终视口尺寸对齐标注画布（窗口尺寸刚被 FitWindowToImage 调过）
+        Draw.resize()
+        info('可直接在截图上标注')
+    })
     API.OnOpenImageFiles((arr) => {
         State.dialogOpening = false
         if (arr && arr.length) openFile(arr[0])

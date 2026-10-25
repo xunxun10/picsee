@@ -363,14 +363,40 @@ function OpenExternal(fp) {
     return shell.openPath(fp)
 }
 
+// 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入标记绘图，
+// 当前窗口的浏览位置、模式、缩放都保持不变。
+// 开发模式下 process.execPath 是 electron 可执行文件，需要把应用目录作为首个参数；
+// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入标记绘图。
+function OpenInNewInstance(fp, draw) {
+    if (!fp || !IsExist(fp)) return { ok: false, err: '文件不存在' }
+    const { spawn } = require('child_process')
+    const args = []
+    if (!app.isPackaged) args.push(app.getAppPath())
+    args.push(fp)
+    if (draw) args.push('--draw')
+    try {
+        const child = spawn(process.execPath, args, {
+            detached: true, // 新进程独立运行，当前窗口后续关掉也不影响它
+            stdio: 'ignore',
+        })
+        child.on('error', (e) => {
+            SendToWeb('trace', { level: 'error', msg: '新窗口打开失败: ' + e.message })
+        })
+        child.unref()
+        return { ok: true }
+    } catch (e) {
+        return { ok: false, err: e.message }
+    }
+}
+
 // 应用自身占用的额外尺寸：状态栏 26px + 相框模式图片四周各留 5px 边距
 const UI_PAD_W = 10
 const UI_PAD_H = 26 + 10
 
 // 窗口最小尺寸（与 createWindow 的 minWidth/minHeight 共用同一组值，
 // 贴合图片时按同一上限计算居中位置，避免被最小尺寸截断后位置偏掉）
-const MIN_WIN_W = 600
-const MIN_WIN_H = 400
+const MIN_WIN_W = 1200
+const MIN_WIN_H = 800
 
 // 轻量读取图片像素尺寸：只解析文件头，避免为大图做整幅解码。
 // 覆盖 JPEG/PNG/GIF/BMP，其余格式回退到 Electron 解码。
@@ -511,10 +537,32 @@ function WidenWindow(contentWidth) {
     return { ok: true, changed: true }
 }
 
+// 按需要的额外内容高度把窗口加高（只加高、不缩小），用于标记绘图 / 水印操作条
+// 放不下时让图片保持原大小。保持水平位置与「可见区域」的纵向中心，并限制在屏幕工作区内。
+function GrowWindowHeight(extra) {
+    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return { ok: false, changed: false }
+    if (G_MAIN_WINDOW.isFullScreen() || G_MAIN_WINDOW.isMaximized()) return { ok: true, changed: false }
+    const need = Math.ceil(Number(extra))
+    if (!isFinite(need) || need <= 0) return { ok: true, changed: false }
+    const b = G_MAIN_WINDOW.getBounds()
+    let dsp = null
+    try { dsp = screen.getDisplayMatching(b) } catch (e) { dsp = null }
+    if (!dsp) dsp = screen.getPrimaryDisplay()
+    const wa = dsp.workArea
+    const targetH = Math.min(wa.height, b.height + need)
+    if (targetH <= b.height) return { ok: true, changed: false }
+    const cy = b.y + b.height / 2
+    const y = Math.round(Math.max(wa.y, Math.min(wa.y + wa.height - targetH, cy - targetH / 2)))
+    G_MAIN_WINDOW.setBounds({ x: b.x, y, width: b.width, height: targetH })
+    return { ok: true, changed: true }
+}
+
 // 构造窗口
 function createWindow() {
     let startFile = null
     let unsupportedArg = null
+    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入标记绘图
+    const startDraw = process.argv.slice(1).some((a) => a === '--draw')
     // 解析启动参数中的图片路径
     for (const arg of process.argv.slice(1)) {
         if (PIC_EXT_RE.test(arg)) {
@@ -530,8 +578,8 @@ function createWindow() {
         width: 1200,
         height: 800,
         center: true, // 初始即居中，避免贴合图片尺寸前窗口停在系统默认位置
-        minWidth: 600,
-        minHeight: 400,
+        minWidth: MIN_WIN_W,
+        minHeight: MIN_WIN_H,
         autoHideMenuBar: false,
         icon: path.join(__dirname, 'res', 'icon.ico'),
         backgroundColor: '#e6e6e6',
@@ -555,7 +603,7 @@ function createWindow() {
             await FitWindowToImage(startFile)
         } finally {
             if (startFile) {
-                G_MAIN_WINDOW.webContents.send('startup-open-image', startFile)
+                G_MAIN_WINDOW.webContents.send('startup-open-image', startFile, startDraw)
             } else if (unsupportedArg) {
                 SendToWeb('send-to-web', { type: 'unsupported-file', data: path.basename(unsupportedArg) })
             }
@@ -629,6 +677,9 @@ async function HandleInvoke(msg) {
                 try { shell.openPath(msg.path); return true } catch (e) { return false }
             case 'open-external':
                 return await OpenExternal(msg.path)
+            case 'open-in-new-instance':
+                // 截屏保存后在新窗口打开截图（draw=打开后进入标记绘图），不影响当前窗口
+                return OpenInNewInstance(msg.path, !!msg.draw)
             case 'exif-info':
                 return Exif.ReadExifInfo(msg.path)
             case 'image-date':
@@ -688,6 +739,9 @@ async function HandleInvoke(msg) {
             case 'widen-window':
                 // 水印操作条较宽：窗口不够宽时加宽到能完整显示一行控件
                 return WidenWindow(msg.width)
+            case 'grow-window':
+                // 标记绘图 / 水印操作条较高：窗口不够高时加高，避免压住图片
+                return GrowWindowHeight(msg.height)
             case 'pick-save-path': {
                 // 只弹保存对话框并返回路径，不编码：渲染端按扩展名决定存 PNG（无损）还是 JPEG，
                 // 避免一律 PNG 让照片体积膨胀近十倍。默认格式由 defaultPath 的扩展名决定。
