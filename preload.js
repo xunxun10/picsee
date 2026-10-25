@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     OnTrace: (callback) => ipcRenderer.on('trace', (_e, p) => callback(p)),
     OnAppLog: (callback) => ipcRenderer.on('app-log', (_e, msg) => callback(msg)),
     OnAiInpaintProgress: (callback) => ipcRenderer.on('ai-inpaint-progress', (_e, d) => callback(d)),
+    OnComfyuiStatus: (callback) => ipcRenderer.on('comfyui-status', (_e, d) => callback(d)),
 
     // 渲染进程 -> 主进程（单向）
     CallSys: (msg) => ipcRenderer.send('send-to-bgsys', msg),

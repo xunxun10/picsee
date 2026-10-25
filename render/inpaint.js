@@ -61,6 +61,8 @@
     const AI_MARGIN_MIN = 96
     const AI_MARGIN_MAX = 512
     const AI_DEFAULT_PROMPT = '将涂抹区域替换为与周围环境自然衔接的干净背景，保持原有光照、亮度、色彩、纹理和透视一致，不要出现新的物体、黑色阴影或暗角。'
+    // 本地 Flux Fill 用英文提示词效果更稳定；和云端提示词分开记忆，切换引擎时自动换回
+    const LOCAL_AI_DEFAULT_PROMPT = 'plain empty background matching the scene with soft even lighting and natural color, no objects, no text, no symbols, no dark shadows'
 
     let hook = null
     let active = false
@@ -126,9 +128,53 @@
     let aiProgressTimer = null
     let aiCfg = null             // 主进程返回的 AI 配置（不含完整 Key）
     let aiCfgLoaded = false      // 是否已读过配置（避免初始默认语句覆盖配置里的提示词）
-    let aiPromptStored = false   // localStorage 里是否已有提示词（含用户清空后的空串）
+    let aiPromptStored = { cloud: false, local: false } // localStorage 里是否已有对应引擎的提示词
+    let aiPromptValues = { cloud: '', local: '' }
+    let aiPromptEngine = 'cloud' // 提示词输入框当前对应哪个引擎
     let aiReady = false          // 是否已保存 API Key
     let aiCfgSeq = 0             // 配置读取竞态保护
+
+    // 本地 AI（ComfyUI + Flux Fill）
+    let aiLocalEl = null
+    let aiLocalSetEl = null
+    let aiLocalStartEl = null
+    let aiLocalLogBtnEl = null
+    let aiLocalDlg = null
+    let aiLocalHelpDlg = null
+    let aiLocalDirEl = null
+    let aiLocalUrlEl = null
+    let aiLocalUnetEl = null
+    let aiLocalClipEl = null
+    let aiLocalT5El = null
+    let aiLocalVaeEl = null
+    let aiLocalStepsEl = null
+    let aiLocalGuidanceEl = null
+    let aiLocalMaxSideEl = null
+    let aiLocalSeedEl = null
+    let aiLocalNegativeEl = null
+    let aiLocalAutoStartEl = null
+    let aiLocalPresetEl = null
+    let aiLocalPresetNoteEl = null
+    let aiLocalPresetResetEl = null
+    let aiLocalArchEl = null
+    let aiLocalCheckpointEl = null
+    let aiLocalFluxModelsEl = null
+    let aiLocalSdModelEl = null
+    let aiLocalStatusEl = null
+    let aiLocalDlgStatusEl = null
+    let aiLocalLogDlg = null
+    let aiLocalLogTextEl = null
+    let aiLocalLogMetaEl = null
+    let aiLocalLogAutoEl = null
+    let aiLocalLogTimer = 0
+    let localCfg = null
+    let localCfgLoaded = false
+    let localCfgSeq = 0
+    // 最近一次套用的内置方案：手动改参后下拉会变成「自定义」，重置仍能找回它
+    let lastLocalPresetId = ''
+    let localStatus = { state: 'stopped', running: false, starting: false, managed: false, pid: 0 }
+    let localStartPending = false
+    let localWatchTimer = 0
 
     const el = (id) => document.getElementById(id)
     const info = (msg) => { if (hook && hook.info) hook.info(msg) }
@@ -189,12 +235,19 @@
     }
 
     // ===== 配置记忆 =====
+    function capturePromptInput() {
+        if (!aiPromptEl) return
+        aiPromptValues[aiPromptEngine] = aiPromptEl.value
+        aiPromptStored[aiPromptEngine] = true
+    }
     function saveCfg() {
         try {
+            capturePromptInput()
             localStorage.setItem(CFG_KEY, JSON.stringify({
                 brush: brushPx(),
                 quality: qualityEl.value,
-                aiPrompt: aiPromptEl ? aiPromptEl.value : '',
+                aiPrompt: aiPromptValues.cloud,
+                aiPrompts: aiPromptValues,
                 aiFull: !!(aiFullEl && aiFullEl.checked),
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
@@ -205,9 +258,18 @@
             if (!o) return
             if (isFinite(o.brush)) brushEl.value = clampNum(o.brush, BRUSH_MIN, BRUSH_MAX, BRUSH_DEF)
             if (QUALITY[o.quality]) qualityEl.value = o.quality
-            if (typeof o.aiPrompt === 'string' && aiPromptEl) {
-                aiPromptEl.value = o.aiPrompt
-                aiPromptStored = true
+            const aps = o.aiPrompts && typeof o.aiPrompts === 'object' ? o.aiPrompts : null
+            if (aps) {
+                for (const key of ['cloud', 'local']) {
+                    if (typeof aps[key] === 'string') {
+                        aiPromptValues[key] = aps[key]
+                        aiPromptStored[key] = true
+                    }
+                }
+            } else if (typeof o.aiPrompt === 'string') {
+                // 兼容旧版本只有一条提示词的配置：作为云端提示词
+                aiPromptValues.cloud = o.aiPrompt
+                aiPromptStored.cloud = true
             }
             if (o.aiFull === true && aiFullEl) aiFullEl.checked = true
             // AI 调用次数是「本次打开软件后」的统计，只放内存，不写入 localStorage，
@@ -230,23 +292,76 @@
         aiEl.title = label
         aiEl.setAttribute('aria-label', label)
     }
-    // 提示词为空时回填内置默认语句；配置里的旧提示词由 refreshAiConfig 做升级兼容。
-    // 输入框内容由 saveCfg 持久化到 localStorage，重置按钮也走这里。
-    function ensureAiPrompt() {
-        if (aiPromptEl && !aiPromptEl.value.trim()) {
-            aiPromptEl.value = AI_DEFAULT_PROMPT
+    function localAiOn() {
+        return !!(aiLocalEl && aiLocalEl.getAttribute('aria-pressed') === 'true')
+    }
+    function aiAnyOn() {
+        return aiOn() || localAiOn()
+    }
+    function setLocalAiButton(on) {
+        if (!aiLocalEl) return
+        const label = on
+            ? '本地 AI 填充：已启用，点击关闭（ComfyUI + Flux Fill）'
+            : '本地 AI 填充（ComfyUI + Flux Fill）：已关闭，点击启用'
+        aiLocalEl.setAttribute('aria-pressed', on ? 'true' : 'false')
+        aiLocalEl.classList.toggle('on', !!on)
+        aiLocalEl.title = label
+        aiLocalEl.setAttribute('aria-label', label)
+    }
+    function defaultAiPrompt(engine) {
+        return engine === 'local' ? LOCAL_AI_DEFAULT_PROMPT : AI_DEFAULT_PROMPT
+    }
+    // 提示词输入框当前显示哪个引擎的语句：切换引擎时把旧内容存起来，再换出另一条
+    function switchPromptEngine(engine) {
+        const next = engine === 'local' ? 'local' : 'cloud'
+        if (aiPromptEl && aiPromptEngine !== next) {
+            aiPromptValues[aiPromptEngine] = aiPromptEl.value
+            aiPromptStored[aiPromptEngine] = true
+            aiPromptEngine = next
+            aiPromptEl.value = aiPromptValues[next] || defaultAiPrompt(next)
+            saveCfg()
+        } else {
+            aiPromptEngine = next
         }
     }
-    function currentAiPrompt() {
-        const v = aiPromptEl ? aiPromptEl.value.trim() : ''
-        return v || AI_DEFAULT_PROMPT
+    // 提示词为空时回填内置默认语句；配置里的旧提示词由 refreshAiConfig 做升级兼容。
+    // 输入框内容由 saveCfg 持久化到 localStorage，重置按钮也走这里。
+    function ensureAiPrompt(engine) {
+        const e = engine || aiPromptEngine
+        if (!aiPromptEl) return
+        if (e !== aiPromptEngine) {
+            aiPromptValues[e] = aiPromptValues[e] || defaultAiPrompt(e)
+            return
+        }
+        if (!aiPromptEl.value.trim()) {
+            aiPromptEl.value = defaultAiPrompt(e)
+        }
+    }
+    function currentAiPrompt(engine) {
+        const e = engine || aiPromptEngine
+        if (e === aiPromptEngine) {
+            const v = aiPromptEl ? aiPromptEl.value.trim() : ''
+            return v || defaultAiPrompt(e)
+        }
+        return String(aiPromptValues[e] || '').trim() || defaultAiPrompt(e)
+    }
+    // 第二行的按钮只在对应模式开启时出现：云端齿轮跟云端 AI，本地齿轮 / 日志 / 重启跟本地 AI
+    function updateAiToolsVisibility() {
+        if (aiSetEl) aiSetEl.classList.toggle('hidden', !aiOn())
+        if (aiLocalSetEl) aiLocalSetEl.classList.toggle('hidden', !localAiOn())
+        if (aiLocalLogBtnEl) aiLocalLogBtnEl.classList.toggle('hidden', !localAiOn())
+        if (aiLocalStartEl) aiLocalStartEl.classList.toggle('hidden', !localAiOn())
+    }
+    function updatePromptRow() {
+        if (aiPromptRowEl) aiPromptRowEl.classList.toggle('hidden', !aiAnyOn())
+        updateAiToolsVisibility()
     }
     function updateAiCount() {
         const total = aiCallStats.success + aiCallStats.failed
         if (aiCountEl) {
             aiCountEl.textContent = '本次 AI 调用 ' + total + ' 次'
             aiCountEl.title = '本次打开软件后的 AI 调用：成功 ' + aiCallStats.success +
-                ' 次，失败 ' + aiCallStats.failed + ' 次；关闭软件后清零，费用以服务商账单为准'
+                ' 次，失败 ' + aiCallStats.failed + ' 次；关闭软件后清零。本地 AI 不计费，云端费用以服务商账单为准'
         }
         if (aiCountInfoEl) {
             aiCountInfoEl.textContent = '本次打开后 AI 调用：成功 ' + aiCallStats.success +
@@ -260,6 +375,8 @@
         saveCfg()
     }
     function aiStageLabel(stage) {
+        if (stage === 'starting') return '启动本地 AI'
+        if (stage === 'preparing') return '准备中'
         if (stage === 'uploading') return '上传中'
         if (stage === 'queued') return '排队中'
         if (stage === 'running') return '生成中'
@@ -325,29 +442,44 @@
             }
         }
         aiCfgLoaded = true
-        // 升级兼容：localStorage 里还没有提示词时，用主进程配置里的旧提示词作为初始值
-        if (!aiPromptStored && aiPromptEl && !aiPromptEl.value.trim() && aiCfg && aiCfg.prompt) {
-            aiPromptEl.value = aiCfg.prompt
+        // 升级兼容：localStorage 里还没有云端提示词时，用主进程配置里的旧提示词作为初始值
+        if (!aiPromptStored.cloud && !aiPromptValues.cloud.trim() && aiCfg && aiCfg.prompt) {
+            aiPromptValues.cloud = aiCfg.prompt
+            if (aiPromptEngine === 'cloud' && aiPromptEl) aiPromptEl.value = aiCfg.prompt
         }
-        aiPromptStored = true
-        ensureAiPrompt()
+        aiPromptStored.cloud = true
+        ensureAiPrompt('cloud')
         return aiReady
     }
     function updateAiStatus() {
         if (!active || busy) return
-        if (aiOn()) {
+        if (localAiOn()) {
+            if (localDirMissing()) setStatus('本地 AI：请先在「本地 AI 设置」选择 ComfyUI 目录')
+            else if (localStatus.starting) setStatus('本地 AI：正在启动 ComfyUI…')
+            else if (localStatus.running) setStatus('本地 AI 填充：涂抹后点应用')
+            else setStatus('本地 AI 未运行，点电源按钮启动')
+        } else if (aiOn()) {
             setStatus(aiReady ? 'AI 填充：涂抹后点应用' : 'AI 填充：请先在「AI 设置」填写 API Key')
         } else {
             setStatus(brushMode === 'source' ? '涂抹参考区域（仅从这里取样）' : '涂抹要移除的区域')
         }
     }
-    // 切换 AI 模式：AI 只使用红色移除遮罩，蓝色参考笔刷不参与服务端重绘
+    function fitBarSoon() {
+        if (!active) return
+        scheduleSync()
+        // 第二行显示 / 隐藏会改变操作条高度，重新计算窗口留白
+        if (window.requestAnimationFrame) requestAnimationFrame(fitBar)
+        else setTimeout(fitBar, 0)
+    }
+    // 切换云端 AI：与本地 AI 互斥，AI 只使用红色移除遮罩，蓝色参考笔刷不参与重绘
     function setAiMode(on, persist) {
         if (!aiEl) return
         const was = aiOn()
+        if (on && localAiOn()) setLocalAiButton(false)
         setAiButton(!!on)
-        if (aiPromptRowEl) aiPromptRowEl.classList.toggle('hidden', !aiOn())
-        if (aiOn() && aiCfgLoaded) ensureAiPrompt()
+        if (on) switchPromptEngine('cloud')
+        updatePromptRow()
+        if (aiOn() && aiCfgLoaded) ensureAiPrompt('cloud')
         if (aiOn()) {
             if (brushMode === 'source') setBrushMode('mask')
             if (active && !busy) {
@@ -365,22 +497,808 @@
         }
         updateButtons()
         if (persist !== false) saveCfg()
-        if (active) {
-            scheduleSync()
-            // 第二行显示 / 隐藏会改变操作条高度，重新计算窗口留白
-            if (window.requestAnimationFrame) requestAnimationFrame(fitBar)
-            else setTimeout(fitBar, 0)
+        fitBarSoon()
+    }
+    // 切换本地 AI：自动把提示词切到英文默认语句，并检查 ComfyUI；没运行就直接启动
+    function setLocalAiMode(on, persist) {
+        if (!aiLocalEl) return
+        const was = localAiOn()
+        if (on && aiOn()) setAiButton(false)
+        setLocalAiButton(!!on)
+        if (on) switchPromptEngine('local')
+        updatePromptRow()
+        if (on) {
+            if (brushMode === 'source') setBrushMode('mask')
+            if (active && !busy) setStatus('本地 AI：检查服务状态…')
+            ensureLocalAiRunning()
+        } else if (active && !busy && was) {
+            updateAiStatus()
         }
+        if (!on) stopLocalWatch()
+        updateButtons()
+        if (persist !== false) saveCfg()
+        fitBarSoon()
+    }
+    // 启用本地 AI 后自动检查：已运行就直接用，没运行就启动；目录为空则引导去设置
+    async function ensureLocalAiRunning() {
+        if (!localAiOn()) return false
+        if (!localCfg) await refreshLocalConfig()
+        if (!localAiOn()) return false
+        if (localDirMissing()) {
+            promptLocalDir()
+            if (active && !busy) updateAiStatus()
+            return false
+        }
+        const st = await refreshLocalStatus()
+        if (!localAiOn()) return false
+        if (st.running || st.starting || localStartPending) {
+            if (active && !busy) updateAiStatus()
+            return !!st.running
+        }
+        return startLocalAi()
+    }
+    // ===== 本地 AI（ComfyUI）状态与启停 =====
+    // ComfyUI 目录默认留空：配置已读取且目录为空时，提示用户先去设置里选择
+    function localDirMissing() {
+        return !!(localCfg && !String(localCfg.dir || '').trim())
+    }
+    function promptLocalDir() {
+        info('请先在「本地 AI 设置」中填写 ComfyUI 目录')
+        setStatus('本地 AI：请先在设置中选择 ComfyUI 目录')
+    }
+    function localStatusText() {
+        if (localStartPending || localStatus.starting) {
+            const sec = localStatus.elapsedMs ? Math.round(localStatus.elapsedMs / 1000) : 0
+            return '本地 AI 启动中…' + (sec ? '（已等待 ' + sec + ' 秒）' : '')
+        }
+        if (localStatus.running) {
+            const ver = localStatus.version ? 'ComfyUI ' + localStatus.version : 'ComfyUI'
+            const who = localStatus.managed
+                ? (localStatus.adopted ? '由本软件启动，退出后仍在后台运行' : '由本软件启动')
+                : '外部进程'
+            return '本地 AI 正在运行（' + ver + '，' + who + '）'
+        }
+        if (localDirMissing()) return '本地 AI 未运行（请先选择 ComfyUI 目录）'
+        return '本地 AI 未运行' + (localStatus.err ? '（' + localStatus.err + '）' : '')
+    }
+    // 上一轮启动的 ComfyUI 仍在加载时没有主进程状态推送，这里定时探测直到就绪
+    function stopLocalWatch() {
+        if (localWatchTimer) {
+            clearInterval(localWatchTimer)
+            localWatchTimer = 0
+        }
+    }
+    function startLocalWatch() {
+        if (localWatchTimer) return
+        localWatchTimer = setInterval(async () => {
+            if (!localAiOn()) { stopLocalWatch(); return }
+            const st = await refreshLocalStatus()
+            if (!st.starting) {
+                stopLocalWatch()
+                if (st.running && active && !busy) {
+                    setStatus('本地 AI 已就绪，涂抹后点应用')
+                    updateAiStatus()
+                }
+            }
+        }, 2000)
+    }
+    function updateLocalStatusUi() {
+        const text = localStatusText()
+        if (aiLocalStatusEl) aiLocalStatusEl.textContent = text
+        if (localAiOn() && localStatus.starting && localStatus.adopted) startLocalWatch()
+        else stopLocalWatch()
+        const startBtn = el('ai-local-start')
+        const stopBtn = el('ai-local-stop')
+        const restartBtn = el('ai-local-restart')
+        if (startBtn) {
+            startBtn.disabled = !!(localStatus.running || localStartPending || localStatus.starting)
+            startBtn.textContent = (localStartPending || localStatus.starting) ? '启动中…' : (localStatus.running ? '已启动' : '启动本地 AI')
+        }
+        if (restartBtn) {
+            // 上一轮留下的进程正在加载时可以重启（点一下就重新拉起），自己刚启动的则等它跑完
+            restartBtn.disabled = !!(localStartPending || (localStatus.starting && !localStatus.adopted))
+            restartBtn.title = localStatus.running && !localStatus.managed
+                ? '本地 AI 由外部进程启动，请用整合包启动器重启'
+                : '停止后重新启动本地 AI（重新加载模型可能要几分钟）'
+        }
+        if (stopBtn) {
+            stopBtn.disabled = !(localStatus.starting || localStartPending || (localStatus.running && localStatus.managed))
+            stopBtn.title = localStatus.managed
+                ? '停止由本软件启动的 ComfyUI' + (localStatus.adopted ? '（上次运行留下的进程）' : '')
+                : '只停止由本软件启动的 ComfyUI；外部进程请用启动器关闭'
+        }
+        if (aiLocalStartEl) {
+            // 按钮改成了「重启」：运行中点亮浅绿表示服务在跑；未运行时点它等同启动
+            aiLocalStartEl.classList.toggle('running', !!localStatus.running)
+            if (localStatus.running && !localStatus.managed) {
+                aiLocalStartEl.title = '本地 AI 由外部进程启动（' + (localStatus.version || 'ComfyUI') + '），请用整合包启动器重启'
+            } else if (localStatus.running) {
+                aiLocalStartEl.title = '重启本地 AI（' + (localStatus.version || 'ComfyUI') + ' 正在运行）；重新加载模型可能要几分钟'
+            } else if (localStartPending || (localStatus.starting && !localStatus.adopted)) {
+                aiLocalStartEl.title = '本地 AI 正在启动，请稍候…'
+            } else if (localStatus.starting) {
+                aiLocalStartEl.title = '上次启动的本地 AI 还在加载；点击可重启'
+            } else {
+                aiLocalStartEl.title = '重启本地 AI（ComfyUI）；未运行时点击启动'
+            }
+        }
+        if (aiLocalEl && !localAiOn()) {
+            const extra = localStatus.running ? '（ComfyUI 已运行）' : ''
+            aiLocalEl.title = '本地 AI 填充（ComfyUI + Flux Fill）：已关闭，点击启用' + extra
+        }
+    }
+    async function refreshLocalStatus() {
+        try {
+            const r = await hook.invoke({ type: 'comfyui-status' })
+            if (r && r.ok) localStatus = r
+        } catch (e) {
+            localStatus = { state: 'stopped', running: false, starting: false, managed: false, pid: 0, err: (e && e.message) || String(e) }
+        }
+        updateLocalStatusUi()
+        return localStatus
+    }
+    async function refreshLocalConfig() {
+        const seq = ++localCfgSeq
+        try {
+            const r = await hook.invoke({ type: 'comfyui-config-get' })
+            if (seq === localCfgSeq && r && r.ok) {
+                localCfg = r
+                localCfgLoaded = true
+            }
+        } catch (e) { /* 保持上一次配置 */ }
+        return localCfg
+    }
+    // 启动中的共享 Promise：切换本地 AI 自动启动和点「应用」同时触发时只启动一次
+    let localStartTask = null
+    function startLocalAi() {
+        if (localStartTask) {
+            info('本地 AI 正在启动，请稍候…')
+            return localStartTask
+        }
+        const task = doStartLocalAi()
+        localStartTask = task.finally(() => { localStartTask = null })
+        return localStartTask
+    }
+    async function doStartLocalAi() {
+        if (localStatus.running) {
+            info('本地 AI 已运行')
+            updateLocalStatusUi()
+            return true
+        }
+        if (!localCfg) await refreshLocalConfig()
+        if (localDirMissing()) {
+            promptLocalDir()
+            await openLocalSettings()
+            return false
+        }
+        localStartPending = true
+        localStatus.starting = true
+        localStatus.state = 'starting'
+        updateLocalStatusUi()
+        updateButtons()
+        if (aiLocalDlg && !aiLocalDlg.classList.contains('hidden')) setLocalDlgStatus('正在启动本地 AI，首次可能要几分钟…')
+        setStatus('正在启动本地 AI（首次可能需要 1~5 分钟）…')
+        try {
+            const r = await hook.invoke({ type: 'comfyui-start' })
+            if (!r || !r.ok) {
+                const msg = (r && r.err) || '启动失败'
+                info('启动本地 AI 失败：' + msg)
+                setStatus('本地 AI 启动失败')
+                if (aiLocalDlg && !aiLocalDlg.classList.contains('hidden')) {
+                    setLocalDlgStatus('启动失败：' + msg, 'err')
+                }
+                await refreshLocalStatus()
+                return false
+            }
+            if (r.status) localStatus = r.status
+            else await refreshLocalStatus()
+            info(r.already ? '本地 AI 已在运行' : '本地 AI 已启动，可以开始填充')
+            if (aiLocalDlg && !aiLocalDlg.classList.contains('hidden')) {
+                setLocalDlgStatus(r.already ? '本地 AI 已在运行' : '本地 AI 已启动', 'ok')
+            }
+            if (active && !busy) updateAiStatus()
+            return true
+        } catch (e) {
+            info('启动本地 AI 失败：' + ((e && e.message) || e))
+            setStatus('本地 AI 启动失败')
+            await refreshLocalStatus()
+            return false
+        } finally {
+            localStartPending = false
+            updateLocalStatusUi()
+            updateButtons()
+            if (active && !busy) updateAiStatus()
+        }
+    }
+    async function stopLocalAi() {
+        if (!localStatus.managed && !localStatus.starting) {
+            info('本地 AI 不是由本软件启动的，请用整合包启动器关闭')
+            return
+        }
+        setStatus('正在停止本地 AI…')
+        try {
+            const r = await hook.invoke({ type: 'comfyui-stop' })
+            if (!r || !r.ok) {
+                info('停止本地 AI 失败：' + ((r && r.err) || '未知错误'))
+                return
+            }
+            if (r.status) localStatus = r.status
+            else await refreshLocalStatus()
+            info('本地 AI 已停止')
+        } catch (e) {
+            info('停止本地 AI 失败：' + ((e && e.message) || e))
+        } finally {
+            updateLocalStatusUi()
+            updateButtons()
+            if (active && !busy) updateAiStatus()
+        }
+    }
+    // 重启：停止后重新启动，用于换了模型 / 服务卡住 / 显存没释放的情况
+    async function restartLocalAi() {
+        if (localStartPending || (localStatus.starting && !localStatus.adopted)) {
+            info('本地 AI 正在启动，请稍候…')
+            return false
+        }
+        if (localStatus.running && !localStatus.managed) {
+            info('本地 AI 由外部进程启动，请用整合包启动器重启')
+            setLocalDlgStatus('本地 AI 由外部进程启动，请用整合包启动器重启', 'err')
+            return false
+        }
+        if (!localCfg) await refreshLocalConfig()
+        if (localDirMissing()) {
+            promptLocalDir()
+            await openLocalSettings()
+            return false
+        }
+        localStartPending = true
+        localStatus.starting = true
+        localStatus.state = 'starting'
+        updateLocalStatusUi()
+        updateButtons()
+        setLocalDlgStatus('正在重启本地 AI（重新加载模型可能要几分钟）…')
+        setStatus('正在重启本地 AI…')
+        try {
+            const r = await hook.invoke({ type: 'comfyui-restart' })
+            if (!r || !r.ok) {
+                const msg = (r && r.err) || '重启失败'
+                info('重启本地 AI 失败：' + msg)
+                setStatus('本地 AI 重启失败')
+                setLocalDlgStatus('重启失败：' + msg, 'err')
+                await refreshLocalStatus()
+                return false
+            }
+            if (r.status) localStatus = r.status
+            else await refreshLocalStatus()
+            info('本地 AI 已重启，可以继续填充')
+            setLocalDlgStatus(r.already ? '本地 AI 已在运行' : '本地 AI 已重启', 'ok')
+            return true
+        } catch (e) {
+            info('重启本地 AI 失败：' + ((e && e.message) || e))
+            setStatus('本地 AI 重启失败')
+            await refreshLocalStatus()
+            return false
+        } finally {
+            localStartPending = false
+            updateLocalStatusUi()
+            updateButtons()
+            if (active && !busy) updateAiStatus()
+        }
+    }
+    // 主进程在启动 / 停止 / 就绪时主动推送状态，设置面板和操作条同步更新
+    function handleComfyuiStatus(p) {
+        if (!p) return
+        localStatus = Object.assign({}, localStatus, p)
+        updateLocalStatusUi()
+        if (!active || busy || !localAiOn()) return
+        if (p.state === 'starting') setStatus('本地 AI 正在启动 ComfyUI…')
+        else if (p.state === 'running') setStatus('本地 AI 已就绪，涂抹后点应用')
+        else if (p.state === 'stopped') setStatus('本地 AI 已停止')
+    }
+    function setLocalDlgStatus(text, kind) {
+        if (!aiLocalDlgStatusEl) return
+        aiLocalDlgStatusEl.textContent = text || ''
+        aiLocalDlgStatusEl.className = 'ai-note' + (kind ? ' ' + kind : '')
+    }
+    async function fillLocalModels(dir) {
+        try {
+            const r = await hook.invoke({ type: 'comfyui-models', dir: dir || (aiLocalDirEl ? aiLocalDirEl.value : '') })
+            if (!r || !r.ok) return
+            const fill = (id, list) => {
+                const dl = el(id)
+                if (!dl) return
+                dl.innerHTML = ''
+                for (const name of list || []) {
+                    const opt = document.createElement('option')
+                    opt.value = name
+                    dl.appendChild(opt)
+                }
+            }
+            fill('ai-local-unets', r.unets)
+            fill('ai-local-clips', r.clips)
+            fill('ai-local-vaes', r.vaes)
+            fill('ai-local-checkpoints', r.checkpoints)
+        } catch (e) { /* 模型列表只是输入提示，失败不影响手动填写 */ }
+    }
+    // ===== 配置方案（模型 + 参数打包，由主进程提供内置列表） =====
+    function localPresets() {
+        return (localCfg && Array.isArray(localCfg.presets)) ? localCfg.presets : []
+    }
+    function findLocalPreset(id) {
+        return localPresets().find((p) => p && p.id === id) || null
+    }
+    // 当前表单和哪个内置方案完全一致；不一致就是自定义
+    function matchLocalPreset() {
+        const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
+        const checkpoint = aiLocalCheckpointEl ? aiLocalCheckpointEl.value.trim() : ''
+        const unet = aiLocalUnetEl ? aiLocalUnetEl.value.trim() : ''
+        const clipL = aiLocalClipEl ? aiLocalClipEl.value.trim() : ''
+        const t5 = aiLocalT5El ? aiLocalT5El.value.trim() : ''
+        const vae = aiLocalVaeEl ? aiLocalVaeEl.value.trim() : ''
+        const steps = aiLocalStepsEl ? Number(aiLocalStepsEl.value) : NaN
+        const guidance = aiLocalGuidanceEl ? Number(aiLocalGuidanceEl.value) : NaN
+        const maxSide = aiLocalMaxSideEl ? Number(aiLocalMaxSideEl.value) : NaN
+        for (const p of localPresets()) {
+            if ((p.arch || 'flux') !== arch) continue
+            if (Number(p.steps) !== steps || Number(p.guidance) !== guidance || Number(p.maxSide) !== maxSide) continue
+            if (arch === 'sd') {
+                if ((p.checkpoint || '') !== checkpoint) continue
+            } else if (p.unet !== unet || p.clipL !== clipL || p.t5 !== t5 || p.vae !== vae) {
+                continue
+            }
+            return p
+        }
+        return null
+    }
+    // 模型类型切换：Flux 显示四个模型名，SD / SDXL 只显示一个 checkpoint
+    function updateArchFields() {
+        const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
+        if (aiLocalFluxModelsEl) aiLocalFluxModelsEl.classList.toggle('hidden', arch !== 'flux')
+        if (aiLocalSdModelEl) aiLocalSdModelEl.classList.toggle('hidden', arch !== 'sd')
+    }
+    // 手动切换模型类型时给一套该架构的常用参数（用户还可以再改）
+    function applyArchDefaults(arch) {
+        if (arch === 'sd') {
+            if (aiLocalStepsEl) aiLocalStepsEl.value = 25
+            if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 7
+            if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = 768
+        } else {
+            if (aiLocalStepsEl) aiLocalStepsEl.value = 12
+            if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 30
+            if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = 1024
+        }
+    }
+    function setPresetNote(text, kind) {
+        if (!aiLocalPresetNoteEl) return
+        aiLocalPresetNoteEl.textContent = text || ''
+        aiLocalPresetNoteEl.className = 'ai-note' + (kind ? ' ' + kind : '')
+    }
+    function fillPresetOptions() {
+        if (!aiLocalPresetEl) return
+        const keep = aiLocalPresetEl.value || 'custom'
+        aiLocalPresetEl.innerHTML = ''
+        const custom = document.createElement('option')
+        custom.value = 'custom'
+        custom.textContent = '自定义（手动填写）'
+        aiLocalPresetEl.appendChild(custom)
+        for (const p of localPresets()) {
+            if (!p || !p.id) continue
+            const opt = document.createElement('option')
+            opt.value = p.id
+            opt.textContent = p.name || p.id
+            aiLocalPresetEl.appendChild(opt)
+        }
+        aiLocalPresetEl.value = keep
+    }
+    // 重置按钮：把当前方案（手动改过则为上次套用的方案）恢复成内置推荐值
+    function presetForReset() {
+        const sel = aiLocalPresetEl ? aiLocalPresetEl.value : 'custom'
+        return findLocalPreset(sel !== 'custom' ? sel : lastLocalPresetId)
+    }
+    function updatePresetResetState() {
+        if (!aiLocalPresetResetEl) return
+        const p = presetForReset()
+        aiLocalPresetResetEl.disabled = !p
+        aiLocalPresetResetEl.title = p
+            ? '把模型名和参数恢复为「' + p.name + '」的推荐值'
+            : '先在「配置方案」里选一个方案'
+    }
+    function resetLocalPreset() {
+        const p = presetForReset()
+        if (!p) {
+            setPresetNote('还没有可重置的方案：请先在「配置方案」里选一个。')
+            return
+        }
+        applyLocalPreset(p.id)
+        setLocalDlgStatus('已恢复「' + (p.name || p.id) + '」的推荐值，点「保存」后生效', 'ok')
+    }
+    // 手动改了任意模型名 / 参数后同步下拉：匹配到内置方案就显示方案名，否则显示自定义
+    function syncPresetFromFields() {
+        if (!aiLocalPresetEl) return
+        const p = matchLocalPreset()
+        aiLocalPresetEl.value = p ? p.id : 'custom'
+        if (p) {
+            lastLocalPresetId = p.id
+            setPresetNote('当前：' + p.name + '（' + (p.note || '') + '）', 'ok')
+        } else {
+            setPresetNote('当前为自定义配置：可以手动调参，或从上面的方案里选一个推荐值。')
+        }
+        updatePresetResetState()
+    }
+    function applyLocalPreset(id) {
+        const p = findLocalPreset(id)
+        if (!p) {
+            const cur = matchLocalPreset()
+            if (cur) {
+                if (aiLocalPresetEl) aiLocalPresetEl.value = cur.id
+                lastLocalPresetId = cur.id
+                setPresetNote('当前：' + cur.name + '（' + (cur.note || '') + '）', 'ok')
+            } else {
+                setPresetNote('自定义配置：手动填写模型名和参数。')
+            }
+            updatePresetResetState()
+            return
+        }
+        if (aiLocalPresetEl) aiLocalPresetEl.value = p.id
+        lastLocalPresetId = p.id
+        if (aiLocalArchEl) aiLocalArchEl.value = p.arch === 'sd' ? 'sd' : 'flux'
+        updateArchFields()
+        if (aiLocalUnetEl) aiLocalUnetEl.value = p.unet || ''
+        if (aiLocalClipEl) aiLocalClipEl.value = p.clipL || ''
+        if (aiLocalT5El) aiLocalT5El.value = p.t5 || ''
+        if (aiLocalVaeEl) aiLocalVaeEl.value = p.vae || ''
+        if (aiLocalCheckpointEl) aiLocalCheckpointEl.value = p.checkpoint || ''
+        if (aiLocalStepsEl) aiLocalStepsEl.value = p.steps
+        if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = p.guidance
+        if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = p.maxSide
+        setPresetNote('已套用「' + (p.name || p.id) + '」：' + (p.note || '') + '。点「保存」后生效。', 'ok')
+        setLocalDlgStatus('已套用配置方案，点「保存」后生效', 'ok')
+        updatePresetResetState()
+    }
+    async function openLocalSettings() {
+        if (!active || !aiLocalDlg) return
+        if (aiDlg) aiDlg.classList.add('hidden')
+        if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
+        if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
+        closeLocalLog()
+        await Promise.all([refreshLocalConfig(), refreshLocalStatus(), fillLocalModels()])
+        const c = localCfg || {}
+        aiLocalDirEl.value = c.dir || ''
+        aiLocalUrlEl.value = c.url || 'http://127.0.0.1:8188'
+        if (aiLocalArchEl) aiLocalArchEl.value = c.arch === 'sd' ? 'sd' : 'flux'
+        if (aiLocalCheckpointEl) aiLocalCheckpointEl.value = c.checkpoint || ''
+        updateArchFields()
+        aiLocalUnetEl.value = c.unet || ''
+        aiLocalClipEl.value = c.clipL || ''
+        aiLocalT5El.value = c.t5 || ''
+        aiLocalVaeEl.value = c.vae || ''
+        aiLocalStepsEl.value = c.steps || 12
+        aiLocalGuidanceEl.value = c.guidance == null ? 30 : c.guidance
+        aiLocalMaxSideEl.value = c.maxSide || 1024
+        if (aiLocalSeedEl) aiLocalSeedEl.value = c.seed == null ? -1 : c.seed
+        if (aiLocalNegativeEl) aiLocalNegativeEl.value = c.negative || ''
+        aiLocalAutoStartEl.checked = c.autoStart !== false
+        fillPresetOptions()
+        syncPresetFromFields()
+        setLocalDlgStatus(c.dir ? '' : '请先选择 ComfyUI 目录，再点「启动本地 AI」')
+        updateLocalStatusUi()
+        aiLocalDlg.classList.remove('hidden')
+    }
+    async function saveLocalSettings(keepOpen) {
+        if (!aiLocalDirEl) return false
+        const payload = {
+            type: 'comfyui-config-save',
+            dir: String(aiLocalDirEl.value || '').trim(),
+            url: String(aiLocalUrlEl.value || '').trim(),
+            arch: aiLocalArchEl ? aiLocalArchEl.value : 'flux',
+            unet: String(aiLocalUnetEl.value || '').trim(),
+            clipL: String(aiLocalClipEl.value || '').trim(),
+            t5: String(aiLocalT5El.value || '').trim(),
+            vae: String(aiLocalVaeEl.value || '').trim(),
+            checkpoint: String(aiLocalCheckpointEl ? aiLocalCheckpointEl.value : '').trim(),
+            steps: Number(aiLocalStepsEl.value),
+            guidance: Number(aiLocalGuidanceEl.value),
+            maxSide: Number(aiLocalMaxSideEl.value),
+            seed: Number(aiLocalSeedEl && String(aiLocalSeedEl.value).trim() !== '' ? aiLocalSeedEl.value : -1),
+            negative: String(aiLocalNegativeEl ? aiLocalNegativeEl.value : '').trim(),
+            sampler: (aiLocalArchEl && aiLocalArchEl.value === 'sd') ? 'dpmpp_2m' : 'euler',
+            scheduler: (aiLocalArchEl && aiLocalArchEl.value === 'sd') ? 'karras' : 'simple',
+            autoStart: !!(aiLocalAutoStartEl && aiLocalAutoStartEl.checked),
+        }
+        if (!/^https?:\/\/\S+$/i.test(payload.url)) {
+            setLocalDlgStatus('服务地址必须以 http:// 或 https:// 开头', 'err')
+            return false
+        }
+        setLocalDlgStatus('正在保存…')
+        try {
+            const r = await hook.invoke(payload)
+            if (!r || !r.ok) {
+                setLocalDlgStatus((r && r.err) || '保存失败', 'err')
+                return false
+            }
+            localCfg = r
+            localCfgLoaded = true
+            if (keepOpen) setLocalDlgStatus('设置已保存', 'ok')
+            else closeLocalSettings()
+            info(keepOpen ? '本地 AI 设置已保存，继续启动' : '本地 AI 设置已保存')
+            await refreshLocalStatus()
+            updateAiStatus()
+            updateButtons()
+            return true
+        } catch (e) {
+            setLocalDlgStatus('保存失败：' + ((e && e.message) || e), 'err')
+            return false
+        }
+    }
+    function closeLocalSettings() {
+        closeLocalLog()
+        if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
+        if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
+    }
+    function openLocalHelp() {
+        if (!aiLocalHelpDlg) return
+        closeLocalLog()
+        aiLocalHelpDlg.classList.remove('hidden')
+        setTimeout(() => {
+            const btn = el('ai-local-help-close')
+            if (btn) { try { btn.focus() } catch (e) { /* 忽略 */ } }
+        }, 0)
+    }
+    function closeLocalHelp() {
+        if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
+        if (aiLocalDlg && !aiLocalDlg.classList.contains('hidden')) {
+            const btn = el('ai-local-help')
+            if (btn) { try { btn.focus() } catch (e) { /* 忽略 */ } }
+        }
+    }
+    async function pickLocalDir() {
+        try {
+            const r = await hook.invoke({ type: 'comfyui-pick-dir' })
+            if (r && r.ok && r.path) {
+                aiLocalDirEl.value = r.path
+                await fillLocalModels(r.path)
+                setLocalDlgStatus('已选择 ComfyUI 目录，记得点「保存」', 'ok')
+            }
+        } catch (e) { /* 忽略 */ }
+    }
+    // ===== ComfyUI 日志查看（软件内，异常时排查） =====
+    // ComfyUI / tqdm 的输出带 ANSI 转义（颜色、清行、回车刷新进度），直接塞进 <pre> 会露出乱码方块，
+    // 这里转成带颜色的 HTML；复制时用 stripAnsi 还原为纯文本。
+    const ANSI_FG = ['#4e4e4e', '#f14c4c', '#23d18b', '#e5e510', '#3b8eea', '#d670d6', '#29b8db', '#e5e5e5']
+    const ANSI_FG_BRIGHT = ['#8a8a8a', '#ff6b6b', '#5af78e', '#f3f99d', '#57c7ff', '#ff6ac1', '#9aedfe', '#ffffff']
+    let localLogRaw = ''
+    function ansi256Color(n) {
+        const v = Number(n)
+        if (!Number.isFinite(v) || v < 0) return null
+        if (v < 8) return ANSI_FG[v]
+        if (v < 16) return ANSI_FG_BRIGHT[v - 8]
+        if (v < 232) {
+            const i = v - 16
+            const step = (x) => (x === 0 ? 0 : 55 + x * 40)
+            return 'rgb(' + step(Math.floor(i / 36)) + ',' + step(Math.floor((i % 36) / 6)) + ',' + step(i % 6) + ')'
+        }
+        if (v < 256) {
+            const g = 8 + (v - 232) * 10
+            return 'rgb(' + g + ',' + g + ',' + g + ')'
+        }
+        return null
+    }
+    // 终端里的 \r 把光标移回行首覆盖旧内容（tqdm 进度、加载条），逐行只保留最后一次覆盖后的内容
+    function normalizeAnsiText(text) {
+        return String(text == null ? '' : text)
+            .replace(/\r\n/g, '\n')
+            .split('\n')
+            .map((line) => {
+                if (line.indexOf('\r') < 0) return line
+                const parts = line.split('\r').filter((s) => s.length > 0)
+                return parts.length ? parts[parts.length - 1] : ''
+            })
+            .join('\n')
+    }
+    function escapeHtmlText(s) {
+        return String(s).replace(/[&<>"']/g, (c) => (
+            c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;'
+        ))
+    }
+    // CSI：颜色 / 清行 / 光标；OSC：标题等；其余单字符转义。非 SGR 的一律丢掉，只保留文字和颜色。
+    const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g
+    const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+    function stripAnsi(text) {
+        return normalizeAnsiText(text)
+            .replace(ANSI_OSC_RE, '')
+            .replace(ANSI_CSI_RE, '')
+            .replace(/\x1b[@-_]/g, '')
+            .replace(/[\x00\x07]/g, '')
+    }
+    function ansiToHtml(text) {
+        const src = normalizeAnsiText(text)
+        const st = {
+            fg: null, bg: null,
+            bold: false, dim: false, italic: false, underline: false, strike: false, reverse: false,
+        }
+        const styleText = (s) => {
+            const clean = String(s).replace(/[\x00\x07]/g, '')
+            if (!clean) return ''
+            let fg = st.fg
+            let bg = st.bg
+            if (st.reverse) {
+                const t = fg
+                fg = bg || '#d8d8d8'
+                bg = t || '#1e1e1e'
+            }
+            const cls = []
+            if (st.bold) cls.push('ansi-bold')
+            if (st.dim) cls.push('ansi-dim')
+            if (st.italic) cls.push('ansi-italic')
+            if (st.underline) cls.push('ansi-underline')
+            if (st.strike) cls.push('ansi-strike')
+            let css = ''
+            if (fg) css += 'color:' + fg + ';'
+            if (bg) css += 'background-color:' + bg + ';'
+            const body = escapeHtmlText(clean)
+            if (!cls.length && !css) return body
+            return '<span' + (cls.length ? ' class="' + cls.join(' ') + '"' : '') +
+                (css ? ' style="' + css + '"' : '') + '>' + body + '</span>'
+        }
+        const applySgr = (raw) => {
+            const params = String(raw || '').replace(/:/g, ';').split(';')
+                .map((s) => (s === '' ? 0 : Number(s) || 0))
+            if (!params.length) params.push(0)
+            for (let k = 0; k < params.length; k++) {
+                const p = params[k]
+                if (p === 0) {
+                    st.fg = st.bg = null
+                    st.bold = st.dim = st.italic = st.underline = st.strike = st.reverse = false
+                } else if (p === 1) st.bold = true
+                else if (p === 2) st.dim = true
+                else if (p === 3) st.italic = true
+                else if (p === 4) st.underline = true
+                else if (p === 7) st.reverse = true
+                else if (p === 9) st.strike = true
+                else if (p === 21 || p === 22) { st.bold = false; st.dim = false }
+                else if (p === 23) st.italic = false
+                else if (p === 24) st.underline = false
+                else if (p === 27) st.reverse = false
+                else if (p === 29) st.strike = false
+                else if (p >= 30 && p <= 37) st.fg = ANSI_FG[p - 30]
+                else if (p >= 90 && p <= 97) st.fg = ANSI_FG_BRIGHT[p - 90]
+                else if (p === 39) st.fg = null
+                else if (p >= 40 && p <= 47) st.bg = ANSI_FG[p - 40]
+                else if (p >= 100 && p <= 107) st.bg = ANSI_FG_BRIGHT[p - 100]
+                else if (p === 49) st.bg = null
+                else if (p === 38 || p === 48) {
+                    // 扩展色：38;5;n（256 色）或 38;2;r;g;b（真彩色）
+                    const mode = params[k + 1]
+                    if (mode === 5) {
+                        const c = ansi256Color(params[k + 2])
+                        if (c) { if (p === 38) st.fg = c; else st.bg = c }
+                        k += 2
+                    } else if (mode === 2) {
+                        const r = Number(params[k + 2])
+                        const g = Number(params[k + 3])
+                        const b = Number(params[k + 4])
+                        if ([r, g, b].every((n) => Number.isFinite(n))) {
+                            const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)))
+                            const c = 'rgb(' + clamp(r) + ',' + clamp(g) + ',' + clamp(b) + ')'
+                            if (p === 38) st.fg = c; else st.bg = c
+                        }
+                        k += 4
+                    }
+                }
+            }
+        }
+        let out = ''
+        let last = 0
+        const re = /\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g
+        let m
+        while ((m = re.exec(src))) {
+            if (m.index > last) out += styleText(src.slice(last, m.index))
+            // 只处理纯数字参数的 SGR（m）；光标 / 清行等控制序列直接忽略
+            if (m[3] === 'm' && /^[0-9;:]*$/.test(m[1] || '')) applySgr(m[1])
+            last = re.lastIndex
+        }
+        if (last < src.length) out += styleText(src.slice(last))
+        return out.replace(/\x07/g, '')
+    }
+    function formatLogMeta(r) {
+        if (!r || !r.ok) return '日志读取失败：' + ((r && r.err) || '未知错误')
+        if (r.missing) return '还没有日志：启动本地 AI 后，启动过程和报错会写进 comfyui.log'
+        const size = r.size >= 1024 * 1024
+            ? (r.size / 1024 / 1024).toFixed(1) + ' MB'
+            : Math.max(1, Math.round(r.size / 1024)) + ' KB'
+        let time = ''
+        if (r.mtime) {
+            try { time = new Date(r.mtime).toLocaleString() } catch (e) { time = '' }
+        }
+        return (r.truncated ? '仅显示最后 200KB · ' : '') + '共 ' + size +
+            (time ? ' · 更新于 ' + time : '') + ' · ' + r.path
+    }
+    async function refreshLocalLog(force) {
+        if (!aiLocalLogDlg || aiLocalLogDlg.classList.contains('hidden') || !aiLocalLogTextEl) return
+        try {
+            const r = await hook.invoke({ type: 'comfyui-log', bytes: 200 * 1024 })
+            if (!aiLocalLogTextEl || (aiLocalLogDlg && aiLocalLogDlg.classList.contains('hidden'))) return
+            const view = aiLocalLogTextEl
+            // 用户往上翻看旧内容时不要强行拉回底部
+            const atBottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 24
+            const next = (r && r.text) || (r && r.missing
+                ? '（还没有日志：启动本地 AI 后，启动过程和报错会写在这里）'
+                : '（日志为空）')
+            if (localLogRaw !== next) {
+                localLogRaw = next
+                view.innerHTML = ansiToHtml(next)
+                if (force || atBottom) view.scrollTop = view.scrollHeight
+            }
+            if (aiLocalLogMetaEl) aiLocalLogMetaEl.textContent = formatLogMeta(r)
+        } catch (e) {
+            if (aiLocalLogMetaEl) aiLocalLogMetaEl.textContent = '日志读取失败：' + ((e && e.message) || e)
+        }
+    }
+    function stopLocalLogTimer() {
+        if (aiLocalLogTimer) {
+            clearInterval(aiLocalLogTimer)
+            aiLocalLogTimer = 0
+        }
+    }
+    function scheduleLocalLog() {
+        stopLocalLogTimer()
+        if (!aiLocalLogAutoEl || !aiLocalLogAutoEl.checked) return
+        aiLocalLogTimer = setInterval(() => refreshLocalLog(false), 2000)
+    }
+    function openLocalLog() {
+        if (!aiLocalLogDlg) return
+        aiLocalLogDlg.classList.remove('hidden')
+        localLogRaw = ''
+        if (aiLocalLogTextEl) aiLocalLogTextEl.textContent = '正在读取…'
+        refreshLocalLog(true)
+        scheduleLocalLog()
+    }
+    function closeLocalLog() {
+        stopLocalLogTimer()
+        if (aiLocalLogDlg) aiLocalLogDlg.classList.add('hidden')
+    }
+    function openLocalLogFile() {
+        hook.invoke({ type: 'comfyui-open-log' }).then((r) => {
+            if (!r || !r.ok) info((r && r.err) || '打开 ComfyUI 日志失败')
+        }).catch(() => info('打开 ComfyUI 日志失败'))
+    }
+    async function copyLocalLog() {
+        // 复制去 ANSI 的纯文本，粘到聊天 / 记事本里不会带颜色控制符
+        const text = localLogRaw ? stripAnsi(localLogRaw) : (aiLocalLogTextEl ? aiLocalLogTextEl.textContent : '')
+        if (!text || text === '正在读取…') { info('日志还是空的，稍后再试'); return }
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text)
+            } else {
+                const ta = document.createElement('textarea')
+                ta.value = text
+                ta.style.position = 'fixed'
+                ta.style.left = '-9999px'
+                document.body.appendChild(ta)
+                ta.select()
+                document.execCommand('copy')
+                document.body.removeChild(ta)
+            }
+            info('日志已复制到剪贴板')
+        } catch (e) {
+            info('复制失败，可点「用编辑器打开」查看完整日志')
+        }
+    }
+    function openLocalDir() {
+        hook.invoke({ type: 'comfyui-open-dir' }).then((r) => {
+            if (!r || !r.ok) info((r && r.err) || '打开 ComfyUI 目录失败')
+        }).catch(() => info('打开 ComfyUI 目录失败'))
     }
     async function openAiSettings() {
         if (!active || !aiDlg) return
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
+        if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
+        if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
         await refreshAiConfig()
         updateAiCount()
         const c = aiCfg || {}
         aiEndpointEl.value = c.endpoint || 'https://dashscope.aliyuncs.com/api/v1'
         aiModelEl.value = c.model || 'wanx2.1-imageedit'
-        ensureAiPrompt()
+        ensureAiPrompt('cloud')
         aiKeyEl.value = ''
         aiKeyClearEl.checked = false
         aiKeyClearEl.disabled = !c.hasKey
@@ -399,7 +1317,7 @@
         if (!aiEndpointEl) return
         const endpoint = String(aiEndpointEl.value || '').trim()
         const model = String(aiModelEl.value || '').trim()
-        const prompt = currentAiPrompt()
+        const prompt = currentAiPrompt('cloud')
         const apiKey = String(aiKeyEl.value || '').trim()
         const clearKey = !!(aiKeyClearEl && aiKeyClearEl.checked)
         const compatEndpoint = /\/compatible-mode\/v1(?:\/|$)/i.test(endpoint)
@@ -428,7 +1346,7 @@
             aiCfg = r
             aiCfgLoaded = true
             aiReady = !!r.hasKey
-            ensureAiPrompt()
+            ensureAiPrompt('cloud')
             saveCfg()
             closeAiSettings()
             info(aiReady
@@ -653,24 +1571,31 @@
         }
         if (saveEl) saveEl.disabled = busy || !resultPatches.length
         if (brushEl) brushEl.disabled = busy
-        // AI 模式由服务端模型处理，质量档位和蓝色参考笔刷都不参与，直接置灰避免误解
+        // AI 模式由模型处理，质量档位和蓝色参考笔刷都不参与，直接置灰避免误解
         if (qualityEl) {
-            qualityEl.disabled = busy || aiOn()
-            qualityEl.title = aiOn() ? 'AI 填充由服务端模型处理，质量档位不生效' : '快速适合小瑕疵；标准适合大多数场景；高质量更慢'
+            qualityEl.disabled = busy || aiAnyOn()
+            qualityEl.title = aiAnyOn()
+                ? (localAiOn() ? '本地 AI 由 Flux Fill 处理，质量档位不生效' : 'AI 填充由服务端模型处理，质量档位不生效')
+                : '快速适合小瑕疵；标准适合大多数场景；高质量更慢'
         }
-        if (modeMaskEl) modeMaskEl.disabled = busy || aiOn()
+        if (modeMaskEl) modeMaskEl.disabled = busy || aiAnyOn()
         if (modeSourceEl) {
-            modeSourceEl.disabled = busy || aiOn()
-            modeSourceEl.title = aiOn()
-                ? 'AI 填充只使用红色移除区域，不支持蓝色参考笔刷'
+            modeSourceEl.disabled = busy || aiAnyOn()
+            modeSourceEl.title = aiAnyOn()
+                ? (localAiOn()
+                    ? '本地 AI 填充只使用红色移除区域，不支持蓝色参考笔刷'
+                    : 'AI 填充只使用红色移除区域，不支持蓝色参考笔刷')
                 : '涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样'
         }
         if (aiEl) aiEl.disabled = busy
         if (aiSetEl) aiSetEl.disabled = busy
+        if (aiLocalEl) aiLocalEl.disabled = busy
+        if (aiLocalSetEl) aiLocalSetEl.disabled = busy
+        if (aiLocalStartEl) aiLocalStartEl.disabled = busy || localStartPending || (localStatus.starting && !localStatus.adopted)
         if (aiPromptEl) aiPromptEl.disabled = busy
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         // 没有蓝色参考笔迹时「清参考」置灰；AI 模式下参考笔迹不参与，也置灰
-        if (sourceClearEl) sourceClearEl.disabled = busy || aiOn() || !sourceStrokes.length
+        if (sourceClearEl) sourceClearEl.disabled = busy || aiAnyOn() || !sourceStrokes.length
     }
 
     // ===== 指针交互 =====
@@ -765,6 +1690,7 @@
     // ===== 应用 =====
     async function apply() {
         if (!active || busy || !maskCanvas || !fullImage) return
+        if (localAiOn()) { await applyLocalAi(); return }
         if (aiOn()) { await applyAi(); return }
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
         const token = session
@@ -912,12 +1838,47 @@
         })
     }
 
-    // AI 填充：把 ROI 做成「原图 + 黑白遮罩」上传到通义万相，结果按遮罩贴回 ROI。
-    // 只取遮罩内的像素，遮罩外保持原图（模型即使改了背景也不会写到画面里）。
-    async function applyAi() {
+    // AI 填充：把 ROI 做成「原图 + 黑白遮罩」交给云端（通义万相）或本机 ComfyUI（Flux Fill），
+    // 结果按遮罩贴回 ROI。只取遮罩内的像素，遮罩外保持原图（模型即使改了背景也不会写到画面里）。
+    async function applyAi() { return applyAiEngine(false) }
+    async function applyLocalAi() { return applyAiEngine(true) }
+    async function applyAiEngine(isLocal) {
         if (!active || busy || !maskCanvas || !fullImage) return
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
-        if (!aiReady) {
+        if (isLocal) {
+            if (!localCfg) await refreshLocalConfig()
+            if (localDirMissing()) {
+                promptLocalDir()
+                await openLocalSettings()
+                return
+            }
+            const st = await refreshLocalStatus()
+            if (!st.running) {
+                if (!active) return
+                // 已经在启动中（切换本地 AI 时自动拉起）就直接等它启动完成
+                const startingNow = !!(st.starting || localStartPending)
+                if (!startingNow && localCfg && localCfg.autoStart === false) {
+                    setStatus('本地 AI 未运行，请先启动本地 AI')
+                    info('本地 AI 未运行：请先点电源按钮或到「本地 AI 设置」启动')
+                    await openLocalSettings()
+                    return
+                }
+                // 自动启动时先占用 busy，避免用户重复点应用；启动完成后继续本次填充
+                busy = true
+                updateButtons()
+                const startedOk = await startLocalAi()
+                if (!active) { busy = false; return }
+                if (!startedOk) {
+                    busy = false
+                    updateButtons()
+                    setStatus('本地 AI 启动失败')
+                    await openLocalSettings()
+                    return
+                }
+                busy = false
+                updateButtons()
+            }
+        } else if (!aiReady) {
             const ok = await refreshAiConfig()
             if (!ok) {
                 setStatus('AI 填充：请先设置 API Key')
@@ -925,18 +1886,22 @@
                 return
             }
         }
-        if (sourceStrokes.length) info('AI 填充只使用红色移除区域，蓝色参考区域未参与')
+        if (sourceStrokes.length) {
+            info(isLocal
+                ? '本地 AI 填充只使用红色移除区域，蓝色参考区域未参与'
+                : 'AI 填充只使用红色移除区域，蓝色参考区域未参与')
+        }
 
         const token = session
         const useFull = !!(aiFullEl && aiFullEl.checked)
         const baseBox = maskBox
         let box
         if (useFull) {
-            // 整图模式：给模型完整上下文；大图仍会按长边 2048 缩放，遮罩细节可能下降
+            // 整图模式：给模型完整上下文；大图仍会按长边上限缩放，遮罩细节可能下降
             box = { x0: 0, y0: 0, x1: maskW - 1, y1: maskH - 1 }
         } else {
             // ROI 外扩：AI 比普通 PatchMatch 多留一圈（约 1 倍遮罩边长），
-            // 至少 512 像素以满足服务端最小尺寸要求
+            // 至少 512 像素以满足模型最小尺寸要求
             const margin = Math.min(AI_MARGIN_MAX, Math.max(AI_MARGIN_MIN, Math.round(Math.max(
                 baseBox.x1 - baseBox.x0 + 1, baseBox.y1 - baseBox.y0 + 1) * AI_MARGIN_RATIO)))
             box = {
@@ -950,20 +1915,29 @@
         const rw = box.x1 - box.x0 + 1
         const rh = box.y1 - box.y0 + 1
 
-        // 上传尺寸：长边不超过 2048；小图 / 细长 ROI 放大到短边至少 512
-        let scale = Math.min(1, AI_MAX_SIDE / Math.max(rw, rh))
+        // 上传尺寸：云端长边不超过 2048，本地默认 1024（可在本地 AI 设置里改）；
+        // 小图 / 细长 ROI 放大到短边至少 512。本地再对齐到 8 的倍数，减少 Flux VAE 裁边。
+        const maxSide = isLocal
+            ? Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, (localCfg && localCfg.maxSide) || 1024))
+            : AI_MAX_SIDE
+        let scale = Math.min(1, maxSide / Math.max(rw, rh))
         if (Math.min(rw, rh) * scale < AI_MIN_SIDE) {
             scale = AI_MIN_SIDE / Math.min(rw, rh)
             if (Math.max(rw, rh) * scale > AI_API_MAX_SIDE) {
                 scale = AI_API_MAX_SIDE / Math.max(rw, rh)
             }
         }
-        const aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rw * scale)))
-        const ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rh * scale)))
+        let aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rw * scale)))
+        let ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rh * scale)))
+        if (isLocal) {
+            aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(aw / 8) * 8))
+            ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(ah / 8) * 8))
+        }
 
         busy = true
         updateButtons()
-        setStatus('AI 正在填充' + (useFull ? '（整图上传）' : '（通常 10~30 秒）') + '…')
+        setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') +
+            (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）')) + '…')
         let aiCallStarted = false
         let aiCallCounted = false
 
@@ -1032,10 +2006,10 @@
             actx.fillRect(0, 0, aw, ah)
             actx.drawImage(src, 0, 0, rw, rh, 0, 0, aw, ah)
 
-            // 先在本机用 PatchMatch 把遮罩区域粗填一遍，再上传给 AI：
-            // 这样 base_image_url 里不会还留着球/划痕，模型无法把待移除物体当参考。
-            // 本机插件不可用或失败时继续使用原图，不阻塞 AI 流程。
-            try {
+            // 云端 AI 先在本机用 PatchMatch 把遮罩区域粗填一遍，再上传给服务商：
+            // 这样 base 图里不会还留着球/划痕，模型无法把待移除物体当参考。
+            // 本地 Flux Fill 原生支持遮罩条件，不需要预填充，可省一次本机计算。
+            if (!isLocal) try {
                 setStatus('AI 预处理：本机填充遮罩…')
                 const baseData = actx.getImageData(0, 0, aw, ah).data
                 const baseRgba = new Uint8Array(baseData.buffer, baseData.byteOffset, baseData.byteLength)
@@ -1063,18 +2037,27 @@
                 }
             } catch (e) { /* 预填充失败则退回原图 */ }
 
-            setStatus('AI 正在填充' + (useFull ? '（整图上传）' : '（通常 10~30 秒）') + '…')
+            setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') +
+                (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）')) + '…')
             const [imgBytes, maskBytes] = await Promise.all([
                 canvasToBytes(aiBase, 'image/jpeg', 0.92),
                 canvasToBytes(maskBW, 'image/png', 1),
             ])
-            ensureAiPrompt()
+            ensureAiPrompt(isLocal ? 'local' : 'cloud')
             saveCfg()
-            const prompt = currentAiPrompt()
+            const prompt = currentAiPrompt(isLocal ? 'local' : 'cloud')
             const callId = 'ai-' + Date.now() + '-' + (++aiCallSeq)
             startAiProgress(callId)
             aiCallStarted = true
-            const res = await hook.invoke({
+            const res = await hook.invoke(isLocal ? {
+                type: 'comfyui-run',
+                callId,
+                image: imgBytes,
+                mask: maskBytes,
+                width: aw,
+                height: ah,
+                prompt,
+            } : {
                 type: 'ai-inpaint-run',
                 callId,
                 image: imgBytes,
@@ -1085,13 +2068,13 @@
             })
             stopAiProgress()
             const apiOk = !!(res && res.ok)
-            // 调用次数按「是否实际发起 API 请求」统计；成功 / 失败分开记录，费用以服务商账单为准
+            // 调用次数按「是否实际发起请求」统计；本地调用不计费，金额仍以云端账单为准
             recordAiCall(apiOk)
             aiCallCounted = true
             if (!active || token !== session) return
             if (!apiOk) {
-                info('AI 填充失败：' + ((res && res.err) || '未知错误'))
-                setStatus('AI 填充失败')
+                info((isLocal ? '本地 AI 填充失败：' : 'AI 填充失败：') + ((res && res.err) || '未知错误'))
+                setStatus(isLocal ? '本地 AI 填充失败' : 'AI 填充失败')
                 return
             }
             const bytes = asBytes(res.image)
@@ -1159,12 +2142,14 @@
             sourceBox = null
             rebuildMask()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
-            setStatus('AI 填充完成' + (ms ? '（' + Math.round(ms / 1000) + ' 秒）' : '') + '，可保存或继续涂抹')
-            info('AI 填充完成' + (ms ? '，用时 ' + Math.round(ms / 1000) + ' 秒' : ''))
+            setStatus((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
+                (ms ? '（' + Math.round(ms / 1000) + ' 秒）' : '') + '，可保存或继续涂抹')
+            info((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
+                (ms ? '，用时 ' + Math.round(ms / 1000) + ' 秒' : ''))
         } catch (e) {
             if (aiCallStarted && !aiCallCounted) recordAiCall(false)
-            info('AI 填充失败：' + ((e && e.message) || e))
-            setStatus('AI 填充失败')
+            info((isLocal ? '本地 AI 填充失败：' : 'AI 填充失败：') + ((e && e.message) || e))
+            setStatus(isLocal ? '本地 AI 填充失败' : 'AI 填充失败')
         } finally {
             stopAiProgress()
             if (active && token === session) {
@@ -1307,7 +2292,7 @@
 
     // 切换笔刷：mask = 移除（红），source = 参考（蓝）；AI 模式下只允许红色移除笔刷
     function setBrushMode(mode) {
-        brushMode = (mode === 'source' && !aiOn()) ? 'source' : 'mask'
+        brushMode = (mode === 'source' && !aiAnyOn()) ? 'source' : 'mask'
         if (modeMaskEl) {
             modeMaskEl.classList.toggle('active', brushMode === 'mask')
             modeMaskEl.setAttribute('aria-pressed', brushMode === 'mask' ? 'true' : 'false')
@@ -1337,7 +2322,8 @@
         // AI 填充每次进入都默认关闭，避免沿用上次的启用状态误用；
         // 提示词、API Key、模型、整图选项等设置仍然保留。
         setAiButton(false)
-        if (aiPromptRowEl) aiPromptRowEl.classList.add('hidden')
+        setLocalAiButton(false)
+        updatePromptRow()
         setBrushMode('mask')
         curStroke = null
         resultPatches = []
@@ -1348,6 +2334,9 @@
         maskCanvas = null
         maskW = 0
         maskH = 0
+
+        // 进入时顺便探测一次本地 AI 是否已在运行，操作条上的电源按钮会显示状态
+        refreshLocalStatus()
 
         if (menuItem) menuItem.textContent = '退出内容填充'
         bar.classList.remove('hidden')
@@ -1370,16 +2359,7 @@
             maskH = h
             maskCanvas = document.createElement('canvas')
             resetMaskCanvas()
-            if (aiOn()) {
-                setStatus(aiReady ? 'AI 填充：涂抹后点应用' : 'AI 填充：检查配置…')
-                refreshAiConfig().then((ok) => {
-                    if (active && !busy && aiOn()) {
-                        setStatus(ok ? 'AI 填充：涂抹后点应用' : 'AI 填充：请先在「AI 设置」填写 API Key')
-                    }
-                })
-            } else {
-                setStatus('涂抹要移除的区域')
-            }
+            setStatus('涂抹要移除的区域')
             sync()
         } catch (e) {
             if (token === session) {
@@ -1416,11 +2396,16 @@
             ctx.clearRect(0, 0, canvas.width, canvas.height)
         }
         stopAiProgress()
+        closeLocalLog()
+        stopLocalWatch()
         setAiButton(false)
-        if (aiPromptRowEl) aiPromptRowEl.classList.add('hidden')
+        setLocalAiButton(false)
+        updatePromptRow()
         if (bar) bar.classList.add('hidden')
         if (aiDlg) aiDlg.classList.add('hidden')
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
+        if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
+        if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
         if (menuItem) menuItem.textContent = '内容填充'
         if (!silent) {
             if (hook && hook.render) hook.render()
@@ -1469,10 +2454,47 @@
         aiProgressTextEl = el('inpaint-ai-progress-text')
         aiDlgStatusEl = el('ai-dlg-status')
 
+        aiLocalEl = el('inpaint-ai-local')
+        aiLocalSetEl = el('inpaint-ai-local-set')
+        aiLocalStartEl = el('inpaint-ai-local-start')
+        aiLocalLogBtnEl = el('inpaint-ai-local-log')
+        aiLocalDlg = el('dlg-ai-local')
+        aiLocalHelpDlg = el('dlg-ai-local-help')
+        aiLocalLogDlg = el('dlg-ai-local-log')
+        aiLocalLogTextEl = el('ai-local-log-text')
+        aiLocalLogMetaEl = el('ai-local-log-meta')
+        aiLocalLogAutoEl = el('ai-local-log-auto')
+        aiLocalDirEl = el('ai-local-dir')
+        aiLocalUrlEl = el('ai-local-url')
+        aiLocalUnetEl = el('ai-local-unet')
+        aiLocalClipEl = el('ai-local-clip')
+        aiLocalT5El = el('ai-local-t5')
+        aiLocalVaeEl = el('ai-local-vae')
+        aiLocalStepsEl = el('ai-local-steps')
+        aiLocalGuidanceEl = el('ai-local-guidance')
+        aiLocalMaxSideEl = el('ai-local-max-side')
+        aiLocalSeedEl = el('ai-local-seed')
+        aiLocalNegativeEl = el('ai-local-negative')
+        aiLocalAutoStartEl = el('ai-local-auto-start')
+        aiLocalPresetEl = el('ai-local-preset')
+        aiLocalPresetNoteEl = el('ai-local-preset-note')
+        aiLocalPresetResetEl = el('ai-local-preset-reset')
+        aiLocalArchEl = el('ai-local-arch')
+        aiLocalCheckpointEl = el('ai-local-checkpoint')
+        aiLocalFluxModelsEl = el('ai-local-flux-models')
+        aiLocalSdModelEl = el('ai-local-sd-model')
+        aiLocalStatusEl = el('ai-local-status')
+        aiLocalDlgStatusEl = el('ai-local-dlg-status')
+
         loadCfg()
+        if (aiPromptEl) aiPromptEl.value = aiPromptValues.cloud || AI_DEFAULT_PROMPT
         updateAiCount()
         setAiMode(aiOn(), false)
+        setLocalAiButton(false)
+        updatePromptRow()
         refreshAiConfig()
+        refreshLocalConfig()
+        refreshLocalStatus()
         brushEl.addEventListener('change', () => {
             brushEl.value = brushPx()
             saveCfg()
@@ -1489,6 +2511,16 @@
         sourceClearEl.addEventListener('click', clearSource)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
         if (aiSetEl) aiSetEl.addEventListener('click', openAiSettings)
+        if (aiLocalEl) aiLocalEl.addEventListener('click', () => setLocalAiMode(!localAiOn()))
+        if (aiLocalSetEl) aiLocalSetEl.addEventListener('click', openLocalSettings)
+        if (aiLocalLogBtnEl) aiLocalLogBtnEl.addEventListener('click', openLocalLog)
+        if (aiLocalStartEl) {
+            aiLocalStartEl.addEventListener('click', () => {
+                if (!localAiOn()) { setLocalAiMode(true); return }
+                // 未运行时 Restart() 等同启动；运行中则先停止再拉起，用来换模型 / 释放卡住的显存
+                restartLocalAi()
+            })
+        }
         if (aiCountResetEl) {
             aiCountResetEl.addEventListener('click', () => {
                 aiCallStats = { success: 0, failed: 0 }
@@ -1500,12 +2532,15 @@
         if (window.electronAPI && window.electronAPI.OnAiInpaintProgress) {
             window.electronAPI.OnAiInpaintProgress(handleAiProgress)
         }
+        if (window.electronAPI && window.electronAPI.OnComfyuiStatus) {
+            window.electronAPI.OnComfyuiStatus(handleComfyuiStatus)
+        }
         if (aiPromptEl) aiPromptEl.addEventListener('input', saveCfg)
         if (aiFullEl) aiFullEl.addEventListener('change', saveCfg)
         if (aiPromptResetEl) {
             aiPromptResetEl.addEventListener('click', () => {
                 if (!aiPromptEl) return
-                aiPromptEl.value = AI_DEFAULT_PROMPT
+                aiPromptEl.value = defaultAiPrompt(aiPromptEngine)
                 saveCfg()
                 info('已恢复默认 AI 提示词')
                 try { aiPromptEl.focus() } catch (e) { /* 忽略 */ }
@@ -1566,6 +2601,92 @@
                 if (e.key === 'Escape') {
                     e.preventDefault()
                     closeAiHelp()
+                }
+            })
+        }
+        if (aiLocalDlg) {
+            el('ai-local-save').addEventListener('click', () => saveLocalSettings())
+            el('ai-local-cancel').addEventListener('click', closeLocalSettings)
+            el('ai-local-help').addEventListener('click', openLocalHelp)
+            el('ai-local-pick').addEventListener('click', pickLocalDir)
+            const presetSel = el('ai-local-preset')
+            if (presetSel) presetSel.addEventListener('change', () => applyLocalPreset(presetSel.value))
+            const presetReset = el('ai-local-preset-reset')
+            if (presetReset) presetReset.addEventListener('click', resetLocalPreset)
+            if (aiLocalArchEl) {
+                aiLocalArchEl.addEventListener('change', () => {
+                    updateArchFields()
+                    applyArchDefaults(aiLocalArchEl.value)
+                    syncPresetFromFields()
+                    setLocalDlgStatus('已切换模型类型并填入常用参数，点「保存」后生效', 'ok')
+                })
+            }
+            const presetFields = [
+                'ai-local-unet', 'ai-local-clip', 'ai-local-t5', 'ai-local-vae', 'ai-local-checkpoint',
+                'ai-local-steps', 'ai-local-guidance', 'ai-local-max-side',
+            ]
+            for (const id of presetFields) {
+                const node = el(id)
+                if (!node) continue
+                node.addEventListener('input', syncPresetFromFields)
+                node.addEventListener('change', syncPresetFromFields)
+            }
+            el('ai-local-start').addEventListener('click', async () => {
+                // 先保存当前表单，避免改了目录 / 模型却没保存就开始启动
+                if (await saveLocalSettings(true)) startLocalAi()
+            })
+            el('ai-local-stop').addEventListener('click', stopLocalAi)
+            const restartBtn = el('ai-local-restart')
+            if (restartBtn) {
+                restartBtn.addEventListener('click', async () => {
+                    // 先保存当前表单，避免改了目录 / 模型却没保存就重启
+                    if (await saveLocalSettings(true)) restartLocalAi()
+                })
+            }
+            const testBtn = el('ai-local-test')
+            if (testBtn) {
+                testBtn.addEventListener('click', async () => {
+                    setLocalDlgStatus('正在检测…')
+                    const st = await refreshLocalStatus()
+                    setLocalDlgStatus(st.running
+                        ? '连接成功：' + (st.version ? 'ComfyUI ' + st.version : 'ComfyUI 已运行')
+                        : '未连接：' + (st.err || '请先启动本地 AI'),
+                    st.running ? 'ok' : 'err')
+                })
+            }
+            aiLocalDlg.addEventListener('keydown', (e) => {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    if (aiLocalLogDlg && !aiLocalLogDlg.classList.contains('hidden')) closeLocalLog()
+                    else if (aiLocalHelpDlg && !aiLocalHelpDlg.classList.contains('hidden')) closeLocalHelp()
+                    else closeLocalSettings()
+                }
+            })
+        }
+        if (aiLocalLogDlg) {
+            el('ai-local-log-close').addEventListener('click', closeLocalLog)
+            el('ai-local-log-refresh').addEventListener('click', () => refreshLocalLog(true))
+            el('ai-local-log-open').addEventListener('click', openLocalLogFile)
+            el('ai-local-log-copy').addEventListener('click', copyLocalLog)
+            if (aiLocalLogAutoEl) aiLocalLogAutoEl.addEventListener('change', scheduleLocalLog)
+            aiLocalLogDlg.addEventListener('keydown', (e) => {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    closeLocalLog()
+                }
+            })
+        }
+        if (aiLocalHelpDlg) {
+            el('ai-local-help-close').addEventListener('click', closeLocalHelp)
+            const dirBtn = el('ai-local-help-dir')
+            if (dirBtn) dirBtn.addEventListener('click', openLocalDir)
+            aiLocalHelpDlg.addEventListener('keydown', (e) => {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    closeLocalHelp()
                 }
             })
         }

@@ -11,6 +11,7 @@ const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
 const { loadInpaintAddon } = require('./util/inpaint')
 const AiInpaint = require('./util/ai-inpaint')
+const Comfyui = require('./util/comfyui')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
@@ -812,6 +813,42 @@ async function HandleInvoke(msg) {
                     if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)
                 })
             }
+            case 'comfyui-config-get':
+                return Comfyui.GetConfig()
+            case 'comfyui-config-save':
+                return Comfyui.SaveConfig(msg)
+            case 'comfyui-status':
+                return await Comfyui.Status()
+            case 'comfyui-start':
+                return await Comfyui.Start()
+            case 'comfyui-stop':
+                return await Comfyui.Stop()
+            case 'comfyui-restart':
+                return await Comfyui.Restart()
+            case 'comfyui-models':
+                return Comfyui.ListModels(msg && msg.dir)
+            case 'comfyui-open-log':
+                return await Comfyui.OpenLog()
+            case 'comfyui-log':
+                return Comfyui.ReadLog(msg && msg.bytes)
+            case 'comfyui-open-dir':
+                return await Comfyui.OpenDir()
+            case 'comfyui-pick-dir': {
+                const { canceled, filePaths } = await dialog.showOpenDialog(G_MAIN_WINDOW, {
+                    title: '选择 ComfyUI 目录（整合包根目录或 ComfyUI 目录）',
+                    properties: ['openDirectory'],
+                })
+                if (canceled || !filePaths || !filePaths[0]) return { ok: false, canceled: true }
+                return { ok: true, path: filePaths[0] }
+            }
+            case 'comfyui-run':
+                // 本地 AI 填充：把 ROI 原图 + 黑白遮罩交给本机 ComfyUI 的 Flux Fill。
+                // 启动 / 上传 / 排队 / 生成 / 下载阶段通过 ai-inpaint-progress 回传。
+                return await Comfyui.Run(msg, (p) => {
+                    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
+                    const wc = G_MAIN_WINDOW.webContents
+                    if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)
+                })
             case 'read-file-bytes': {
                 try { return new Uint8Array(fs.readFileSync(msg.path)) } catch (e) { return null }
             }
@@ -1092,6 +1129,7 @@ async function HandleWebMsg(msg) {
 app.whenReady().then(() => {
     registerIpc()
     RegisterDisplayMedia()
+    Comfyui.setStatusListener((p) => SendToWeb('comfyui-status', p))
     createWindow()
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()

@@ -34,9 +34,10 @@
 
     <!-- 标记绘图操作条用到的图标（内联 SVG 精灵，按钮里用 <use> 引用；currentColor 跟随按钮文字色） -->
     <svg id="draw-icons" width="0" height="0" aria-hidden="true" style="position:absolute">
+      <!-- 设置：齿轮图标（AI 设置 / 本地 AI 设置 / 绘图参数共用） -->
       <symbol id="ico-set" viewBox="0 0 24 24">
-        <line x1="4" y1="8" x2="20" y2="8" /><circle cx="9" cy="8" r="2.4" />
-        <line x1="4" y1="16" x2="20" y2="16" /><circle cx="15" cy="16" r="2.4" />
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
       </symbol>
       <symbol id="ico-rect" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="13" rx="1.5" /></symbol>
       <symbol id="ico-ellipse" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" /></symbol>
@@ -58,6 +59,19 @@
       <!-- AI 填充：图标内直接写 AI 字样，用作启停开关（fill / stroke 需内联指定，use 的阴影内容不受外部选择器影响） -->
       <symbol id="ico-ai" viewBox="0 0 24 24">
         <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="16" font-weight="700" font-family="Segoe UI, Arial, Helvetica, sans-serif" fill="currentColor" stroke="none">AI</text>
+      </symbol>
+      <!-- 本地 AI：显示器图标，表示在本机 ComfyUI 运行 -->
+      <symbol id="ico-local-ai" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="12" rx="1.5" /><line x1="8" y1="20" x2="16" y2="20" /><line x1="12" y1="16" x2="12" y2="20" />
+      </symbol>
+      <!-- 重启本地服务：环形箭头 -->
+      <symbol id="ico-restart" viewBox="0 0 24 24">
+        <path d="M20 12a8 8 0 1 1-2.35-5.66" /><polyline points="20 4 20 10 14 10" />
+      </symbol>
+      <!-- 查看日志：文件与文字行 -->
+      <symbol id="ico-log" viewBox="0 0 24 24">
+        <path d="M6 3h8l4 4v14H6z" /><polyline points="14 3 14 7 18 7" />
+        <line x1="9" y1="12" x2="15" y2="12" /><line x1="9" y1="15.5" x2="15" y2="15.5" /><line x1="9" y1="8.5" x2="12" y2="8.5" />
       </symbol>
     </svg>
     <!-- 标记绘图操作条：进入标记绘图后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
@@ -115,14 +129,14 @@
         </select>
       </label>
       <button class="btn" id="inpaint-ai" aria-pressed="false" title="AI 填充：已关闭，点击启用（需先在「AI 设置」填写 API Key，按张计费）" aria-label="AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
-      <button class="btn" id="inpaint-ai-set" title="AI 填充设置：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
+      <button class="btn" id="inpaint-ai-local" aria-pressed="false" title="本地 AI 填充（ComfyUI + Flux Fill / SD Inpainting）：已关闭，点击启用" aria-label="本地 AI 填充：已关闭"><svg class="ico"><use href="#ico-local-ai" /></svg></button>
       <span id="inpaint-status">涂抹要移除的区域</span>
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
       <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
       <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="inpaint-exit" title="退出（丢弃遮罩与结果，原图不变）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
-      <!-- AI 提示词：仅在勾选 AI 填充后显示；内容保存在本机，点「默认」恢复默认语句 -->
+      <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
       <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
         <label for="inpaint-ai-prompt">AI 提示词</label>
         <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词会保存在本机；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
@@ -130,6 +144,12 @@
         <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
         <span id="inpaint-ai-progress" class="inpaint-ai-progress hidden">
           <i class="ai-progress-dot"></i><span id="inpaint-ai-progress-text">准备中…</span>
+        </span>
+        <span id="inpaint-ai-tools" class="inpaint-ai-tools">
+          <button class="btn" id="inpaint-ai-set" title="AI 填充设置（云端）：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
+          <button class="btn" id="inpaint-ai-local-set" title="本地 AI 设置：ComfyUI 目录 / 模型 / 启停与配置方案" aria-label="本地 AI 设置"><svg class="ico"><use href="#ico-set" /></svg></button>
+          <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
+          <button class="btn" id="inpaint-ai-local-start" title="重启本地 AI（ComfyUI）；未运行时点击启动" aria-label="重启本地 AI"><svg class="ico"><use href="#ico-restart" /></svg></button>
         </span>
       </div>
     </div>
@@ -406,7 +426,7 @@
           <li>注册 / 登录阿里云，完成实名认证。</li>
           <li>进入「大模型服务平台百炼」，地域选「华北2（北京）」，开通服务。</li>
           <li>在 <a href="#" id="ai-help-key-link">百炼 API-KEY 页面</a> 创建 Key，复制以 <code>sk-</code> 开头的完整字符串。</li>
-          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充 → 点滑杆按钮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
+          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
         </ol>
         <p class="ai-help-sec">2. 收费情况</p>
         <ul>
@@ -426,6 +446,146 @@
         <button class="btn" id="ai-help-key">打开 API Key 页面</button>
         <button class="btn" id="ai-help-console">打开百炼控制台</button>
         <button class="btn primary" id="ai-help-close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 本地 AI 填充设置：调用本机 ComfyUI（Flux Fill / SD Inpainting），图片不离开本机；可在这里启动 / 停止 ComfyUI -->
+  <div id="dlg-ai-local" class="modal hidden">
+    <div class="modal-box ai-local-box">
+      <div class="modal-title">本地 AI 填充设置</div>
+      <div class="modal-body ai-body">
+        <p class="ai-tip">使用本机 ComfyUI 做局部重绘：图片和提示词都只在本机处理，不联网、不计费。ComfyUI 插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。目录和服务地址是通用的，下面的「配置方案」只负责模型与参数。</p>
+        <div class="ai-row">
+          <span class="ai-row-label">ComfyUI 目录（整合包根目录，下面有 ComfyUI 文件夹）</span>
+          <span class="ai-path-row">
+            <input type="text" id="ai-local-dir" spellcheck="false" placeholder="点「浏览…」选择整合包根目录（下面有 ComfyUI 文件夹）">
+            <button class="btn" id="ai-local-pick" type="button">浏览…</button>
+          </span>
+        </div>
+        <label class="ai-row">服务地址
+          <input type="text" id="ai-local-url" spellcheck="false" placeholder="http://127.0.0.1:8188">
+        </label>
+        <div class="ai-local-actions">
+          <button class="btn primary" id="ai-local-start" type="button">启动本地 AI</button>
+          <button class="btn" id="ai-local-restart" type="button" title="停止后重新启动本地 AI（重新加载模型可能要几分钟）">重启</button>
+          <button class="btn" id="ai-local-stop" type="button">停止</button>
+          <button class="btn" id="ai-local-test" type="button">检测连接</button>
+        </div>
+        <p class="ai-note" id="ai-local-status">本地 AI 未运行</p>
+        <div class="ai-row">配置方案
+          <span class="ai-preset-row">
+            <select id="ai-local-preset" title="选择内置方案会填入对应的模型名和参数，点「保存」后生效">
+              <option value="custom">自定义（手动填写）</option>
+            </select>
+            <button class="btn" id="ai-local-preset-reset" type="button" title="把模型名和参数恢复为当前方案的推荐值">重置</button>
+          </span>
+        </div>
+        <p class="ai-note" id="ai-local-preset-note">选择方案会填入对应的模型名和参数；也可以手动修改下面的字段。</p>
+        <label class="ai-row">模型类型
+          <select id="ai-local-arch" title="Flux Fill 需要 12G 以上显存；8G 及以下建议用 SD / SDXL Inpainting 单文件模型">
+            <option value="flux">Flux Fill（扩散模型 + CLIP + VAE，12G 以上）</option>
+            <option value="sd">SD / SDXL Inpainting（单个 checkpoint，8G 及以下）</option>
+          </select>
+        </label>
+        <!-- Flux：模型名两列排布（float，不用 flex），宽弹框里不会把输入框拉得过长 -->
+        <div class="ai-model-grid" id="ai-local-flux-models">
+          <div class="ai-model-col">
+            <label class="ai-row">扩散模型（models / diffusion_models）
+              <input type="text" id="ai-local-unet" spellcheck="false" list="ai-local-unets" placeholder="flux1-fill-dev-fp8.safetensors">
+              <datalist id="ai-local-unets"></datalist>
+            </label>
+            <label class="ai-row">CLIP-L（models / clip 或 text_encoders）
+              <input type="text" id="ai-local-clip" spellcheck="false" list="ai-local-clips" placeholder="clip_l.safetensors">
+              <datalist id="ai-local-clips"></datalist>
+            </label>
+          </div>
+          <div class="ai-model-col">
+            <label class="ai-row">T5 文本编码器（models / clip 或 text_encoders）
+              <input type="text" id="ai-local-t5" spellcheck="false" list="ai-local-clips" placeholder="t5xxl_fp8_e4m3fn.safetensors">
+            </label>
+            <label class="ai-row">VAE（models / vae）
+              <input type="text" id="ai-local-vae" spellcheck="false" list="ai-local-vaes" placeholder="ae.safetensors">
+              <datalist id="ai-local-vaes"></datalist>
+            </label>
+          </div>
+        </div>
+        <label class="ai-row hidden" id="ai-local-sd-model">主模型（models / checkpoints，SD / SDXL Inpainting）
+          <input type="text" id="ai-local-checkpoint" spellcheck="false" list="ai-local-checkpoints" placeholder="sd_xl_base_1.0_inpainting_0.1.safetensors">
+          <datalist id="ai-local-checkpoints"></datalist>
+        </label>
+        <div class="ai-param-row">
+          <label class="ai-row ai-row-inline">步数 <input type="number" id="ai-local-steps" min="1" max="100" step="1" value="12" title="Flux 推荐 12；SD / SDXL 推荐 25"></label>
+          <label class="ai-row ai-row-inline">引导 / CFG <input type="number" id="ai-local-guidance" min="0" max="100" step="0.5" value="30" title="Flux guidance 推荐 30；SD / SDXL 的 CFG 推荐 7 左右"></label>
+          <label class="ai-row ai-row-inline">最长边 <input type="number" id="ai-local-max-side" min="512" max="2048" step="64" value="1024" title="送入 ComfyUI 的图块最长边；显存不足或爆显存时降到 768 / 512"></label>
+          <label class="ai-row ai-row-inline">种子 <input type="number" id="ai-local-seed" min="-1" max="2147483647" step="1" value="-1" title="随机种子：-1 表示每次随机；填固定值可复现同一张结果"></label>
+        </div>
+        <label class="ai-row">负面提示词（可留空）
+          <input type="text" id="ai-local-negative" spellcheck="false" placeholder="一般留空；SD / SDXL 可写不想要的内容，如 blurry, text, watermark">
+        </label>
+        <label class="ai-row ai-row-check"><input type="checkbox" id="ai-local-auto-start" checked> 未运行时自动启动本地 AI（切换本地 AI / 点「应用」时自动拉起）</label>
+        <p class="ai-note" id="ai-local-dlg-status"></p>
+      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-local-help" type="button">帮助</button>
+        <button class="btn" id="ai-local-cancel" type="button">取消</button>
+        <button class="btn primary" id="ai-local-save" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 本地 AI 填充帮助：ComfyUI 目录、模型放置、启动与排错 -->
+  <div id="dlg-ai-local-help" class="modal hidden">
+    <div class="modal-box ai-help-box">
+      <div class="modal-title">本地 AI 填充帮助</div>
+      <div class="modal-body ai-help-body">
+        <p class="ai-help-sec">1. 准备 ComfyUI</p>
+        <ol>
+          <li>安装绘世 / ComfyUI 整合包（Windows 建议使用 NVIDIA 显卡；Flux Fill 需要 12GB 以上显存，8GB 及以下请用 SD / SDXL Inpainting 方案；首次加载模型较慢）。</li>
+          <li>目录结构通常是 <code>根目录\ComfyUI\main.py</code> 和 <code>根目录\python\python.exe</code>；在设置里选择「根目录」即可。</li>
+          <li>本软件会直接调用 <code>python.exe -s ComfyUI\main.py</code> 启动服务；也可以先用整合包自带的「绘世启动器」手动启动，再回软件点「检测连接」。</li>
+        </ol>
+        <p class="ai-help-sec">2. 推荐模型</p>
+        <ul>
+          <li><b>Flux Fill（12G 以上显存）</b>：扩散模型 <code>flux1-fill-dev-fp8.safetensors</code>（<code>models\diffusion_models</code>）+ <code>clip_l.safetensors</code>、<code>t5xxl_fp8_e4m3fn.safetensors</code>（<code>models\clip</code>）+ VAE <code>ae.safetensors</code>（<code>models\vae</code>），画质最好。</li>
+          <li><b>SDXL Inpainting（8G 显存）</b>：单个 checkpoint，如 <code>sd_xl_base_1.0_inpainting_0.1.safetensors</code>，放到 <code>models\checkpoints</code>（可以带子目录）。</li>
+          <li><b>SD 1.5 Inpainting（4~6G 显存）</b>：单个 checkpoint，如 <code>512-inpainting-ema.safetensors</code>，放到 <code>models\checkpoints</code>。</li>
+          <li>模型名要和设置里填写的完全一致（含扩展名），也可以直接从输入框的下拉提示里选；换模型后点「保存」再点「重启」让新模型生效。</li>
+        </ul>
+        <p class="ai-help-sec">3. 使用与排错</p>
+        <ul>
+          <li>点「启动本地 AI」后，状态会从「启动中」变为「运行中」；插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。启用本地 AI 开关时会自动检查并启动，一般不用手动点。操作条第二行的环形箭头按钮是「重启」，未运行时点它等同启动。Windows 下会隐藏 ComfyUI 控制台，插件安装依赖时也不会弹出 Python 黑框。</li>
+          <li>换模型、服务无响应或显存没释放时，点「重启」：先停止再由本软件重新启动；由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。</li>
+          <li>目录和服务地址是通用的；「配置方案」只负责模型与参数，内置 Flux Fill（12G 以上，12 步 / 引导 30）、Flux 快速预览、SDXL Inpainting（8G，25 步 / CFG 7）、SD 1.5 Inpainting（4~6G，25 步 / CFG 7.5）四套。选中方案会一起填入模型名和参数；手动改动后可点方案右侧的「重置」恢复当前方案的推荐值。</li>
+          <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」对 SD / SDXL 更有效（可写 blurry、text、watermark 等），Flux 一般留空。</li>
+          <li>提示文字里出现「未找到模型」时，检查模型是否放在正确目录、文件名是否一致；出现显存不足时，可换 SD / SDXL Inpainting 方案、降低「最长边」或关闭其他占用显卡的程序。</li>
+          <li>本地 AI 只使用图片遮罩和提示词，不上传网络；提示词建议用英文，描述「移除什么、补成什么」。</li>
+          <li>关闭软件时不会停止本地 AI，ComfyUI 会继续在后台运行，下次打开软件可直接复用已加载的模型；重新打开时如果它还在启动，会显示「启动中」并等待，不会重复启动第二个。需要释放显存时到「本地 AI 设置」点「停止」。</li>
+          <li>启动失败、生成报错或长时间无响应时，点操作条第二行的「日志」按钮在软件内看日志尾部（默认每 2 秒刷新，自动转换终端颜色，可复制或点「用编辑器打开」查看完整文件）。</li>
+        </ul>      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-local-help-dir">打开 ComfyUI 目录</button>
+        <button class="btn primary" id="ai-local-help-close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 本地 AI 日志：在软件内查看 comfyui.log 尾部，异常时排查 -->
+  <div id="dlg-ai-local-log" class="modal hidden">
+    <div class="modal-box ai-log-box">
+      <div class="modal-title">本地 AI 日志</div>
+      <div class="modal-body">
+        <p class="ai-note" id="ai-local-log-meta">正在读取…</p>
+        <pre id="ai-local-log-text" class="ai-log-view"></pre>
+        <div class="ai-log-actions">
+          <label class="ai-row-check ai-log-auto"><input type="checkbox" id="ai-local-log-auto" checked> 自动刷新（2 秒）</label>
+          <button class="btn" id="ai-local-log-refresh" type="button">刷新</button>
+          <button class="btn" id="ai-local-log-open" type="button">用编辑器打开</button>
+          <button class="btn" id="ai-local-log-copy" type="button">复制全部</button>
+        </div>
+      </div>
+      <div class="modal-btns">
+        <button class="btn primary" id="ai-local-log-close" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -468,7 +628,8 @@
           <div class="help-sec-title">图片处理</div>
           <p><b>添加水印</b>：右键「添加水印」进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
           <p><b>内容填充</b>：右键「内容填充」进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
-          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，旁边的滑杆按钮是 AI 设置。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
+          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
+          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词都只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。提示词建议用英文描述最终画面，例如 <code>plain empty background matching the scene</code>；本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
           <p><b>旋转后保存</b>：工具栏左旋 / 右旋或 <kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd>；「旋转后保存」（<kbd>Ctrl+S</kbd>）输出到 rotaled 文件夹。JPEG 会真实旋转像素并沿用原图量化表 / 霍夫曼表重编码，手机照片的 EXIF 朝向也会写入像素，成品不依赖 EXIF 即可正确显示</p>
