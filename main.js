@@ -398,10 +398,10 @@ function OpenExternal(fp) {
     return shell.openPath(fp)
 }
 
-// 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入标记绘图，
+// 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入涂鸦标注，
 // 当前窗口的浏览位置、模式、缩放都保持不变。
 // 开发模式下 process.execPath 是 electron 可执行文件，需要把应用目录作为首个参数；
-// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入标记绘图。
+// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入涂鸦标注。
 function OpenInNewInstance(fp, draw) {
     if (!fp || !IsExist(fp)) return { ok: false, err: '文件不存在' }
     const { spawn } = require('child_process')
@@ -572,31 +572,11 @@ function WidenWindow(contentWidth) {
     return { ok: true, changed: true }
 }
 
-// 按需要的额外内容高度把窗口加高（只加高、不缩小），用于标记绘图 / 水印操作条
-// 放不下时让图片保持原大小。保持水平位置与「可见区域」的纵向中心，并限制在屏幕工作区内。
-function GrowWindowHeight(extra) {
-    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return { ok: false, changed: false }
-    if (G_MAIN_WINDOW.isFullScreen() || G_MAIN_WINDOW.isMaximized()) return { ok: true, changed: false }
-    const need = Math.ceil(Number(extra))
-    if (!isFinite(need) || need <= 0) return { ok: true, changed: false }
-    const b = G_MAIN_WINDOW.getBounds()
-    let dsp = null
-    try { dsp = screen.getDisplayMatching(b) } catch (e) { dsp = null }
-    if (!dsp) dsp = screen.getPrimaryDisplay()
-    const wa = dsp.workArea
-    const targetH = Math.min(wa.height, b.height + need)
-    if (targetH <= b.height) return { ok: true, changed: false }
-    const cy = b.y + b.height / 2
-    const y = Math.round(Math.max(wa.y, Math.min(wa.y + wa.height - targetH, cy - targetH / 2)))
-    G_MAIN_WINDOW.setBounds({ x: b.x, y, width: b.width, height: targetH })
-    return { ok: true, changed: true }
-}
-
 // 构造窗口
 function createWindow() {
     let startFile = null
     let unsupportedArg = null
-    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入标记绘图
+    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入涂鸦标注
     const startDraw = process.argv.slice(1).some((a) => a === '--draw')
     // 解析启动参数中的图片路径
     for (const arg of process.argv.slice(1)) {
@@ -727,7 +707,7 @@ async function HandleInvoke(msg) {
             case 'open-external':
                 return await OpenExternal(msg.path)
             case 'open-in-new-instance':
-                // 截屏保存后在新窗口打开截图（draw=打开后进入标记绘图），不影响当前窗口
+                // 截屏保存后在新窗口打开截图（draw=打开后进入涂鸦标注），不影响当前窗口
                 return OpenInNewInstance(msg.path, !!msg.draw)
             case 'exif-info':
                 return Exif.ReadExifInfo(msg.path)
@@ -760,7 +740,7 @@ async function HandleInvoke(msg) {
                 // 这里再校验一次尺寸与长度，避免异常输入导致越界或超大内存分配。
                 const addonInfo = loadInpaintAddon()
                 if (!addonInfo.addon) {
-                    return { ok: false, err: '内容填充插件未加载: ' + addonInfo.error }
+                    return { ok: false, err: '创意填充插件未加载: ' + addonInfo.error }
                 }
                 const width = Number(msg.width) | 0
                 const height = Number(msg.height) | 0
@@ -803,6 +783,9 @@ async function HandleInvoke(msg) {
                 return AiInpaint.GetConfig()
             case 'ai-inpaint-config-save':
                 return AiInpaint.SaveConfig(msg)
+            case 'ai-translate':
+                // 提示词翻译（中文 → 英文）：复用百炼 API Key 调文本模型，只发提示词、不发图片
+                return await AiInpaint.Translate(msg)
             case 'ai-inpaint-run': {
                 // AI 填充：渲染进程上传遮罩附近的 ROI（base 图 + 黑白遮罩），
                 // 主进程调用通义万相局部重绘并下载结果，Key 不会进入渲染进程。
@@ -884,9 +867,6 @@ async function HandleInvoke(msg) {
             case 'widen-window':
                 // 水印操作条较宽：窗口不够宽时加宽到能完整显示一行控件
                 return WidenWindow(msg.width)
-            case 'grow-window':
-                // 标记绘图 / 水印操作条较高：窗口不够高时加高，避免压住图片
-                return GrowWindowHeight(msg.height)
             case 'pick-save-path': {
                 // 只弹保存对话框并返回路径，不编码：渲染端按扩展名决定存 PNG（无损）还是 JPEG，
                 // 避免一律 PNG 让照片体积膨胀近十倍。默认格式由 defaultPath 的扩展名决定。

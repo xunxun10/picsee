@@ -1,6 +1,6 @@
 // 添加水印模块（浏览器端，独立于 renderer.js）
 //
-// 交互与标记绘图一致：右键「添加水印」进入水印模式，水印直接画在图片上，
+// 交互与涂鸦标注一致：右键「添加水印」进入水印模式，水印直接画在图片上，
 // 顶部操作条调整文字 / 日期 / 位置 / 不透明度 / 粗细 / 颜色，只有按住水印文字时才能拖动。
 // 水印画布 #wm-canvas 的 left/top/width/height/transform 始终复制 #img-single，
 // 所以缩放、旋转、翻页都跟着图片走；自定义位置按图片归一化中心坐标 (x, y) 保存。
@@ -581,7 +581,7 @@
 
     // ===== 模式开关 =====
     // 操作条居中显示；若窗口宽度不足以完整放下一行控件，请主进程把窗口加宽
-    // （受屏幕工作区限制，加宽后仍放不下时操作条才会自然换行）；高度不够时再请求加高。
+    // （受屏幕工作区限制，加宽后仍放不下时操作条才会自然换行）；不改变窗口高度。
     function fitBar() {
         if (!active || !bar || !hook) return
         const prevWidth = bar.style.width
@@ -592,11 +592,7 @@
         bar.style.width = prevWidth
         bar.style.maxWidth = prevMax
         const avail = document.documentElement.clientWidth || window.innerWidth
-        const p = (need > avail && hook.widenWindow) ? hook.widenWindow(need) : null
-        // 宽度调整完成（或无需调整）后再量高度：换行与否会改变操作条高度
-        const room = () => { if (active && bar && hook.ensureRoom) hook.ensureRoom(bar) }
-        if (p && p.then) p.then(room, room)
-        else room()
+        if (need > avail && hook.widenWindow) hook.widenWindow(need)
     }
     function start() {
         if (active) return

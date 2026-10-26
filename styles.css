@@ -233,8 +233,16 @@ body.cursor-none * { cursor: none !important; }
     line-height: 24px;
     /* 窗口较窄时允许换行（不用 flex，inline-block 自然回流） */
     white-space: normal;
+    /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
+    touch-action: none;
 }
 #draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint { margin-right: 4px; }
+/* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status { cursor: move; }
+/* 拖动中的操作条：加深阴影，和静止状态区分开 */
+#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging {
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+}
 /* 标记绘图操作条同样在视口顶部水平居中 */
 #draw-bar {
     left: 50%;
@@ -364,6 +372,27 @@ body.cursor-none * { cursor: none !important; }
 .tb-btn:hover { background: #d5d5d5; color: #222; }
 .tb-btn:active { background: #e8a200; }
 .tb-btn img { display: block; width: 26px; height: 24px; margin-bottom: 1px; }
+/* 底部工具栏里的内联图标（涂鸦 / 水印 / 填充），尺寸与 png 图标一致 */
+.tb-btn .ico {
+    display: block;
+    width: 26px;
+    height: 24px;
+    margin: 0 auto 1px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+/* 工具栏分组分隔线 */
+.tb-sep {
+    display: inline-block;
+    width: 1px;
+    height: 26px;
+    margin: 0 5px;
+    background: #cfcfcf;
+    vertical-align: middle;
+}
 
 /* 状态栏 */
 #statusbar {
@@ -395,6 +424,32 @@ body.cursor-none * { cursor: none !important; }
 #st-info.stretch { flex: none; }
 /* st-info 无内容时隐藏，避免分隔线+内边距的空占位形成大片空白 */
 #st-info:empty { display: none; }
+
+/* 状态栏快捷入口：紧挨浏览模式，图标按钮，悬停显示文字说明 */
+.st-act {
+    display: inline-block;
+    width: 26px;
+    height: 26px;
+    color: #444;
+    text-align: center;
+    cursor: pointer;
+    vertical-align: top;
+}
+.st-act:hover { background: #d5d5d5; color: #222; }
+.st-act:active { background: #e8a200; color: #fff; }
+/* 与「相框模式」之间加一条竖向分割线，和状态栏其它项保持一致 */
+.st-act-first { border-left: 1px solid #cfcfcf; }
+.st-act .ico {
+    display: inline-block;
+    width: 16px;
+    height: 16px;
+    margin-top: 5px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
 
 /* 全屏时隐藏底部状态栏，视口占满整屏 */
 body.fullscreen #statusbar { display: none; }
@@ -765,7 +820,7 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 #inpaint-ai-prompt {
-    width: 460px;
+    width: 420px;
     max-width: calc(100vw - 220px);
     height: 24px;
     padding: 0 6px;
@@ -777,7 +832,8 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 #inpaint-ai-prompt:disabled { opacity: 0.6; }
-#inpaint-ai-reset {
+#inpaint-ai-reset,
+#inpaint-ai-translate {
     margin-left: 6px;
     padding: 2px 7px;
     font-size: 12px;
@@ -792,7 +848,8 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     white-space: nowrap;
 }
-.inpaint-ai-tools .btn:first-child { margin-left: 0; }
+.inpaint-ai-tools .btn:first-child,
+.inpaint-ai-tools .btn.hidden + .btn { margin-left: 0; }
 .inpaint-ai-count,
 .inpaint-ai-progress {
     margin-left: 10px;
@@ -826,6 +883,94 @@ body.fullscreen #viewport { bottom: 0; }
 
 /* AI 填充设置对话框 */
 #dlg-ai .modal-box { width: 480px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+
+/* AI 返回原图查看：只读诊断窗口（棋盘格 / 背景色 + 红色遮罩叠加） */
+#dlg-ai-result .modal-box {
+    width: 920px;
+    max-width: 94vw;
+    max-height: 92vh;
+    overflow-y: auto;
+}
+.ai-result-body { margin-bottom: 12px; }
+.ai-result-meta { margin: 0 0 8px; color: #555; line-height: 1.6; }
+.ai-result-view {
+    max-height: 66vh;
+    padding: 8px;
+    overflow: auto;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    text-align: center;
+}
+.ai-result-view canvas {
+    display: block;
+    max-width: 100%;
+    max-height: 64vh;
+    margin: 0 auto;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.15);
+}
+.ai-result-view.bg-checker {
+    background: repeating-conic-gradient(#eaeaea 0% 25%, #fff 0% 50%) 50% / 16px 16px;
+}
+.ai-result-view.bg-white { background: #fff; }
+.ai-result-view.bg-black { background: #000; }
+.ai-result-view.bg-gray { background: #808080; }
+.ai-result-tools {
+    margin-top: 8px;
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+}
+.ai-result-tools label { display: inline-block; margin-right: 16px; }
+.ai-result-tools select {
+    height: 24px;
+    padding: 0 4px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-result-note { margin: 8px 0 0; color: #777; line-height: 1.6; }
+/* 提示词翻译确认：原文 / 译文两栏对照，窄窗口自动改成上下排列（不用 flex） */
+#dlg-ai-translate .modal-box { width: 720px; max-width: 92vw; max-height: 90vh; overflow-y: auto; }
+.ai-translate-cols { display: block; white-space: normal; }
+.ai-translate-col {
+    display: inline-block;
+    width: 48%;
+    margin-right: 3%;
+    vertical-align: top;
+    white-space: normal;
+}
+.ai-translate-col:last-child { margin-right: 0; }
+.ai-translate-col label {
+    display: block;
+    margin-right: 0;
+    margin-bottom: 4px;
+    color: #555;
+    font-size: 12px;
+}
+.ai-translate-col textarea {
+    display: block;
+    width: 100%;
+    height: 168px;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+}
+#ai-translate-src { background: #f6f6f6; color: #666; }
+#ai-translate-status { min-height: 18px; }
+@media (max-width: 620px) {
+    .ai-translate-col { display: block; width: 100%; margin-right: 0; margin-bottom: 10px; }
+    .ai-translate-col textarea { height: 120px; }
+}
 /* 本地 AI 设置：模型 / 参数较多，用两倍宽度（窄窗口仍按 94vw 收） */
 #dlg-ai-local .modal-box { width: 1040px; max-width: 94vw; max-height: 90vh; overflow-y: auto; }
 /* 配置方案下拉 + 重置按钮：排在同一行（inline-block，不用 flex） */
@@ -916,6 +1061,37 @@ body.fullscreen #viewport { bottom: 0; }
     color: #333;
     font-size: 13px;
 }
+/* 提示词翻译方式：放在翻译确认框里，切换后自动重新翻译 */
+.ai-translate-mode-row {
+    margin-bottom: 10px;
+    white-space: nowrap;
+}
+.ai-translate-mode-row label {
+    display: inline-block;
+    margin-right: 6px;
+    color: #555;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-translate-mode-row select {
+    display: inline-block;
+    width: 330px;
+    max-width: calc(100% - 170px);
+    box-sizing: border-box;
+    padding: 4px 6px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-translate-mode-row .btn {
+    margin-left: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    vertical-align: middle;
+}
 #dlg-ai-local .ai-row > input[type="text"] {
     display: block;
     width: 100%;
@@ -991,6 +1167,14 @@ body.fullscreen #viewport { bottom: 0; }
 #inpaint-bar #inpaint-ai-local-start:disabled { opacity: 0.45; cursor: default; }
 /* 日志按钮和齿轮并排，图标稍小一点，避免第二行过宽 */
 #inpaint-bar #inpaint-ai-local-log .ico { width: 15px; height: 15px; }
+/* 「查看」是唯一带文字的图标按钮：图标与文字同一行，别按通用规则上下堆叠 */
+#inpaint-bar #inpaint-ai-view .ico {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    margin-right: 3px;
+    vertical-align: -2px;
+}
 #dlg-ai .ai-row-check {
     color: #666;
     font-size: 12px;

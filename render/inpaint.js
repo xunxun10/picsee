@@ -1,6 +1,6 @@
-// 内容填充模块（浏览器端，独立于 renderer.js）
+// 创意填充模块（浏览器端，独立于 renderer.js）
 //
-// 交互：右键「内容填充」进入，直接用笔刷在画面上涂抹要移除的区域（红色半透明），
+// 交互：右键「创意填充」进入，直接用笔刷在画面上涂抹要移除的区域（红色半透明），
 // 顶部操作条可切换「移除 / 参考」笔刷：参考区域用蓝色涂抹，涂了以后原生只从蓝色区域找纹理；
 // 选择笔刷大小 / 质量后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
@@ -20,7 +20,7 @@
 // 几 MB，避免整图 RGBA 走 IPC 造成内存峰值与明显延迟；原生插件返回的 ROI 结果直接贴回预览。
 //
 // 对外只暴露 Inpaint：
-//   Inpaint.init({ info, render, invoke, loadFull, currentFile, normFromClient, angle, viewW, viewH, widenWindow, ensureRoom })
+//   Inpaint.init({ info, render, invoke, loadFull, currentFile, normFromClient, angle, viewW, viewH, widenWindow })
 //   Inpaint.toggle()     开关填充模式
 //   Inpaint.isActive()   是否处于填充模式（renderer 用来屏蔽平移等）
 //   Inpaint.sync()       drawSingle / 平移之后调用：同步覆盖层几何并重绘
@@ -61,8 +61,21 @@
     const AI_MARGIN_MIN = 96
     const AI_MARGIN_MAX = 512
     const AI_DEFAULT_PROMPT = '将涂抹区域替换为与周围环境自然衔接的干净背景，保持原有光照、亮度、色彩、纹理和透视一致，不要出现新的物体、黑色阴影或暗角。'
-    // 本地 Flux Fill 用英文提示词效果更稳定；和云端提示词分开记忆，切换引擎时自动换回
-    const LOCAL_AI_DEFAULT_PROMPT = 'plain empty background matching the scene with soft even lighting and natural color, no objects, no text, no symbols, no dark shadows'
+    // 本地 Flux Fill 不会根据周围自动猜出背景：提示词必须是正向内容描述（这里应该是什么，如 red brick wall），
+    // 而不是 remove the ball / 去掉球 这类动作。因此本地默认留空，由输入框的占位提示引导填写；
+    // 空提示词、笼统提示词、动作式提示词在应用前都会被拦下。和云端提示词分开记忆，切换引擎时自动换回。
+    const LOCAL_AI_DEFAULT_PROMPT = ''
+    // 旧版本的本地默认提示词：加载配置时清掉，避免用户继续用“clean background”生成人物或图案
+    const LEGACY_LOCAL_PROMPTS = [
+        'plain empty background matching the scene with soft even lighting and natural color, no objects, no text, no symbols, no dark shadows',
+    ]
+    // 明显只写了“干净背景 / 移除物体”而没有具体背景名词的提示词，Flux 会自己编内容。
+    // 只拦最常见的笼统说法；写了 brick / grass / sky（或中文的砖墙 / 草地 / 天空）等具体内容就放行。
+    const LOCAL_PROMPT_CONTENT = /brick|wall|grass|floor|wood|stone|concrete|sand|snow|sky|water|road|tile|paper|fabric|cloth|metal|marble|forest|field|sea|ocean|river|lake|ground|table|desk|pavement|plaster|dirt|soil|gravel|rock|leaf|leaves|tree|mountain|beach|carpet|rug|asphalt|sidewalk|ceiling|paint|texture|pattern|砖|墙|草|地板|木|石|混凝土|沙|雪|天空|水|路|瓷砖|纸|布|金属|大理石|森林|田野|海|河|湖|地面|桌|水泥|土|砾|岩石|树|山|沙滩|地毯|沥青|人行道|天花|纹理|图案/i
+    // 只写“干净背景 / 移除物体”这类笼统要求（中英文）
+    const LOCAL_PROMPT_VAGUE = /clean background|empty background|plain background|blank background|remove the (unwanted )?object|fill the area with a clean background|干净背景|空白背景|空的背景|移除物体|去掉物体|移除不需要的物体|去除物体|补成背景|填充背景/i
+    // 动作式提示词（“去掉球 / remove the ball”）：没有说明这里应该是什么，Flux 只会自由发挥
+    const LOCAL_PROMPT_ACTION = /^\s*(remove|erase|delete|eliminate|get rid of|clean up|replace|fill|inpaint|paint over)\b|^\s*(把|将)?[^，,。.\s]{0,12}(去掉|移除|删除|擦除|抹掉|去除|清除|替换成|换成|填充为|补成)/i
 
     let hook = null
     let active = false
@@ -105,6 +118,13 @@
     let aiEl = null
     let aiSetEl = null
     let aiDlg = null
+    let aiTranslateDlg = null
+    let aiTranslateSrcEl = null
+    let aiTranslateDstEl = null
+    let aiTranslateNoteEl = null
+    let aiTranslateStatusEl = null
+    let aiTranslateModeEl = null
+    let aiTranslateRetryEl = null
     let aiHelpDlg = null
     let aiEndpointEl = null
     let aiModelEl = null
@@ -113,6 +133,10 @@
     let aiPromptEl = null
     let aiPromptRowEl = null
     let aiPromptResetEl = null
+    let aiPromptTranslateEl = null
+    let aiTranslateBusy = false
+    let aiTranslateMode = 'auto'
+    let aiTranslateSeq = 0
     let aiFullEl = null
     let aiCountEl = null
     let aiCountInfoEl = null
@@ -126,6 +150,9 @@
     let aiProgressStage = ''
     let aiProgressStart = 0
     let aiProgressTimer = null
+    // 本地 AI 的采样步数（从 ComfyUI 日志解析，读不到时为 0）
+    let aiProgressStep = 0
+    let aiProgressSteps = 0
     let aiCfg = null             // 主进程返回的 AI 配置（不含完整 Key）
     let aiCfgLoaded = false      // 是否已读过配置（避免初始默认语句覆盖配置里的提示词）
     let aiPromptStored = { cloud: false, local: false } // localStorage 里是否已有对应引擎的提示词
@@ -133,6 +160,19 @@
     let aiPromptEngine = 'cloud' // 提示词输入框当前对应哪个引擎
     let aiReady = false          // 是否已保存 API Key
     let aiCfgSeq = 0             // 配置读取竞态保护
+    // 最近一次云端 AI 返回的原始 ROI 图与「查看」窗口：只保存压缩后的返回字节和遮罩 PNG，
+    // 点开时再解码，避免长期占用几十 MB 的 canvas 内存。本地 AI 不保存、也不显示该按钮。
+    let lastAiView = null
+    let aiViewEl = null
+    let aiResultDlg = null
+    let aiResultViewEl = null
+    let aiResultCanvasEl = null
+    let aiResultMetaEl = null
+    let aiResultNoteEl = null
+    let aiResultBgEl = null
+    let aiResultMaskEl = null
+    let aiViewState = null       // { image, mask, width, height, overlay }
+    let aiViewSeq = 0            // 关闭 / 重开竞态保护
 
     // 本地 AI（ComfyUI + Flux Fill）
     let aiLocalEl = null
@@ -249,6 +289,7 @@
                 aiPrompt: aiPromptValues.cloud,
                 aiPrompts: aiPromptValues,
                 aiFull: !!(aiFullEl && aiFullEl.checked),
+                translateMode: aiTranslateMode,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
     }
@@ -262,7 +303,14 @@
             if (aps) {
                 for (const key of ['cloud', 'local']) {
                     if (typeof aps[key] === 'string') {
-                        aiPromptValues[key] = aps[key]
+                        const v = aps[key]
+                        if (key === 'local' && LEGACY_LOCAL_PROMPTS.includes(v.trim())) {
+                            // 旧默认提示词会生成人物/图案，清空后由占位提示引导填写背景
+                            aiPromptValues.local = ''
+                            aiPromptStored.local = false
+                            continue
+                        }
+                        aiPromptValues[key] = v
                         aiPromptStored[key] = true
                     }
                 }
@@ -272,6 +320,7 @@
                 aiPromptStored.cloud = true
             }
             if (o.aiFull === true && aiFullEl) aiFullEl.checked = true
+            if (['auto', 'offline', 'ai'].includes(o.translateMode)) aiTranslateMode = o.translateMode
             // AI 调用次数是「本次打开软件后」的统计，只放内存，不写入 localStorage，
             // 避免多实例各自缓存导致次数不一致。
         } catch (e) { /* 配置损坏则用默认值 */ }
@@ -311,6 +360,172 @@
     function defaultAiPrompt(engine) {
         return engine === 'local' ? LOCAL_AI_DEFAULT_PROMPT : AI_DEFAULT_PROMPT
     }
+    // 本地提示词检查：空 → 必须填写；只写 clean background → 会生成人物；
+    // 写成“去掉球 / remove the ball”这类动作 → 没有交代内容，Flux 同样会自由发挥。
+    function localPromptProblem(text) {
+        const p = String(text || '').trim()
+        if (!p) return 'empty'
+        // 先去掉「clean background」这类笼统说法再找具体名词，否则 background 里的 ground
+        // 会被当成「地面」，让只写了 clean background 的提示词蒙混过关。
+        const rest = p.replace(new RegExp(LOCAL_PROMPT_VAGUE.source, 'gi'), ' ')
+        if (LOCAL_PROMPT_CONTENT.test(rest)) return ''
+        if (LOCAL_PROMPT_VAGUE.test(p)) return 'vague'
+        if (LOCAL_PROMPT_ACTION.test(p)) return 'action'
+        return ''
+    }
+    // 本地模式提示词必须写背景内容，输入框的占位提示和悬停说明跟着模式切换
+    function updatePromptHint() {
+        if (!aiPromptEl) return
+        const local = aiPromptEngine === 'local'
+        aiPromptEl.placeholder = local
+            ? '正向提示词：这里应该是什么，例如 red brick wall with mortar lines'
+            : '描述涂抹区域要生成什么；留空使用默认语句'
+        aiPromptEl.title = local
+            ? 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳'
+            : '提示词会保存在本机；留空使用默认语句'
+    }
+    // ===== 提示词翻译方式（默认词库 + MyMemory，可选离线或百炼 AI）=====
+    function translateModeSelects() {
+        return Array.prototype.slice.call(document.querySelectorAll('.ai-translate-mode'))
+    }
+    function syncTranslateModeSelects() {
+        for (const sel of translateModeSelects()) {
+            if (sel.value !== aiTranslateMode) sel.value = aiTranslateMode
+        }
+    }
+    function updateTranslateButtonHint() {
+        if (!aiPromptTranslateEl) return
+        aiPromptTranslateEl.title = aiTranslateMode === 'offline'
+            ? '把提示词翻译成英文：只用内置词库，完全离线、不联网（只覆盖常见背景词）'
+            : aiTranslateMode === 'ai'
+                ? '把提示词翻译成英文：使用「AI 设置」里的百炼 API Key，质量最好；只发送提示词文字'
+                : '把提示词翻译成英文：优先内置词库，长句用 MyMemory 免费网页翻译（无需 Key，只发送提示词文字、不上传图片）'
+    }
+    function setTranslateModeFromSelect(sel) {
+        const v = sel && ['auto', 'offline', 'ai'].includes(sel.value) ? sel.value : 'auto'
+        aiTranslateMode = v
+        syncTranslateModeSelects()
+        updateTranslateButtonHint()
+        saveCfg()
+    }
+    function translateSourceLabel(source) {
+        if (source === 'glossary') return '方式：内置词库（离线）'
+        if (source === 'mymemory') return '方式：MyMemory 网页翻译（只发送了提示词文字，未上传图片）'
+        if (source === 'glossary-partial') return '方式：内置词库（只翻译了能识别的部分）'
+        if (source === 'ai') return '方式：百炼 AI（只发送了提示词文字，未上传图片）'
+        return ''
+    }
+    // 翻译结果先在新窗口里对照确认：左边原文只读，右边英文可改，点「应用」才写回提示词
+    function openTranslateDialog(src, dst, source, note) {
+        if (!aiTranslateDlg) return
+        const first = aiTranslateDlg.classList.contains('hidden')
+        if (aiTranslateSrcEl) aiTranslateSrcEl.value = src
+        if (aiTranslateDstEl) aiTranslateDstEl.value = dst
+        if (aiTranslateModeEl) aiTranslateModeEl.value = aiTranslateMode
+        if (aiTranslateNoteEl) {
+            const label = translateSourceLabel(source)
+            aiTranslateNoteEl.textContent = '请对照确认译文；英文可以直接修改，点「应用」后写回提示词。' + (label ? ' ' + label : '')
+        }
+        if (aiTranslateStatusEl) aiTranslateStatusEl.textContent = note || ''
+        aiTranslateDlg.classList.remove('hidden')
+        // 只有第一次打开时抢焦点；在弹窗里重新翻译时不要打断输入
+        if (first) {
+            setTimeout(() => {
+                try {
+                    aiTranslateDstEl.focus()
+                    aiTranslateDstEl.setSelectionRange(0, 0)
+                } catch (e) { /* 忽略 */ }
+            }, 0)
+        }
+    }
+    function closeTranslateDialog() {
+        // 关闭时让还在路上的翻译结果作废，避免关掉后又被重新弹出
+        aiTranslateSeq++
+        setTranslateBusy(false)
+        if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
+    }
+    function applyTranslatedPrompt() {
+        if (!aiPromptEl || !aiTranslateDstEl || aiTranslateBusy) return
+        const text = String(aiTranslateDstEl.value || '').trim()
+        if (!text) {
+            if (aiTranslateStatusEl) aiTranslateStatusEl.textContent = '英文提示词不能为空'
+            return
+        }
+        aiPromptEl.value = text
+        saveCfg()
+        closeTranslateDialog()
+        info('已应用英文提示词，可继续修改')
+        setStatus('提示词已替换为英文')
+    }
+    // 翻译中禁用「EN」、翻译方式和「重新翻译」，避免并发请求互相覆盖
+    function setTranslateBusy(on) {
+        aiTranslateBusy = !!on
+        if (aiPromptTranslateEl) {
+            aiPromptTranslateEl.disabled = !!on || busy
+            aiPromptTranslateEl.textContent = on ? '…' : 'EN'
+        }
+        if (aiTranslateRetryEl) aiTranslateRetryEl.disabled = !!on || busy
+        if (aiTranslateModeEl) aiTranslateModeEl.disabled = !!on || busy
+        const applyBtn = document.getElementById('ai-translate-apply')
+        const cancelBtn = document.getElementById('ai-translate-cancel')
+        if (applyBtn) applyBtn.disabled = !!on || busy
+        if (cancelBtn) cancelBtn.disabled = !!on || busy
+    }
+    // 「EN」：按当前方式把提示词翻成英文（只发送提示词文字，不上传图片），
+    // 结果先弹窗对照确认，点「应用」才写回输入框。默认不依赖 API Key。
+    // fromDialog 为 true 时表示在确认框里换方式 / 点「重新翻译」，只更新弹窗内容。
+    async function translatePrompt(fromDialog) {
+        if (!aiPromptEl || aiTranslateBusy || busy) return
+        const text = String((fromDialog && aiTranslateSrcEl ? aiTranslateSrcEl.value : aiPromptEl.value) || '').trim()
+        const report = (msg) => {
+            if (fromDialog && aiTranslateStatusEl) aiTranslateStatusEl.textContent = msg
+            else info(msg)
+        }
+        if (!text) {
+            report('请先填写要翻译的提示词')
+            if (!fromDialog) {
+                try { aiPromptEl.focus() } catch (e) { /* 忽略 */ }
+            }
+            return
+        }
+        if (!/[\u4e00-\u9fff]/.test(text)) {
+            report('提示词里没有中文，不需要翻译')
+            return
+        }
+        if (!hook || !hook.invoke) return
+        const seq = ++aiTranslateSeq
+        setTranslateBusy(true)
+        setStatus('正在翻译提示词…')
+        if (fromDialog && aiTranslateStatusEl) aiTranslateStatusEl.textContent = '正在重新翻译…'
+        try {
+            const r = await hook.invoke({ type: 'ai-translate', text, mode: aiTranslateMode })
+            if (seq !== aiTranslateSeq) return
+            if (r && r.ok && r.text) {
+                setStatus('已生成英文译文，请确认')
+                openTranslateDialog(text, r.text, r.source, r.note)
+            } else {
+                const msg = (r && r.err) || '翻译失败，请重试'
+                if (fromDialog) {
+                    report(msg)
+                } else {
+                    // 首次翻译失败也打开确认框，方便直接换一种翻译方式再试
+                    openTranslateDialog(text, '', '', msg)
+                }
+                setStatus('翻译失败，可换一种翻译方式或手写英文')
+            }
+        } catch (e) {
+            if (seq !== aiTranslateSeq) return
+            const msg = '翻译失败：' + ((e && e.message) || e)
+            if (fromDialog) {
+                report(msg)
+            } else {
+                openTranslateDialog(text, '', '', msg)
+            }
+            setStatus('翻译失败，可换一种翻译方式或手写英文')
+        } finally {
+            if (seq === aiTranslateSeq) setTranslateBusy(false)
+        }
+    }
     // 提示词输入框当前显示哪个引擎的语句：切换引擎时把旧内容存起来，再换出另一条
     function switchPromptEngine(engine) {
         const next = engine === 'local' ? 'local' : 'cloud'
@@ -323,6 +538,7 @@
         } else {
             aiPromptEngine = next
         }
+        updatePromptHint()
     }
     // 提示词为空时回填内置默认语句；配置里的旧提示词由 refreshAiConfig 做升级兼容。
     // 输入框内容由 saveCfg 持久化到 localStorage，重置按钮也走这里。
@@ -355,6 +571,23 @@
     function updatePromptRow() {
         if (aiPromptRowEl) aiPromptRowEl.classList.toggle('hidden', !aiAnyOn())
         updateAiToolsVisibility()
+        updateAiViewBtn()
+    }
+    function hasAiView() {
+        return !!(lastAiView && lastAiView.bytes && lastAiView.bytes.length)
+    }
+    // 「查看」只用于云端 AI：本地 ComfyUI 的返回图可以在本地直接查看，
+    // 这里按用户要求不在本地模式显示；切回云端 AI 时才出现最近一次云端返回图。
+    function updateAiViewBtn() {
+        if (!aiViewEl) return
+        const has = aiOn() && hasAiView()
+        aiViewEl.classList.toggle('hidden', !has)
+        aiViewEl.disabled = !has
+        if (has) {
+            const v = lastAiView
+            aiViewEl.title = '查看最近一次云端 AI 返回的原始图片（' + v.width + '×' + v.height +
+                '，不参与合成；可叠加红色遮罩检查阴影 / 接缝）'
+        }
     }
     function updateAiCount() {
         const total = aiCallStats.success + aiCallStats.failed
@@ -387,12 +620,20 @@
         if (!aiProgressTextEl) return
         const ms = isFinite(elapsedMs) ? elapsedMs : (Date.now() - aiProgressStart)
         const sec = Math.max(0, Math.round(ms / 1000))
-        aiProgressTextEl.textContent = aiStageLabel(aiProgressStage) + '…（' + sec + ' 秒）'
+        let label = aiStageLabel(aiProgressStage)
+        // 有步数时显示「生成中 4/12 步」，让本地 AI 的等待有明确进展；
+        // 不加百分比和省略号，避免第二行文字过长把布局挤出去
+        if (aiProgressStage === 'running' && aiProgressSteps > 0) {
+            label += ' ' + aiProgressStep + '/' + aiProgressSteps + ' 步'
+        }
+        aiProgressTextEl.textContent = label + '（' + sec + ' 秒）'
     }
     function startAiProgress(callId) {
         aiCallId = callId || ''
         aiProgressStage = 'uploading'
         aiProgressStart = Date.now()
+        aiProgressStep = 0
+        aiProgressSteps = 0
         if (aiProgressEl) aiProgressEl.classList.remove('hidden')
         renderAiProgress(0)
         if (aiProgressTimer) clearInterval(aiProgressTimer)
@@ -407,6 +648,8 @@
             aiProgressTimer = null
         }
         aiCallId = ''
+        aiProgressStep = 0
+        aiProgressSteps = 0
         if (aiProgressEl) aiProgressEl.classList.add('hidden')
     }
     // 主进程在创建任务 / 排队 / 生成 / 下载阶段发来的进度；callId 防止旧请求覆盖新状态
@@ -414,6 +657,10 @@
         if (!p || !p.callId || p.callId !== aiCallId || !busy) return
         if (p.stage === 'done' || p.stage === 'error') return
         if (p.stage) aiProgressStage = p.stage
+        if (isFinite(p.step) && isFinite(p.steps) && p.steps > 0) {
+            aiProgressStep = Math.max(0, Math.min(p.steps, Math.round(p.step)))
+            aiProgressSteps = Math.round(p.steps)
+        }
         if (isFinite(p.elapsedMs)) aiProgressStart = Date.now() - p.elapsedMs
         renderAiProgress(p.elapsedMs)
     }
@@ -959,6 +1206,7 @@
         if (aiDlg) aiDlg.classList.add('hidden')
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
+        if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
         closeLocalLog()
         await Promise.all([refreshLocalConfig(), refreshLocalStatus(), fillLocalModels()])
         const c = localCfg || {}
@@ -981,6 +1229,7 @@
         syncPresetFromFields()
         setLocalDlgStatus(c.dir ? '' : '请先选择 ComfyUI 目录，再点「启动本地 AI」')
         updateLocalStatusUi()
+        syncTranslateModeSelects()
         aiLocalDlg.classList.remove('hidden')
     }
     async function saveLocalSettings(keepOpen) {
@@ -1293,6 +1542,7 @@
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
+        if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
         await refreshAiConfig()
         updateAiCount()
         const c = aiCfg || {}
@@ -1308,6 +1558,7 @@
         setAiDlgStatus(c.hasKey
             ? '已保存 API Key（' + (c.keyHint || '****') + '）'
             : '尚未保存 API Key，请填写后保存', c.hasKey ? 'ok' : '')
+        syncTranslateModeSelects()
         aiDlg.classList.remove('hidden')
         if (!c.hasKey) {
             setTimeout(() => { try { aiKeyEl.focus() } catch (e) { /* 忽略 */ } }, 0)
@@ -1594,6 +1845,7 @@
         if (aiLocalStartEl) aiLocalStartEl.disabled = busy || localStartPending || (localStatus.starting && !localStatus.adopted)
         if (aiPromptEl) aiPromptEl.disabled = busy
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
+        if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
         // 没有蓝色参考笔迹时「清参考」置灰；AI 模式下参考笔迹不参与，也置灰
         if (sourceClearEl) sourceClearEl.disabled = busy || aiAnyOn() || !sourceStrokes.length
     }
@@ -1795,7 +2047,7 @@
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
             setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') +
                 (hadSource ? '，参考区域已清除，可继续涂抹' : '，可保存或继续涂抹其他区域'))
-            info('内容填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
+            info('创意填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
                 (hadSource ? '；参考区域已自动清除' : ''))
         } catch (e) {
             info('填充失败：' + ((e && e.message) || e))
@@ -1838,6 +2090,139 @@
         })
     }
 
+    // ===== 查看云端 AI 返回原图 =====
+    // 只读诊断窗口：显示最近一次云端 AI 返回的 ROI 原图，保留透明通道并可叠加红色遮罩，
+    // 用来判断阴影是返回图本身带的、还是遮罩没覆盖到物体投影。返回字节在应用成功时保存，
+    // 打开窗口时才解码；关闭时释放 ImageBitmap 与叠加画布。本地 AI 不提供此查看窗口。
+    function aiViewMetaText(v) {
+        const parts = ['云端 AI（' + (v.model || 'wanx2.1-imageedit') + '）',
+            '返回 ' + v.width + '×' + v.height, 'ROI ' + v.roiW + '×' + v.roiH]
+        if (v.width !== v.roiW || v.height !== v.roiH) parts.push('贴回时缩放')
+        if (v.useFull) parts.push('整图上传')
+        if (v.elapsedMs) parts.push('用时 ' + Math.round(v.elapsedMs / 1000) + ' 秒')
+        return parts.join(' · ')
+    }
+    // 遮罩 PNG 是黑白不透明的：按亮度转成红色半透明，红色处就是实际贴回范围
+    function buildAiMaskOverlay(mask, w, h) {
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const ctx = c.getContext('2d', { willReadFrequently: true })
+        try {
+            ctx.drawImage(mask, 0, 0, w, h)
+            const img = ctx.getImageData(0, 0, w, h)
+            const d = img.data
+            for (let i = 0; i < w * h; i++) {
+                const on = d[i * 4] > 127
+                d[i * 4] = 255
+                d[i * 4 + 1] = 59
+                d[i * 4 + 2] = 48
+                d[i * 4 + 3] = on ? 105 : 0
+            }
+            ctx.putImageData(img, 0, 0)
+            return c
+        } catch (e) {
+            return null
+        }
+    }
+    function applyAiResultBg() {
+        if (!aiResultViewEl) return
+        const bg = (aiResultBgEl && aiResultBgEl.value) || 'checker'
+        aiResultViewEl.className = 'ai-result-view bg-' + bg
+    }
+    function drawAiView() {
+        const st = aiViewState
+        if (!st || !aiResultCanvasEl) return
+        const w = st.width
+        const h = st.height
+        if (!w || !h) return
+        if (aiResultCanvasEl.width !== w) aiResultCanvasEl.width = w
+        if (aiResultCanvasEl.height !== h) aiResultCanvasEl.height = h
+        const ctx = aiResultCanvasEl.getContext('2d')
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(st.image, 0, 0, w, h)
+        if (aiResultMaskEl && aiResultMaskEl.checked && st.mask) {
+            if (!st.overlay || st.overlay.width !== w || st.overlay.height !== h) {
+                st.overlay = buildAiMaskOverlay(st.mask, w, h)
+            }
+            if (st.overlay) ctx.drawImage(st.overlay, 0, 0)
+        }
+    }
+    function closeAiResultView() {
+        aiViewSeq++
+        if (aiViewState) {
+            for (const b of [aiViewState.image, aiViewState.mask]) {
+                if (b && typeof b.close === 'function') {
+                    try { b.close() } catch (e) { /* 忽略 */ }
+                }
+            }
+            aiViewState = null
+        }
+        if (aiResultCanvasEl) {
+            const ctx = aiResultCanvasEl.getContext('2d')
+            ctx.clearRect(0, 0, aiResultCanvasEl.width, aiResultCanvasEl.height)
+            aiResultCanvasEl.width = 0
+            aiResultCanvasEl.height = 0
+        }
+        if (aiResultDlg) aiResultDlg.classList.add('hidden')
+    }
+    async function openAiResultView() {
+        if (!active || !aiOn() || !aiResultDlg || !hasAiView()) return
+        const v = lastAiView
+        closeAiResultView()
+        const seq = aiViewSeq
+        aiResultDlg.classList.remove('hidden')
+        if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v) + ' · 正在解码…'
+        if (aiResultNoteEl) aiResultNoteEl.textContent = ''
+        if (aiResultMaskEl) {
+            aiResultMaskEl.checked = false
+            aiResultMaskEl.disabled = !v.maskBytes
+        }
+        if (aiResultBgEl) aiResultBgEl.value = 'checker'
+        applyAiResultBg()
+        try {
+            const [image, mask] = await Promise.all([
+                decodeAiImage(new Blob([v.bytes], { type: v.mime || 'image/png' })),
+                v.maskBytes
+                    ? decodeAiImage(new Blob([v.maskBytes], { type: 'image/png' }))
+                    : Promise.resolve(null),
+            ])
+            if (seq !== aiViewSeq || !active) {
+                for (const b of [image, mask]) {
+                    if (b && typeof b.close === 'function') {
+                        try { b.close() } catch (e) { /* 忽略 */ }
+                    }
+                }
+                return
+            }
+            aiViewState = {
+                image,
+                mask,
+                width: image.width || image.naturalWidth || v.width,
+                height: image.height || image.naturalHeight || v.height,
+                overlay: null,
+            }
+            if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v)
+            if (aiResultNoteEl) {
+                aiResultNoteEl.textContent = '这是云端 AI 直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
+                    '软件只把红色遮罩内的像素贴回原图（边缘 1.5px 羽化），遮罩外的原图以及返回图里的透明像素都会保留；' +
+                    '如果阴影落在遮罩外，把物体投影一起涂进红色区域再应用。'
+            }
+            drawAiView()
+        } catch (e) {
+            if (seq !== aiViewSeq) return
+            if (aiResultMetaEl) {
+                aiResultMetaEl.textContent = aiViewMetaText(v) + ' · 解码失败：' + ((e && e.message) || e)
+            }
+        }
+        setTimeout(() => {
+            const btn = el('ai-result-close')
+            if (btn && aiResultDlg && !aiResultDlg.classList.contains('hidden')) {
+                try { btn.focus() } catch (e) { /* 忽略 */ }
+            }
+        }, 0)
+    }
+
     // AI 填充：把 ROI 做成「原图 + 黑白遮罩」交给云端（通义万相）或本机 ComfyUI（Flux Fill），
     // 结果按遮罩贴回 ROI。只取遮罩内的像素，遮罩外保持原图（模型即使改了背景也不会写到画面里）。
     async function applyAi() { return applyAiEngine(false) }
@@ -1845,6 +2230,24 @@
     async function applyAiEngine(isLocal) {
         if (!active || busy || !maskCanvas || !fullImage) return
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
+        // 本地 Flux Fill 不会自动猜背景：提示词太空泛 / 写成动作时会生成人物或图案，先拦下来
+        if (isLocal) {
+            const problem = localPromptProblem(currentAiPrompt('local'))
+            if (problem) {
+                if (problem === 'empty') {
+                    info('本地 AI 需要正向提示词：请描述这里应该是什么，例如 red brick wall / green grass / blue sky')
+                    setStatus('本地 AI：请先填写要生成的内容')
+                } else if (problem === 'action') {
+                    info('这是动作指令：ComfyUI 要写正向提示词，描述该处应有的内容。例如把「去掉红球」写成 red brick wall with white mortar lines，修改后再点应用')
+                    setStatus('本地 AI：请改成正向提示词')
+                } else {
+                    info('提示词没有说明内容：只写 clean background 会让 Flux 生成人物或图案。请描述这里应该是什么，例如 red brick wall / green grass，修改后再点应用')
+                    setStatus('本地 AI：请描述要生成的内容')
+                }
+                try { aiPromptEl.focus() } catch (e) { /* 忽略 */ }
+                return
+            }
+        }
         if (isLocal) {
             if (!localCfg) await refreshLocalConfig()
             if (localDirMissing()) {
@@ -1965,7 +2368,48 @@
             const mrctx = maskRaw.getContext('2d', { willReadFrequently: true })
             mrctx.imageSmoothingEnabled = true
             mrctx.drawImage(maskCanvas, box.x0, box.y0, rw, rh, 0, 0, aw, ah)
-            const mdata = mrctx.getImageData(0, 0, aw, ah)
+
+            // 本地 Flux：把遮罩整体向外膨胀一圈（模糊后按低阈值二值化），上传和贴回都用膨胀后的遮罩。
+            // 物体边缘常带抗锯齿、暗边和投影，这些东西往往落在涂抹范围外；只按涂抹范围贴回，
+            // 就会在原地留下一圈暗色描边 / 残留阴影，看起来像没修干净。
+            const localFlux = isLocal && !(localCfg && localCfg.arch === 'sd')
+            let mdata = mrctx.getImageData(0, 0, aw, ah)
+            if (localFlux) {
+                const growSrc = document.createElement('canvas')
+                growSrc.width = aw
+                growSrc.height = ah
+                const gctx = growSrc.getContext('2d', { willReadFrequently: true })
+                const gimg = gctx.createImageData(aw, ah)
+                for (let i = 0; i < aw * ah; i++) {
+                    const a = mdata.data[i * 4 + 3]
+                    const on = a !== 0 && mdata.data[i * 4] >= mdata.data[i * 4 + 2]
+                    const v = on ? 255 : 0
+                    gimg.data[i * 4] = v
+                    gimg.data[i * 4 + 1] = v
+                    gimg.data[i * 4 + 2] = v
+                    gimg.data[i * 4 + 3] = 255
+                }
+                gctx.putImageData(gimg, 0, 0)
+                // 先模糊出灰边，再按低阈值二值化，等效于向外膨胀约 1~1.5 倍模糊半径
+                const grow = document.createElement('canvas')
+                grow.width = aw
+                grow.height = ah
+                const grctx = grow.getContext('2d', { willReadFrequently: true })
+                const radius = Math.min(10, Math.max(4, Math.round(Math.min(aw, ah) / 80)))
+                try { grctx.filter = 'blur(' + radius + 'px)' } catch (e) { /* 旧内核忽略：保持原遮罩 */ }
+                grctx.drawImage(growSrc, 0, 0)
+                const gd = grctx.getImageData(0, 0, aw, ah)
+                for (let i = 0; i < aw * ah; i++) {
+                    const v = gd.data[i * 4] >= 32 ? 255 : 0
+                    gd.data[i * 4] = v
+                    gd.data[i * 4 + 1] = v
+                    gd.data[i * 4 + 2] = v
+                    // 透明处必须回到 0：后面按「alpha 非 0 且红色 >= 蓝色」判断遮罩，
+                    // 若这里统一写 255，黑色像素（0,0,0,255）也会满足条件，整块 ROI 都会被当成遮罩上传。
+                    gd.data[i * 4 + 3] = v
+                }
+                mdata = gd
+            }
             const bwData = new Uint8ClampedArray(aw * ah * 4)
             const alphaData = new Uint8ClampedArray(aw * ah * 4)
             const maskPixels = new Uint8Array(aw * ah)
@@ -2086,6 +2530,10 @@
 
             // 4) 结果只取遮罩内（羽化 1.5px 避免硬边），遮罩外保留原 ROI
             const bmp = await decodeAiImage(new Blob([bytes], { type: res.mime || 'image/png' }))
+            // 远端可能返回和上传 ROI 不同的宽高（例如补成正方形）；记下原始尺寸，
+            // 「查看」里会标明贴回时是否发生缩放，方便判断接缝 / 变形。
+            const remoteW = bmp.width || bmp.naturalWidth || aw
+            const remoteH = bmp.height || bmp.naturalHeight || ah
             // 有些返回图带半透明像素：直接叠到原图上会让下面的球/划痕透出来，看起来像深色阴影。
             // 这里把「有内容」的像素统一改成不透明（alpha>0 -> 255），透明像素仍保留原图。
             const aiResult = document.createElement('canvas')
@@ -2142,6 +2590,23 @@
             sourceBox = null
             rebuildMask()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
+            // 只保留云端 AI 的返回图供「查看」使用；本地 AI 不显示该按钮，
+            // 也不要用本地结果覆盖上一次云端返回图。
+            if (!isLocal) {
+                lastAiView = {
+                    bytes,
+                    mime: res.mime || 'image/png',
+                    width: remoteW,
+                    height: remoteH,
+                    roiW: aw,
+                    roiH: ah,
+                    model: (aiCfg && aiCfg.model) || 'wanx2.1-imageedit',
+                    useFull: !!useFull,
+                    elapsedMs: ms,
+                    maskBytes,
+                }
+                updateAiViewBtn()
+            }
             setStatus((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
                 (ms ? '（' + Math.round(ms / 1000) + ' 秒）' : '') + '，可保存或继续涂抹')
             info((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
@@ -2192,7 +2657,7 @@
                 return
             }
             setStatus('已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
-            info('内容填充结果已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
+            info('创意填充结果已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
         } finally {
             busy = false
             updateButtons()
@@ -2254,6 +2719,9 @@
         clearedSource = null
         curStroke = null
         resultPatches = []
+        lastAiView = null
+        closeAiResultView()
+        updateAiViewBtn()
         maskBox = null
         sourceBox = null
         if (maskCanvas) maskCtx().clearRect(0, 0, maskW, maskH)
@@ -2284,10 +2752,7 @@
         bar.style.width = prevWidth
         bar.style.maxWidth = prevMax
         const avail = document.documentElement.clientWidth || window.innerWidth
-        const p = (need > avail && hook.widenWindow) ? hook.widenWindow(need) : null
-        const room = () => { if (active && bar && hook.ensureRoom) hook.ensureRoom(bar) }
-        if (p && p.then) p.then(room, room)
-        else room()
+        if (need > avail && hook.widenWindow) hook.widenWindow(need)
     }
 
     // 切换笔刷：mask = 移除（红），source = 参考（蓝）；AI 模式下只允许红色移除笔刷
@@ -2327,6 +2792,9 @@
         setBrushMode('mask')
         curStroke = null
         resultPatches = []
+        lastAiView = null
+        closeAiResultView()
+        updateAiViewBtn()
         cursor = null
         maskBox = null
         sourceBox = null
@@ -2338,7 +2806,7 @@
         // 进入时顺便探测一次本地 AI 是否已在运行，操作条上的电源按钮会显示状态
         refreshLocalStatus()
 
-        if (menuItem) menuItem.textContent = '退出内容填充'
+        if (menuItem) menuItem.textContent = '退出创意填充'
         bar.classList.remove('hidden')
         canvas.style.pointerEvents = 'auto'
         canvas.style.cursor = 'crosshair'
@@ -2353,7 +2821,7 @@
             const w = img.naturalWidth || img.width
             const h = img.naturalHeight || img.height
             if (!w || !h) throw new Error('图片无法解码')
-            if (w * h > 40000000) throw new Error('图片超过 4000 万像素，暂不支持内容填充')
+            if (w * h > 40000000) throw new Error('图片超过 4000 万像素，暂不支持创意填充')
             fullImage = img
             maskW = w
             maskH = h
@@ -2363,7 +2831,7 @@
             sync()
         } catch (e) {
             if (token === session) {
-                info('内容填充：' + ((e && e.message) || '原图加载失败'))
+                info('创意填充：' + ((e && e.message) || '原图加载失败'))
                 exit()
             }
         }
@@ -2384,6 +2852,8 @@
         setBrushMode('mask')
         curStroke = null
         resultPatches = []
+        lastAiView = null
+        closeAiResultView()
         cursor = null
         maskBox = null
         sourceBox = null
@@ -2406,10 +2876,11 @@
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
-        if (menuItem) menuItem.textContent = '内容填充'
+        if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
+        if (menuItem) menuItem.textContent = '创意填充'
         if (!silent) {
             if (hook && hook.render) hook.render()
-            info('已退出内容填充，原图未修改')
+            info('已退出创意填充，原图未修改')
         }
     }
 
@@ -2438,6 +2909,13 @@
         aiEl = el('inpaint-ai')
         aiSetEl = el('inpaint-ai-set')
         aiDlg = el('dlg-ai')
+        aiTranslateDlg = el('dlg-ai-translate')
+        aiTranslateSrcEl = el('ai-translate-src')
+        aiTranslateDstEl = el('ai-translate-dst')
+        aiTranslateNoteEl = el('ai-translate-note')
+        aiTranslateStatusEl = el('ai-translate-status')
+        aiTranslateModeEl = el('ai-translate-mode')
+        aiTranslateRetryEl = el('ai-translate-retry')
         aiHelpDlg = el('dlg-ai-help')
         aiEndpointEl = el('ai-endpoint')
         aiModelEl = el('ai-model')
@@ -2446,6 +2924,7 @@
         aiPromptEl = el('inpaint-ai-prompt')
         aiPromptRowEl = el('inpaint-ai-row')
         aiPromptResetEl = el('inpaint-ai-reset')
+        aiPromptTranslateEl = el('inpaint-ai-translate')
         aiFullEl = el('ai-full')
         aiCountEl = el('inpaint-ai-count')
         aiCountInfoEl = el('ai-count-info')
@@ -2453,6 +2932,14 @@
         aiProgressEl = el('inpaint-ai-progress')
         aiProgressTextEl = el('inpaint-ai-progress-text')
         aiDlgStatusEl = el('ai-dlg-status')
+        aiViewEl = el('inpaint-ai-view')
+        aiResultDlg = el('dlg-ai-result')
+        aiResultViewEl = el('ai-result-view')
+        aiResultCanvasEl = el('ai-result-canvas')
+        aiResultMetaEl = el('ai-result-meta')
+        aiResultNoteEl = el('ai-result-note')
+        aiResultBgEl = el('ai-result-bg')
+        aiResultMaskEl = el('ai-result-mask')
 
         aiLocalEl = el('inpaint-ai-local')
         aiLocalSetEl = el('inpaint-ai-local-set')
@@ -2487,10 +2974,13 @@
         aiLocalDlgStatusEl = el('ai-local-dlg-status')
 
         loadCfg()
+        syncTranslateModeSelects()
+        updateTranslateButtonHint()
         if (aiPromptEl) aiPromptEl.value = aiPromptValues.cloud || AI_DEFAULT_PROMPT
         updateAiCount()
         setAiMode(aiOn(), false)
         setLocalAiButton(false)
+        updatePromptHint()
         updatePromptRow()
         refreshAiConfig()
         refreshLocalConfig()
@@ -2511,6 +3001,20 @@
         sourceClearEl.addEventListener('click', clearSource)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
         if (aiSetEl) aiSetEl.addEventListener('click', openAiSettings)
+        if (aiViewEl) aiViewEl.addEventListener('click', openAiResultView)
+        if (aiResultDlg) {
+            el('ai-result-close').addEventListener('click', closeAiResultView)
+            if (aiResultBgEl) aiResultBgEl.addEventListener('change', applyAiResultBg)
+            if (aiResultMaskEl) aiResultMaskEl.addEventListener('change', drawAiView)
+            // 弹窗内的按键不触发操作条的 Enter 应用 / Esc 退出
+            aiResultDlg.addEventListener('keydown', (e) => {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    closeAiResultView()
+                }
+            })
+        }
         if (aiLocalEl) aiLocalEl.addEventListener('click', () => setLocalAiMode(!localAiOn()))
         if (aiLocalSetEl) aiLocalSetEl.addEventListener('click', openLocalSettings)
         if (aiLocalLogBtnEl) aiLocalLogBtnEl.addEventListener('click', openLocalLog)
@@ -2544,6 +3048,30 @@
                 saveCfg()
                 info('已恢复默认 AI 提示词')
                 try { aiPromptEl.focus() } catch (e) { /* 忽略 */ }
+            })
+        }
+        if (aiPromptTranslateEl) aiPromptTranslateEl.addEventListener('click', () => translatePrompt(false))
+        if (aiTranslateRetryEl) aiTranslateRetryEl.addEventListener('click', () => translatePrompt(true))
+        if (aiTranslateModeEl) {
+            aiTranslateModeEl.addEventListener('change', () => {
+                setTranslateModeFromSelect(aiTranslateModeEl)
+                // 换方式后自动重新翻译，右侧英文会被覆盖；想保留手改内容就别切换
+                translatePrompt(true)
+            })
+        }
+        if (aiTranslateDlg) {
+            el('ai-translate-cancel').addEventListener('click', closeTranslateDialog)
+            el('ai-translate-apply').addEventListener('click', applyTranslatedPrompt)
+            // 弹窗内的按键不再触发操作条的 Enter 应用 / Esc 退出；Ctrl+Enter 直接应用
+            aiTranslateDlg.addEventListener('keydown', (e) => {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    closeTranslateDialog()
+                } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault()
+                    applyTranslatedPrompt()
+                }
             })
         }
         if (aiKeyEl) {

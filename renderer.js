@@ -1036,23 +1036,7 @@
         })
     }
 
-    // ============ 操作条空间 ============
-    // 标记绘图 / 添加水印的操作条浮在视口顶部。进入这两种模式时把窗口整体加高
-    // 2 倍「操作条高度 + 距顶部的边距」，给操作条腾出空间；
-    // 只改窗口尺寸，不改变原有的图片排版逻辑。
-    // 加过一次就不再重复加，避免反复进出模式让窗口一路长高。
-    let barRoomGrown = false
-    function ensureBarRoom(bar) {
-        if (barRoomGrown || !bar || bar.classList.contains('hidden')) return
-        // bottom = 操作条距视口顶部的边距 + 操作条高度，两倍后即为要增加的高度
-        const barBox = Math.round(bar.getBoundingClientRect().bottom)
-        if (barBox <= 0) return
-        API.Invoke({ type: 'grow-window', height: barBox * 2 }).then((r) => {
-            if (r && r.changed) barRoomGrown = true
-        })
-    }
-
-    // ============ 标注绘图 ============
+    // ============ 涂鸦标注 ============
     // 具体实现见 render/draw.js（操作条、颜色/粗细/字号、笔画与文字、参数记忆都在该模块内），
     // 这里只注入宿主回调：提示、整屏重绘、导出当前画面与视口尺寸。
     Draw.init({
@@ -1063,8 +1047,6 @@
         viewH,
         // 操作条比窗口还宽时加宽窗口
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
-        // 进入标记绘图时把窗口整体加高 2 倍操作条高度，给操作条腾出空间
-        ensureRoom: ensureBarRoom,
     })
     // 标注画布与视口等大，尺寸变化时交给模块重设（各重绘点仍按这个名字调用）
     const resizeAnnot = () => Draw.resize()
@@ -1080,13 +1062,11 @@
         normFromClient: imgNormFromClient,
         // 水印操作条比窗口还宽时，让主进程把窗口加宽到能完整显示
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
-        // 进入水印模式时把窗口整体加高 2 倍操作条高度，给操作条腾出空间
-        ensureRoom: ensureBarRoom,
     })
 
     // ============ 内容识别填充 ============
     // 具体实现见 render/inpaint.js（遮罩笔刷、质量档位、应用/保存/撤销都在该模块内），
-    // 这里只注入宿主回调：原图加载、坐标换算、主进程调用与操作条腾挪窗口。
+    // 这里只注入宿主回调：原图加载、坐标换算、主进程调用与操作条加宽窗口。
     Inpaint.init({
         info,
         render,
@@ -1098,7 +1078,6 @@
         viewW,
         viewH,
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
-        ensureRoom: ensureBarRoom,
     })
 
     // ============ 保存画面 ============
@@ -1197,7 +1176,7 @@
             return
         }
         if (note) info('已保存（' + note + '）: ' + p)
-        // 截屏保存（clip）：放入剪贴板的同时，用新实例打开刚保存的截图并直接进入标记绘图。
+        // 截屏保存（clip）：放入剪贴板的同时，用新实例打开刚保存的截图并直接进入涂鸦标注。
         // 开新窗口而不是替换当前画面，当前窗口的浏览位置、模式与缩放都不受影响。
         if (act.indexOf('clip') >= 0) {
             API.Invoke({ type: 'clipboard-put-files', files: [p] })
@@ -2422,7 +2401,7 @@
         if (stMode) stMode.textContent = (MODE_NAMES[State.mode] || State.mode) + '模式'
     }
     function setMode(m, anchor) {
-        // 标记绘图只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
+        // 涂鸦标注只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
         // 否则标注坐标对应的是上一个视图，保存会与画面错位
         if ((m === 'CARTOON' || m === 'CHOOSE') && Draw.isActive()) Draw.reset()
         // 水印画布贴在单张图片上，切到多图模式后同样没有意义
@@ -2703,7 +2682,7 @@
             if (e.key === 'Escape') { hideCtxMenu(); hideModeMenu() }
             return
         }
-        // 标记绘图 / 添加水印模式：Enter 等同于点操作条上的「保存」。
+        // 涂鸦标注 / 添加水印模式：Enter 等同于点操作条上的「保存」。
         // 焦点在水印操作条里时由它自己处理（该操作条会 stopPropagation），这里覆盖其余情况。
         // 输入法正在组字时（中文输入的确认键也是 Enter）不触发保存。
         if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
@@ -2798,7 +2777,7 @@
     }, { passive: true })
 
     // 拖拽平移（原图模式）
-    // 标记绘图期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
+    // 涂鸦标注期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
@@ -2926,7 +2905,7 @@
     API.CallSys({ type: 'fullscreen-check' })
 
     // ============ 事件绑定 ============
-    document.querySelectorAll('.tb-btn').forEach(b => {
+    document.querySelectorAll('.tb-btn, .st-act').forEach(b => {
         b.addEventListener('click', () => runAction(b.dataset.act))
         b.addEventListener('mousedown', (e) => e.preventDefault())
     })
@@ -2940,6 +2919,10 @@
             case 'turnright': turnRight(); break
             case 'init': initPara(); break
             case 'del': delCurFile(); break
+            // 底部工具栏的三个快捷入口，与右键菜单走同一套逻辑（含模式限制与互斥退出）
+            case 'drawline':
+            case 'watermark':
+            case 'inpaint': runCmd(act); break
         }
     }
     // 菜单项：父项（cm-parent）仅悬停展开子菜单；子项按 data-mode 切模式、按 data-cmd 执行命令
@@ -2970,7 +2953,7 @@
         // 填充结果只是画面上的预览，还没写入文件；此时执行其它图片处理命令会处理原始图片，
         // 用户容易误以为结果已经包含在内，因此先提示保存或退出
         if (Inpaint.isActive() && ['changetype', 'compression', 'compressall', 'compresswx', 'compresswxall', 'saverot', 'makeicon'].includes(cmd)) {
-            info('请先保存或退出内容填充')
+            info('请先保存或退出创意填充')
             return
         }
         switch (cmd) {
@@ -2984,8 +2967,8 @@
             case 'mark': markCur(); break
             case 'savedel': goMark(); break
             case 'drawline':
-                // 标记绘图针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('标记绘图仅支持相框模式 / 原图模式'); break }
+                // 涂鸦标注针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('涂鸦标注仅支持相框模式 / 原图模式'); break }
                 if (Watermark.isActive()) Watermark.exit()
                 if (Inpaint.isActive()) Inpaint.exit()
                 Draw.toggle(); break
@@ -3000,7 +2983,7 @@
             }
             case 'inpaint': {
                 // 内容识别填充只针对单张图片
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容填充仅支持相框模式 / 原图模式'); break }
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('创意填充仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 if (Draw.isActive()) Draw.reset()
                 if (Watermark.isActive()) Watermark.exit()
@@ -3093,7 +3076,7 @@
 
     // 主进程事件：启动参数打开、对话框选择、保存完成
     // 注意：这些消息由主进程用各自频道下发，须用 preload 暴露的对应方法接收
-    // 截屏保存后拉起的新实例带 --draw：打开图片后直接进入标记绘图，用户无需再点菜单
+    // 截屏保存后拉起的新实例带 --draw：打开图片后直接进入涂鸦标注，用户无需再点菜单
     API.OnStartupOpenImage(async (p, draw) => {
         if (!p) return
         try {
@@ -3223,7 +3206,17 @@
     })
 
     // ============ 初始化 ============
+    // 三个模式的顶部操作条都支持按住标题 / 空白处拖动（共用同一个位置）
+    function attachBarDrag() {
+        if (!window.PicSeeBarDrag) return
+        const ids = ['draw-bar', 'wm-bar', 'inpaint-bar']
+        ids.forEach((id) => {
+            const bar = document.getElementById(id)
+            if (bar) window.PicSeeBarDrag.attach(bar)
+        })
+    }
     function init() {
+        attachBarDrag()
         resizeAnnot()
         showIndexPic()
         updateModeIndicator()

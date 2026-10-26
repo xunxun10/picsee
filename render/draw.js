@@ -1,6 +1,6 @@
-// 标记绘图模块（浏览器端，独立于 renderer.js）
+// 涂鸦标注模块（浏览器端，独立于 renderer.js）
 //
-// 负责标记绘图模式的全部交互：左上角操作条（「设置」面板里的颜色 / 线条粗细 / 字号、
+// 负责涂鸦标注模式的全部交互：左上角操作条（「设置」面板里的颜色 / 线条粗细 / 字号、
 // 文字输入、回退 / 清除 / 保存 / 退出）、标注画布上的自由笔画与文字放置、
 // 退出时清空标注并整屏重绘，以及参数记忆。标注数据也保存在本模块内，renderer 不再持有相关状态：
 //   { type: 'line', color, width, points: [{x, y}] }
@@ -28,11 +28,11 @@
 //     render     按当前模式整屏重绘（退出时清掉画面上的残留）
 //     saveScreen 「保存画面为图片」回调（涉及保存对话框，实现留在 renderer）
 //     viewW/viewH 视口尺寸
-//   Draw.toggle()      开关标记绘图（右键菜单项）
-//   Draw.isActive()    是否处于标记绘图（renderer 用它屏蔽原图拖拽平移）
+//   Draw.toggle()      开关涂鸦标注（右键菜单项）
+//   Draw.isActive()    是否处于涂鸦标注（renderer 用它屏蔽原图拖拽平移）
 //   Draw.resize()      视口尺寸变化后重设标注画布（renderer 在 render / resize 时调用）
 //   Draw.paint(ctx)    把标注画到任意 2D 上下文（「保存画面」与屏幕共用同一套绘制）
-//   Draw.reset()       退出标记绘图并清空
+//   Draw.reset()       退出涂鸦标注并清空
 (function (root) {
     'use strict'
 
@@ -397,8 +397,8 @@
     }
 
     // ===== 模式开关 =====
-    // 操作条居中显示；窗口宽度不足时请求主进程加宽（与添加水印操作条同一套逻辑）；
-    // 高度不够时再请求加高，避免操作条压住图片。
+    // 操作条居中显示；窗口宽度不足时请求主进程加宽（与添加水印操作条同一套逻辑），
+    // 不改变窗口高度，进入模式时窗口尺寸保持不变。
     function fitBar() {
         if (!active || !bar || !hook) return
         const prevWidth = bar.style.width
@@ -409,11 +409,7 @@
         bar.style.width = prevWidth
         bar.style.maxWidth = prevMax
         const avail = document.documentElement.clientWidth || window.innerWidth
-        const p = (need > avail && hook.widenWindow) ? hook.widenWindow(need) : null
-        // 宽度调整完成（或无需调整）后再量高度：换行与否会改变操作条高度
-        const room = () => { if (active && bar && hook.ensureRoom) hook.ensureRoom(bar) }
-        if (p && p.then) p.then(room, room)
-        else room()
+        if (need > avail && hook.widenWindow) hook.widenWindow(need)
     }
     function start() {
         if (active) return
@@ -423,7 +419,7 @@
         canvas.style.pointerEvents = 'auto'
         bar.classList.remove('hidden')
         showPanel(false)
-        if (menuItem) menuItem.textContent = '退出标记绘图'
+        if (menuItem) menuItem.textContent = '退出涂鸦标注'
         // 等浏览器完成布局后再量操作条自然宽度
         if (window.requestAnimationFrame) window.requestAnimationFrame(fitBar)
         else setTimeout(fitBar, 0)
@@ -443,9 +439,9 @@
         resize()
         bar.classList.add('hidden')
         showPanel(false)
-        if (menuItem) menuItem.textContent = '标记绘图'
+        if (menuItem) menuItem.textContent = '涂鸦标注'
         if (hook && hook.render) hook.render()
-        info('已退出标记绘图，标注已清除')
+        info('已退出涂鸦标注，标注已清除')
     }
 
     function toggle() {

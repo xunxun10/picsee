@@ -850,7 +850,7 @@ class InpaintWorker : public Napi::AsyncWorker {
     } catch (const std::exception &e) {
       SetError(e.what());
     } catch (...) {
-      SetError("内容识别填充失败：未知错误");
+      SetError("创意填充失败：未知错误");
     }
   }
 

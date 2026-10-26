@@ -29,7 +29,7 @@ const DEFAULT_UNET = 'flux1-fill-dev-fp8.safetensors'
 const DEFAULT_CLIP_L = 'clip_l.safetensors'
 const DEFAULT_T5 = 't5xxl_fp8_e4m3fn.safetensors'
 const DEFAULT_VAE = 'ae.safetensors'
-const DEFAULT_PROMPT = 'plain empty background matching the scene with soft even lighting and natural color, no objects, no text, no symbols, no dark shadows'
+const DEFAULT_PROMPT = 'Continue the surrounding background texture, matching the material, color and lighting. No people, faces, logos, emblems, text, symbols, holes, windows, scenes, dark shadows or vignette.'
 const WEIGHT_DTYPES = ['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2']
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const MAX_PROMPT_LEN = 1500
@@ -774,6 +774,8 @@ async function Start() {
             const env = Object.assign({}, process.env, {
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
+                // 不缓冲：日志实时落盘，采样进度和报错能马上出现在日志里
+                PYTHONUNBUFFERED: '1',
             })
             child = spawn(launch.python, launch.args, {
                 cwd: comfyDir,
@@ -1101,6 +1103,29 @@ function workflowOf(cfg, baseName, maskName, prompt, seed) {
     }
 }
 
+// Differential Diffusion：ComfyUI 内置节点，柔化重绘区域和周边的接缝。
+// 个别旧版本没有这个节点，探测失败就跳过，不影响生成。
+let diffDiffCache = { url: '', ok: false, checked: false }
+async function supportsDifferentialDiffusion(cfg) {
+    const url = baseUrl(cfg)
+    if (diffDiffCache.checked && diffDiffCache.url === url) return diffDiffCache.ok
+    let ok = false
+    try {
+        const res = await request(url + '/object_info/DifferentialDiffusion', { timeout: 5000 })
+        ok = res.statusCode >= 200 && res.statusCode < 300
+    } catch (e) {
+        ok = false
+    }
+    diffDiffCache = { url, ok, checked: true }
+    return ok
+}
+function addDifferentialDiffusion(wf) {
+    const sampler = Object.values(wf).find((n) => n && n.class_type === 'KSampler')
+    if (!sampler || !sampler.inputs || !sampler.inputs.model) return
+    wf['90'] = { class_type: 'DifferentialDiffusion', inputs: { model: sampler.inputs.model } }
+    sampler.inputs.model = ['90', 0]
+}
+
 function promptError(json, statusCode) {
     const parts = []
     if (json && json.error) {
@@ -1119,6 +1144,66 @@ function promptError(json, statusCode) {
     }
     if (!parts.length) parts.push('HTTP ' + statusCode)
     return 'ComfyUI 工作流执行失败：' + parts.join('；')
+}
+
+// ===== 从日志里读采样步数 =====
+// ComfyUI 的采样进度由 tqdm 打到 stderr，本软件启动时 stdout / stderr 都重定向到
+// comfyui.log，所以能直接从新增的日志里读步数，形如：
+//   33%|███▎      | 4/12 [00:03<00:06,  1.31it/s]
+// 外部启动的 ComfyUI 不写这个日志，读不到时自动退回「生成中…」。
+const RE_TQDM = /(\d{1,3})%\|[^|\r\n]*\|\s*(\d+)\/(\d+)/
+// 少数版本 / 设置下没有百分比，只剩「4/12 [00:03<00:06, 1.31it/s]」
+const RE_TQDM_ALT = /(\d+)\/(\d+)\s*\[[\d:<>?]+\s*,\s*[\d.]+\s*(?:it\/s|s\/it)\]/
+const LOG_READ_MAX = 64 * 1024
+
+function logSize() {
+    try { return fs.statSync(logPath()).size } catch (e) { return 0 }
+}
+// 从 from 开始读新增日志；日志被清空 / 截断时从头读。返回 { text, pos } 或 null。
+function readLogChunk(from, maxBytes) {
+    const p = logPath()
+    let size = 0
+    try { size = fs.statSync(p).size } catch (e) { return null }
+    let start = from > size ? 0 : from
+    if (size <= start) return null
+    const limit = Math.max(4096, maxBytes || LOG_READ_MAX)
+    if (size - start > limit) start = size - limit
+    let fd = null
+    try {
+        fd = fs.openSync(p, 'r')
+        const buf = Buffer.alloc(size - start)
+        fs.readSync(fd, buf, 0, buf.length, start)
+        return { text: buf.toString('utf8'), pos: size }
+    } catch (e) {
+        return null
+    } finally {
+        if (fd != null) { try { fs.closeSync(fd) } catch (e) { /* 忽略 */ } }
+    }
+}
+// 取最后一条进度：优先 max == 本次采样步数的那条（避免模型加载等其它进度条干扰），
+// 匹配不到时退回最后一条。返回 { value, total } 或 null。
+function parseStepProgress(text, totalSteps) {
+    let hit = null
+    let fallback = null
+    for (const line of String(text || '').split(/[\r\n]+/)) {
+        // 两个正则的捕获组位置不同，分开取
+        let value = NaN
+        let total = NaN
+        const m = RE_TQDM.exec(line)
+        if (m) {
+            value = Number(m[2])
+            total = Number(m[3])
+        } else {
+            const alt = RE_TQDM_ALT.exec(line)
+            if (!alt) continue
+            value = Number(alt[1])
+            total = Number(alt[2])
+        }
+        if (!isFinite(value) || !isFinite(total) || total <= 0 || value < 0) continue
+        if (total === totalSteps) hit = { value: Math.min(value, total), total }
+        else fallback = { value: Math.min(value, total), total }
+    }
+    return hit || fallback
 }
 
 async function queueState(cfg, promptId) {
@@ -1219,6 +1304,11 @@ async function Run(msg, onProgress) {
 
         const seed = cfg.seed >= 0 ? cfg.seed : randomSeed()
         const wf = workflowOf(cfg, baseName, maskName, prompt, seed)
+        if (cfg.arch !== 'sd' && await supportsDifferentialDiffusion(cfg)) addDifferentialDiffusion(wf)
+        // 采样进度从日志读：只有本软件启动 / 接管的 ComfyUI 才写 comfyui.log
+        const logWatch = !!managedPid()
+        let logPos = logSize()
+        let lastStep = -1
         const res = await request(baseUrl(cfg) + '/prompt', {
             method: 'POST',
             timeout: 30000,
@@ -1284,6 +1374,21 @@ async function Run(msg, onProgress) {
                 }
             } else {
                 emit({ stage: lastStage === 'running' ? 'running' : 'queued', taskStatus: lastStage === 'running' ? 'RUNNING' : 'PENDING' })
+            }
+            // 读新增日志里的采样进度，把「生成中…」细化为「3/12 步」；读不到时保持原样
+            if (logWatch) {
+                const chunk = readLogChunk(logPos, LOG_READ_MAX)
+                if (chunk) {
+                    logPos = chunk.pos
+                    const sp = parseStepProgress(chunk.text, cfg.steps)
+                    if (sp && sp.value > lastStep) {
+                        lastStep = sp.value
+                        emit({
+                            stage: 'running', taskStatus: 'RUNNING', step: sp.value, steps: sp.total,
+                            message: 'ComfyUI 正在生成 ' + sp.value + '/' + sp.total + ' 步…',
+                        })
+                    }
+                }
             }
         }
         if (!entry) {

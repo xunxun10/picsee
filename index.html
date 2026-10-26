@@ -32,7 +32,7 @@
     <!-- 提示信息 -->
     <div id="toast" class="hidden"></div>
 
-    <!-- 标记绘图操作条用到的图标（内联 SVG 精灵，按钮里用 <use> 引用；currentColor 跟随按钮文字色） -->
+    <!-- 操作条、底部工具栏与状态栏共用的图标（内联 SVG 精灵，按钮里用 <use> 引用；currentColor 跟随按钮文字色） -->
     <svg id="draw-icons" width="0" height="0" aria-hidden="true" style="position:absolute">
       <!-- 设置：齿轮图标（AI 设置 / 本地 AI 设置 / 绘图参数共用） -->
       <symbol id="ico-set" viewBox="0 0 24 24">
@@ -73,10 +73,29 @@
         <path d="M6 3h8l4 4v14H6z" /><polyline points="14 3 14 7 18 7" />
         <line x1="9" y1="12" x2="15" y2="12" /><line x1="9" y1="15.5" x2="15" y2="15.5" /><line x1="9" y1="8.5" x2="12" y2="8.5" />
       </symbol>
+      <!-- 查看 AI 返回原图：眼睛 -->
+      <symbol id="ico-view" viewBox="0 0 24 24">
+        <path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6S2.5 12 2.5 12z" />
+        <circle cx="12" cy="12" r="3" />
+      </symbol>
+      <!-- 底部工具栏与状态栏共用的快捷入口图标：涂鸦标注（画笔）、添加水印（水滴）、创意填充（魔法棒） -->
+      <symbol id="ico-annotate" viewBox="0 0 24 24">
+        <path d="M4 20l.9-3.7L16.4 4.8a2.1 2.1 0 0 1 3 3L7.9 19.3 4 20z" />
+        <path d="M14.6 6.6l2.9 2.9" />
+      </symbol>
+      <symbol id="ico-watermark" viewBox="0 0 24 24">
+        <path d="M12 3.5c3.1 3.7 5.5 6.7 5.5 10a5.5 5.5 0 0 1-11 0c0-3.3 2.4-6.3 5.5-10z" />
+        <path d="M9.5 14.5c.4 1.1 1.3 1.8 2.5 1.9" />
+      </symbol>
+      <symbol id="ico-fill" viewBox="0 0 24 24">
+        <path d="M4 20l9.3-9.3" />
+        <path d="M15.5 3.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" />
+        <path d="M19.5 12.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z" />
+      </symbol>
     </svg>
-    <!-- 标记绘图操作条：进入标记绘图后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
+    <!-- 涂鸦标注操作条：进入涂鸦标注后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
     <div id="draw-bar" class="hidden">
-      <span id="draw-bar-hint">标记绘图</span>
+      <span id="draw-bar-hint" title="按住拖动操作条">涂鸦标注</span>
       <button class="btn" id="draw-set" title="设置：颜色 / 线条粗细 / 文字字号" aria-label="设置"><svg class="ico"><use href="#ico-set" /></svg></button>
       <button class="btn" id="draw-rect" title="方框：拖动绘制，按住 Shift 画正方形；再次点击回到自由绘制" aria-label="方框"><svg class="ico"><use href="#ico-rect" /></svg></button>
       <button class="btn" id="draw-ellipse" title="圆形：拖动绘制，按住 Shift 画正圆；再次点击回到自由绘制" aria-label="圆形"><svg class="ico"><use href="#ico-ellipse" /></svg></button>
@@ -85,7 +104,7 @@
       <button class="btn" id="draw-undo" title="回退：撤销最后一次标注" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="draw-clear" title="清除标注：清空全部标注" aria-label="清除标注"><svg class="ico"><use href="#ico-clear" /></svg></button>
       <button class="btn primary" id="draw-save" title="保存画面为图片（Enter）" aria-label="保存画面为图片"><svg class="ico"><use href="#ico-save" /></svg></button>
-      <button class="btn" id="draw-exit" title="退出标记绘图（标注会被清除）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
+      <button class="btn" id="draw-exit" title="退出涂鸦标注（标注会被清除）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
       <!-- 设置面板：点「设置」展开，三项参数纵排；再点「设置」或点面板外收起 -->
       <div id="draw-set-panel" class="hidden">
         <label class="draw-row">颜色<input type="color" id="draw-color" value="#ff1a00"></label>
@@ -95,7 +114,7 @@
     </div>
     <!-- 添加水印操作条：进入水印模式后显示；水印直接画在图片上，拖动即可调整位置 -->
     <div id="wm-bar" class="hidden">
-      <span id="wm-bar-hint">添加水印</span>
+      <span id="wm-bar-hint" title="按住拖动操作条">添加水印</span>
       <input type="text" id="wm-text" maxlength="200" placeholder="水印文字（{date} 表示日期，\n 换行）" value="{date}">
       <label class="wm-opt" title="日期优先取 EXIF 拍摄时间，其次从文件名解析（支持 20230615、2023-06-15、10 位 epoch 秒 / 13 位 epoch 毫秒），最后用文件修改时间"><input type="checkbox" id="wm-date" checked> 日期</label>
       <label class="wm-field">位置
@@ -114,7 +133,7 @@
     </div>
     <!-- 内容识别填充操作条：移除 / 参考笔刷涂抹后应用；结果先预览在画面上，点保存才写入 inpainted 文件夹 -->
     <div id="inpaint-bar" class="hidden">
-      <span id="inpaint-bar-hint">内容填充</span>
+      <span id="inpaint-bar-hint" title="按住拖动操作条">创意填充</span>
       <span class="inpaint-modes" role="group" aria-label="笔刷模式">
         <button class="btn inpaint-mode active" id="inpaint-mode-mask" aria-pressed="true" title="涂抹要移除的区域（红色）">移除</button>
         <button class="btn inpaint-mode" id="inpaint-mode-source" aria-pressed="false" title="涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样">参考</button>
@@ -133,7 +152,7 @@
       <span id="inpaint-status">涂抹要移除的区域</span>
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
-      <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
+      <button class="btn primary" id="inpaint-apply" title="应用创意填充（Enter）">应用</button>
       <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="inpaint-exit" title="退出（丢弃遮罩与结果，原图不变）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
       <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
@@ -141,11 +160,13 @@
         <label for="inpaint-ai-prompt">AI 提示词</label>
         <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词会保存在本机；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
         <button class="btn inpaint-mini" id="inpaint-ai-reset" title="恢复默认提示词">默认</button>
+        <button class="btn inpaint-mini" id="inpaint-ai-translate" title="把提示词翻译成英文（Flux 对英文更敏感），翻译后可对照确认再应用">EN</button>
         <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
         <span id="inpaint-ai-progress" class="inpaint-ai-progress hidden">
           <i class="ai-progress-dot"></i><span id="inpaint-ai-progress-text">准备中…</span>
         </span>
         <span id="inpaint-ai-tools" class="inpaint-ai-tools">
+          <button class="btn inpaint-mini hidden" id="inpaint-ai-view" title="查看最近一次云端 AI 返回的原始图片（不参与合成，可叠加遮罩检查阴影 / 接缝）" aria-label="查看云端 AI 返回原图"><svg class="ico"><use href="#ico-view" /></svg>查看</button>
           <button class="btn" id="inpaint-ai-set" title="AI 填充设置（云端）：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-set" title="本地 AI 设置：ComfyUI 目录 / 模型 / 启停与配置方案" aria-label="本地 AI 设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
@@ -188,11 +209,18 @@
     <div class="tb-btn" data-act="turnright" title="右旋"><img src="res/icos/turn_right.png"><span>右旋</span></div>
     <div class="tb-btn" data-act="next" title="前进"><img src="res/icos/right.png"><span>前进</span></div>
     <div class="tb-btn" data-act="del" title="删除（回收站，不可用时移入 _del）"><img src="res/icos/delete.png"><span>删除</span></div>
+    <span class="tb-sep"></span>
+    <div class="tb-btn" data-act="drawline" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg><span>涂鸦</span></div>
+    <div class="tb-btn" data-act="watermark" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg><span>水印</span></div>
+    <div class="tb-btn" data-act="inpaint" title="创意填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg><span>填充</span></div>
   </div>
 
   <!-- 状态栏 -->
   <div id="statusbar">
     <span id="st-mode" class="st-item">相框模式</span>
+    <span class="st-act st-act-first" data-act="drawline" role="button" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg></span>
+    <span class="st-act" data-act="watermark" role="button" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg></span>
+    <span class="st-act" data-act="inpaint" role="button" title="创意填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg></span>
     <span id="st-info" class="st-item stretch"></span>
     <span id="st-exif" class="st-item stretch"></span>
     <span id="st-times" class="st-item"></span>
@@ -214,9 +242,9 @@
       </div>
     </div>
     <div class="cm-sep"></div>
-    <div class="cm-item" data-cmd="drawline">标记绘图</div>
+    <div class="cm-item" data-cmd="drawline">涂鸦标注</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
-    <div class="cm-item" data-cmd="inpaint">内容填充</div>
+    <div class="cm-item" data-cmd="inpaint">创意填充</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -416,6 +444,40 @@
     </div>
   </div>
 
+  <!-- 提示词翻译确认：原文与英文译文对照，确认后写回提示词输入框 -->
+  <div id="dlg-ai-translate" class="modal hidden">
+    <div class="modal-box ai-translate-box">
+      <div class="modal-title">翻译提示词</div>
+      <div class="modal-body ai-body">
+        <p class="ai-tip" id="ai-translate-note">请对照确认译文；英文可以直接修改，点「应用」后写回提示词。</p>
+        <div class="ai-translate-mode-row">
+          <label for="ai-translate-mode">翻译方式</label>
+          <select id="ai-translate-mode" class="ai-translate-mode" title="切换后会自动重新翻译；默认方式不需要 API Key，只发送提示词文字、不上传图片">
+            <option value="auto">内置词库 + MyMemory 网页翻译（默认，无需 Key）</option>
+            <option value="offline">仅内置词库（完全离线，只覆盖常见背景词）</option>
+            <option value="ai">百炼 AI 翻译（质量最好，需要「AI 设置」里的 Key）</option>
+          </select>
+          <button class="btn" id="ai-translate-retry" type="button" title="用当前翻译方式重新翻译原文（会覆盖右侧的英文）">重新翻译</button>
+        </div>
+        <div class="ai-translate-cols">
+          <div class="ai-translate-col">
+            <label for="ai-translate-src">原文（中文）</label>
+            <textarea id="ai-translate-src" spellcheck="false" readonly></textarea>
+          </div>
+          <div class="ai-translate-col">
+            <label for="ai-translate-dst">英文提示词（可修改）</label>
+            <textarea id="ai-translate-dst" spellcheck="false"></textarea>
+          </div>
+        </div>
+        <p class="ai-note" id="ai-translate-status"></p>
+      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-translate-cancel">取消</button>
+        <button class="btn primary" id="ai-translate-apply">应用</button>
+      </div>
+    </div>
+  </div>
+
   <!-- AI 填充帮助：申请 / 接入步骤、收费与效果说明；从「AI 设置」里的帮助按钮打开 -->
   <div id="dlg-ai-help" class="modal hidden">
     <div class="modal-box ai-help-box">
@@ -426,7 +488,7 @@
           <li>注册 / 登录阿里云，完成实名认证。</li>
           <li>进入「大模型服务平台百炼」，地域选「华北2（北京）」，开通服务。</li>
           <li>在 <a href="#" id="ai-help-key-link">百炼 API-KEY 页面</a> 创建 Key，复制以 <code>sk-</code> 开头的完整字符串。</li>
-          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
+          <li>回到本软件：右键「创意填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
         </ol>
         <p class="ai-help-sec">2. 收费情况</p>
         <ul>
@@ -435,10 +497,10 @@
         </ul>
         <p class="ai-help-sec">3. 效果与注意事项</p>
         <ul>
-          <li>每次进入内容填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留。</li>
+          <li>每次进入创意填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留。</li>
           <li>启用后 AI 按钮高亮，操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「默认」可恢复，留空也使用默认语句。</li>
           <li>默认只传遮罩附近的 ROI（外扩约 1 倍边长、最多 512px，长边压到 2048px 内）；背景复杂时可在设置勾选「上传整张图片」，但更慢且会完整上传原图。</li>
-          <li>上传前会先用本机 PatchMatch 粗填红色遮罩，避免模型参考残留物体；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。</li>
+          <li>上传前会先用本机 PatchMatch 粗填红色遮罩，避免模型参考残留物体；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。云端 AI 模式下应用成功后，操作条第二行会出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图（保留透明通道），并叠加红色遮罩检查贴回范围，用来判断阴影是返回图本身带的，还是遮罩没有覆盖到物体投影。</li>
           <li>API Key 只保存在应用数据目录的 <code>ai-inpaint.json</code>（优先系统加密，Linux 无密钥环时明文 0600），不写入 localStorage，可在设置勾选「清除已保存的 Key」删除。图片会上传至服务商，敏感图片请勿使用。</li>
         </ul>
       </div>
@@ -455,7 +517,8 @@
     <div class="modal-box ai-local-box">
       <div class="modal-title">本地 AI 填充设置</div>
       <div class="modal-body ai-body">
-        <p class="ai-tip">使用本机 ComfyUI 做局部重绘：图片和提示词都只在本机处理，不联网、不计费。ComfyUI 插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。目录和服务地址是通用的，下面的「配置方案」只负责模型与参数。</p>
+        <p class="ai-tip">使用本机 ComfyUI 做局部重绘：图片和提示词默认只在本机处理，不联网、不计费。操作条上的「EN」是翻译提示词用的：默认优先内置词库，长句才发到 MyMemory 免费网页翻译（只发送提示词文字、不上传图片），也可在翻译确认框里切换成仅词库或百炼 AI；翻译后弹窗对照确认再应用。ComfyUI 插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。目录和服务地址是通用的，下面的「配置方案」只负责模型与参数。</p>
+        <p class="ai-note">提示词在操作条第二行填写，要写「正向提示词」：直接描述这里应该是什么（如 red brick wall / green grass / blue sky）。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux Fill 不会自己推断背景，容易生成人物、图案或色块。中英文都能填，但 Flux 对英文更敏感；中文可点提示词旁的「EN」翻译，默认方式不需要 Key。</p>
         <div class="ai-row">
           <span class="ai-row-label">ComfyUI 目录（整合包根目录，下面有 ComfyUI 文件夹）</span>
           <span class="ai-path-row">
@@ -558,8 +621,9 @@
           <li>换模型、服务无响应或显存没释放时，点「重启」：先停止再由本软件重新启动；由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。</li>
           <li>目录和服务地址是通用的；「配置方案」只负责模型与参数，内置 Flux Fill（12G 以上，12 步 / 引导 30）、Flux 快速预览、SDXL Inpainting（8G，25 步 / CFG 7）、SD 1.5 Inpainting（4~6G，25 步 / CFG 7.5）四套。选中方案会一起填入模型名和参数；手动改动后可点方案右侧的「重置」恢复当前方案的推荐值。</li>
           <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」对 SD / SDXL 更有效（可写 blurry、text、watermark 等），Flux 一般留空。</li>
+          <li>本地提示词是「正向提示词」：直接描述该位置应有的内容，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>。不要写 remove the ball / 去掉球 这类动作指令，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块；应用前会检查，提示词为空、太空泛或写成动作时会提示先修改。遮罩会自动向外扩展一圈（把物体边缘的描边和阴影一起重画），ComfyUI 支持时还会启用 Differential Diffusion 减少接缝和暗边。</li>
           <li>提示文字里出现「未找到模型」时，检查模型是否放在正确目录、文件名是否一致；出现显存不足时，可换 SD / SDXL Inpainting 方案、降低「最长边」或关闭其他占用显卡的程序。</li>
-          <li>本地 AI 只使用图片遮罩和提示词，不上传网络；提示词建议用英文，描述「移除什么、补成什么」。</li>
+          <li>本地 AI 只使用图片遮罩和提示词，不上传网络；提示词建议用英文，写成内容描述（这里应该是什么），不要写成动作指令。</li>
           <li>关闭软件时不会停止本地 AI，ComfyUI 会继续在后台运行，下次打开软件可直接复用已加载的模型；重新打开时如果它还在启动，会显示「启动中」并等待，不会重复启动第二个。需要释放显存时到「本地 AI 设置」点「停止」。</li>
           <li>启动失败、生成报错或长时间无响应时，点操作条第二行的「日志」按钮在软件内看日志尾部（默认每 2 秒刷新，自动转换终端颜色，可复制或点「用编辑器打开」查看完整文件）。</li>
         </ul>      </div>
@@ -586,6 +650,37 @@
       </div>
       <div class="modal-btns">
         <button class="btn primary" id="ai-local-log-close" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 云端 AI 返回原图查看：只读诊断窗口，显示服务商最近一次返回的 ROI 原图，
+       可切换透明棋盘格与叠加红色遮罩，用来判断阴影来自返回图还是贴回范围 -->
+  <div id="dlg-ai-result" class="modal hidden">
+    <div class="modal-box ai-result-box">
+      <div class="modal-title">云端 AI 返回的原始图片</div>
+      <div class="modal-body ai-result-body">
+        <p class="ai-note ai-result-meta" id="ai-result-meta"></p>
+        <div class="ai-result-view bg-checker" id="ai-result-view">
+          <canvas id="ai-result-canvas"></canvas>
+        </div>
+        <div class="ai-result-tools">
+          <label for="ai-result-bg">背景
+            <select id="ai-result-bg" title="棋盘格可以直接看出返回图是否带透明像素">
+              <option value="checker" selected>棋盘格（显示透明）</option>
+              <option value="white">白色</option>
+              <option value="black">黑色</option>
+              <option value="gray">中灰</option>
+            </select>
+          </label>
+          <label class="ai-row-check" title="红色半透明区域就是实际贴回原图的范围">
+            <input type="checkbox" id="ai-result-mask"> 叠加红色遮罩（贴回范围）
+          </label>
+        </div>
+        <p class="ai-note ai-result-note" id="ai-result-note"></p>
+      </div>
+      <div class="modal-btns">
+        <button class="btn primary" id="ai-result-close" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -620,16 +715,16 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">标注与截屏</div>
-          <p><b>标记绘图</b>：右键「标记绘图」开启（仅相框 / 原图模式）。操作条从左到右为设置、方框、圆形、直线、文字、回退、清除、保存、退出；颜色、线宽、字号在设置面板中调整。点选方框 / 圆形 / 直线后按住拖动绘制，按住 <kbd>Shift</kbd> 可约束为正方形 / 正圆 / 水平垂直或 45°；直线不按 <kbd>Shift</kbd> 时也会吸附近水平、垂直方向。在输入框写好文字后点画面放置。「回退」撤销上一次，「清除」清空，「保存」（或 <kbd>Enter</kbd>）导出当前画面并在当前窗口重新打开保存结果（不会另开窗口），「退出」关闭并清空</p>
-          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+D</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。截图自动以 JPG 格式保存到系统图片目录下的 <code>picsee截图</code> 文件夹，不再弹出保存框；保存完成后自动在新窗口打开刚保存的截图并进入标记绘图，可直接圈画标注，当前窗口不受影响</p>
+          <p><b>涂鸦标注</b>：右键「涂鸦标注」，或点底部状态栏「相框模式」右侧的画笔图标（鼠标移到窗口底部还可用工具栏的「涂鸦」）开启（仅相框 / 原图模式）。操作条从左到右为设置、方框、圆形、直线、文字、回退、清除、保存、退出；颜色、线宽、字号在设置面板中调整。操作条可按住左侧标题（或空白处）拖动到任意位置，三个模式共用这个位置，窗口缩小时自动收回可见区域。点选方框 / 圆形 / 直线后按住拖动绘制，按住 <kbd>Shift</kbd> 可约束为正方形 / 正圆 / 水平垂直或 45°；直线不按 <kbd>Shift</kbd> 时也会吸附近水平、垂直方向。在输入框写好文字后点画面放置。「回退」撤销上一次，「清除」清空，「保存」（或 <kbd>Enter</kbd>）导出当前画面并在当前窗口重新打开保存结果（不会另开窗口），「退出」关闭并清空</p>
+          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+D</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。截图自动以 JPG 格式保存到系统图片目录下的 <code>picsee截图</code> 文件夹，不再弹出保存框；保存完成后自动在新窗口打开刚保存的截图并进入涂鸦标注，可直接圈画标注，当前窗口不受影响</p>
         </div>
 
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
-          <p><b>添加水印</b>：右键「添加水印」进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
-          <p><b>内容填充</b>：右键「内容填充」进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
-          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
-          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词都只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。提示词建议用英文描述最终画面，例如 <code>plain empty background matching the scene</code>；本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
+          <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的水滴图标（也可用底部工具栏的「水印」）进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，可按住标题（或空白处）拖动到任意位置，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
+          <p><b>创意填充</b>：右键「创意填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可按住标题（或空白处）拖动到任意位置；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
+          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。云端 AI 模式下应用成功后第二行出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图并叠加红色遮罩：软件只把遮罩内像素贴回（边缘 1.5px 羽化），遮罩外保留原图，返回图的透明像素也保留原图，所以阴影若在遮罩外，需要把投影一起涂进红色区域。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
+          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词默认只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。本地提示词要写「正向提示词」：直接描述这里应该是什么，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>；不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，Flux 容易生成人物、图案或色块，应用前会检查并提示修改。中英文都能填，但 Flux 对英文更敏感；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译结果会弹窗对照确认，可先修改英文再应用。生成时显示采样步数进度（如 4/12 步），外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。遮罩会自动向外扩展一圈，把物体边缘的描边和阴影一起重画，ComfyUI 支持时还会启用 Differential Diffusion 减少接缝。本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
           <p><b>旋转后保存</b>：工具栏左旋 / 右旋或 <kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd>；「旋转后保存」（<kbd>Ctrl+S</kbd>）输出到 rotaled 文件夹。JPEG 会真实旋转像素并沿用原图量化表 / 霍夫曼表重编码，手机照片的 EXIF 朝向也会写入像素，成品不依赖 EXIF 即可正确显示</p>
@@ -695,8 +790,9 @@
 
   <script src="util/constants.js"></script>
   <script src="util/jpeg-encode.js"></script>
-  <!-- render/ 下为独立的功能模块：图标生成、标记绘图、添加水印、内容识别填充，均只通过全局对象与 renderer.js 交互 -->
+  <!-- render/ 下为独立的功能模块：图标生成、操作条拖动、涂鸦标注、添加水印、创意填充，均只通过全局对象与 renderer.js 交互 -->
   <script src="render/icon-gen.js"></script>
+  <script src="render/bar-drag.js"></script>
   <script src="render/draw.js"></script>
   <script src="render/watermark.js"></script>
   <script src="render/inpaint.js"></script>

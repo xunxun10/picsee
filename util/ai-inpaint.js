@@ -379,4 +379,560 @@ async function Run(msg, onProgress) {
     }
 }
 
-module.exports = { GetConfig, SaveConfig, Run, DEFAULT_ENDPOINT, DEFAULT_MODEL, DEFAULT_PROMPT }
+// ===== 提示词翻译（中文 → 英文）=====
+// 本地 Flux Fill 对英文更敏感，但用户常常直接用中文写背景。翻译有三种方式：
+//   auto（默认）：内置词库优先，词库覆盖不了的长句再调 MyMemory 免费网页翻译；
+//   offline：只用内置词库，完全离线、不联网；
+//   ai：借用百炼 API Key 调文本模型（qwen-turbo），质量最好，需要联网 + Key。
+// 除 ai 外都不需要 Key；所有方式都只发送提示词文字，不上传任何图片。
+const TRANSLATE_MODEL = 'qwen-turbo'
+const TRANSLATE_MAX_LEN = 800
+const TRANSLATE_MODES = ['auto', 'offline', 'ai']
+const MYMEMORY_MAX_CHARS = 300
+const TRANSLATE_SYSTEM = [
+    '你是图像局部重绘的提示词助手。',
+    '把用户给出的中文描述翻译成简短的英文提示词，供 Flux / Stable Diffusion 的局部重绘使用。',
+    '要求：只输出英文提示词本身；不要解释、不要加引号、不要编号；60 个单词以内；',
+    '保留原文中的材质、颜色、光照和空间关系；不要添加原文没有的新物体。',
+].join('')
+
+// 内置词库：常见局部重绘背景、材质、颜色、光照和连接词。扫描时按「最长优先」
+// 匹配，所以「红砖墙」不会被拆成「红」+「砖墙」，「木地板」也不会只命中「地板」。
+const GLOSSARY_PAIRS = [
+    // 整句 / 常用搭配
+    ['与周围环境自然衔接', 'blend naturally with the surroundings'],
+    ['保持原有光照', 'keep the original lighting'],
+    ['保持光照一致', 'consistent lighting'],
+    ['保持色彩一致', 'consistent color'],
+    ['保持颜色一致', 'consistent color'],
+    ['保持纹理一致', 'consistent texture'],
+    ['保持透视一致', 'consistent perspective'],
+    ['阳光照射', 'sunlit'],
+    ['涂抹区域', 'the masked area'],
+    ['不要出现新的物体', 'no new objects'],
+    ['不要生成新的物体', 'no new objects'],
+    ['没有人物', 'no people'],
+    ['没有文字', 'no text'],
+    ['没有水印', 'no watermark'],
+    ['干净背景', 'clean background'],
+    ['简洁背景', 'simple background'],
+    ['自然衔接', 'blend naturally'],
+    ['无缝衔接', 'seamless blend'],
+    ['光照一致', 'consistent lighting'],
+    ['色彩一致', 'consistent color'],
+    ['纹理一致', 'consistent texture'],
+    ['透视一致', 'consistent perspective'],
+    ['黑色阴影', 'dark shadows'],
+    ['灰泥缝隙', 'mortar joints'],
+    ['木地板缝隙', 'wood floor seams'],
+    ['蓝天白云', 'blue sky with white clouds'],
+    ['鹅卵石路', 'cobblestone path'],
+    // 墙与建筑
+    ['红砖墙', 'red brick wall'],
+    ['砖墙', 'brick wall'],
+    ['瓷砖墙', 'tiled wall'],
+    ['混凝土墙', 'concrete wall'],
+    ['石墙', 'stone wall'],
+    ['木墙', 'wooden wall'],
+    ['墙角', 'corner of the wall'],
+    ['墙面', 'wall surface'],
+    ['墙上', 'on the wall'],
+    ['墙壁', 'wall'],
+    ['墙', 'wall'],
+    ['红砖', 'red brick'],
+    ['砖', 'brick'],
+    ['混凝土', 'concrete'],
+    ['水泥地', 'concrete floor'],
+    ['水泥', 'concrete'],
+    ['柏油路', 'asphalt road'],
+    ['沥青', 'asphalt'],
+    ['人行道', 'sidewalk'],
+    ['路面', 'road surface'],
+    ['道路', 'road'],
+    ['马路', 'road'],
+    ['路', 'road'],
+    ['瓷砖', 'tile'],
+    ['地砖', 'floor tile'],
+    ['大理石地砖', 'marble floor tile'],
+    ['大理石', 'marble'],
+    ['花岗岩', 'granite'],
+    ['鹅卵石', 'cobblestone'],
+    ['砾石', 'gravel'],
+    ['石头', 'stone'],
+    ['岩石', 'rock'],
+    ['石膏', 'plaster'],
+    ['灰泥', 'mortar'],
+    ['石灰', 'lime'],
+    ['壁纸', 'wallpaper'],
+    ['天花板', 'ceiling'],
+    ['屋顶', 'roof'],
+    // 地面与自然
+    ['木地板', 'wooden floor'],
+    ['木板', 'wood plank'],
+    ['木纹', 'wood grain'],
+    ['木材', 'wood'],
+    ['木头', 'wood'],
+    ['地板', 'floor'],
+    ['地面', 'ground'],
+    ['草地', 'grass'],
+    ['草坪', 'lawn'],
+    ['草原', 'grassland'],
+    ['绿草', 'green grass'],
+    ['草丛', 'grass'],
+    ['雪地', 'snowy ground'],
+    ['雪', 'snow'],
+    ['沙滩', 'beach'],
+    ['沙子', 'sand'],
+    ['沙', 'sand'],
+    ['泥土', 'dirt'],
+    ['土壤', 'soil'],
+    ['泥地', 'dirt ground'],
+    ['树叶', 'leaves'],
+    ['树', 'tree'],
+    ['森林', 'forest'],
+    ['树林', 'woods'],
+    ['田野', 'field'],
+    ['田地', 'field'],
+    ['绿植', 'green plant'],
+    ['盆栽', 'potted plant'],
+    ['植物', 'plant'],
+    ['花', 'flowers'],
+    ['花瓣', 'petals'],
+    ['山', 'mountain'],
+    ['山脉', 'mountains'],
+    ['悬崖', 'cliff'],
+    ['海水', 'seawater'],
+    ['海洋', 'ocean'],
+    ['海', 'sea'],
+    ['湖', 'lake'],
+    ['河', 'river'],
+    ['池塘', 'pond'],
+    ['水面', 'water surface'],
+    ['水', 'water'],
+    ['天空', 'sky'],
+    ['蓝天', 'blue sky'],
+    ['白云', 'white clouds'],
+    ['云', 'clouds'],
+    ['星空', 'starry sky'],
+    ['夜空', 'night sky'],
+    ['日落', 'sunset'],
+    ['日出', 'sunrise'],
+    ['黄昏', 'dusk'],
+    ['雾气', 'fog'],
+    ['雾', 'fog'],
+    ['雨滴', 'raindrops'],
+    ['雨', 'rain'],
+    // 室内与材质
+    ['桌面', 'tabletop'],
+    ['桌子', 'table'],
+    ['书桌', 'desk'],
+    ['办公桌', 'desk'],
+    ['桌', 'table'],
+    ['地毯', 'carpet'],
+    ['毛毯', 'rug'],
+    ['窗帘', 'curtain'],
+    ['沙发', 'sofa'],
+    ['床', 'bed'],
+    ['衣服', 'clothes'],
+    ['皮肤', 'skin'],
+    ['头发', 'hair'],
+    ['毛发', 'hair'],
+    ['羽毛', 'feather'],
+    ['鳞片', 'scales'],
+    ['玻璃', 'glass'],
+    ['镜子', 'mirror'],
+    ['不锈钢', 'stainless steel'],
+    ['金属', 'metal'],
+    ['纸张', 'paper'],
+    ['纸', 'paper'],
+    ['布料', 'fabric'],
+    ['织物', 'fabric'],
+    ['布', 'cloth'],
+    ['皮革', 'leather'],
+    ['塑料', 'plastic'],
+    ['陶瓷', 'ceramic'],
+    ['油漆', 'paint'],
+    ['涂料', 'paint'],
+    // 颜色
+    ['红色', 'red'],
+    ['红', 'red'],
+    ['橙色', 'orange'],
+    ['橙', 'orange'],
+    ['黄色', 'yellow'],
+    ['黄', 'yellow'],
+    ['绿色', 'green'],
+    ['绿', 'green'],
+    ['蓝色', 'blue'],
+    ['蓝', 'blue'],
+    ['紫色', 'purple'],
+    ['紫', 'purple'],
+    ['黑色', 'black'],
+    ['黑', 'black'],
+    ['白色', 'white'],
+    ['白', 'white'],
+    ['灰色', 'gray'],
+    ['灰', 'gray'],
+    ['棕色', 'brown'],
+    ['棕', 'brown'],
+    ['褐色', 'brown'],
+    ['米色', 'beige'],
+    ['奶油色', 'cream'],
+    ['粉色', 'pink'],
+    ['粉', 'pink'],
+    ['青色', 'teal'],
+    ['金色', 'gold'],
+    ['银色', 'silver'],
+    ['深灰', 'dark gray'],
+    ['浅灰', 'light gray'],
+    ['深色', 'dark'],
+    ['浅色', 'light'],
+    ['明亮', 'bright'],
+    ['鲜艳', 'vivid'],
+    ['暗色', 'dark'],
+    // 光照、纹理与画面
+    ['自然光', 'natural light'],
+    ['柔和的光', 'soft light'],
+    ['柔光', 'soft light'],
+    ['强光', 'bright light'],
+    ['灯光', 'lamplight'],
+    ['暖光', 'warm light'],
+    ['冷光', 'cool light'],
+    ['侧光', 'side light'],
+    ['逆光', 'backlight'],
+    ['顶光', 'top light'],
+    ['高光', 'highlight'],
+    ['阳光', 'sunlight'],
+    ['日光', 'daylight'],
+    ['阴影', 'shadow'],
+    ['投影', 'cast shadow'],
+    ['光照', 'lighting'],
+    ['光线', 'light'],
+    ['亮度', 'brightness'],
+    ['色彩', 'color'],
+    ['颜色', 'color'],
+    ['透视', 'perspective'],
+    ['比例', 'scale'],
+    ['视角', 'viewpoint'],
+    ['景深', 'depth of field'],
+    ['背景', 'background'],
+    ['前景', 'foreground'],
+    ['周围', 'surroundings'],
+    ['环境', 'environment'],
+    ['场景', 'scene'],
+    ['区域', 'area'],
+    ['边缘', 'edge'],
+    ['细节', 'detail'],
+    ['风格', 'style'],
+    ['照片', 'photo'],
+    ['写实', 'photorealistic'],
+    ['清晰', 'sharp'],
+    ['模糊', 'blurry'],
+    ['粗糙', 'rough'],
+    ['光滑', 'smooth'],
+    ['细腻', 'fine'],
+    ['斑驳', 'mottled'],
+    ['做旧', 'weathered'],
+    ['干净', 'clean'],
+    ['均匀', 'even'],
+    ['自然', 'natural'],
+    ['真实', 'realistic'],
+    ['颗粒感', 'grainy'],
+    ['哑光', 'matte'],
+    ['潮湿', 'wet'],
+    ['干燥', 'dry'],
+    ['柔软', 'soft'],
+    ['坚硬', 'hard'],
+    ['透明', 'transparent'],
+    ['图案', 'pattern'],
+    ['纹理', 'texture'],
+    ['材质', 'material'],
+    ['反光', 'reflection'],
+    ['划痕', 'scratches'],
+    ['龟裂', 'cracked'],
+    ['裂缝', 'crack'],
+    ['裂纹', 'crack'],
+    ['污渍', 'stains'],
+    ['油污', 'oil stains'],
+    ['水渍', 'water stains'],
+    ['锈迹', 'rust'],
+    ['灰尘', 'dust'],
+    ['暗角', 'vignette'],
+    // 物体与动作（动作只做直译，本地提示词仍建议写正向内容）
+    ['垃圾桶', 'trash can'],
+    ['电线', 'power line'],
+    ['杆子', 'pole'],
+    ['瓶子', 'bottle'],
+    ['杯子', 'cup'],
+    ['汽车', 'car'],
+    ['人物', 'person'],
+    ['人', 'person'],
+    ['球', 'ball'],
+    ['文字', 'text'],
+    ['水印', 'watermark'],
+    ['标志', 'logo'],
+    ['物体', 'object'],
+    ['以及', 'and'],
+    ['和', 'and'],
+    ['与', 'and'],
+    ['及', 'and'],
+    ['并', 'and'],
+    ['带有', 'with'],
+    ['带', 'with'],
+    ['有', 'with'],
+    ['是', 'is'],
+    ['这里', 'here'],
+    ['这个', 'this'],
+    ['该', 'the'],
+    ['一些', 'some'],
+    ['一块', 'a piece of'],
+    ['补成', 'fill with'],
+    ['填充', 'fill with'],
+    ['替换为', 'replace with'],
+    ['换成', 'replace with'],
+    ['改成', 'change to'],
+    ['去掉', 'remove'],
+    ['移除', 'remove'],
+    ['去除', 'remove'],
+    ['删除', 'remove'],
+    ['保留', 'keep'],
+    ['保持', 'keep'],
+    ['不要', 'no'],
+    ['避免', 'avoid'],
+    ['添加', 'add'],
+    ['覆盖', 'cover'],
+    // 只占位、不输出的虚词
+    ['的', ''],
+    ['地', ''],
+    ['得', ''],
+    ['请', ''],
+    ['把', ''],
+    ['将', ''],
+    ['上', ''],
+    ['中', ''],
+    ['里', ''],
+    ['内', ''],
+    ['在', ''],
+]
+
+const GLOSSARY = new Map()
+let GLOSSARY_MAX = 1
+for (const pair of GLOSSARY_PAIRS) {
+    const zh = String(pair[0] || '').trim()
+    if (!zh) continue
+    if (!GLOSSARY.has(zh)) GLOSSARY.set(zh, String(pair[1] || ''))
+    GLOSSARY_MAX = Math.max(GLOSSARY_MAX, zh.length)
+}
+
+function countHan(v) {
+    const m = String(v || '').match(/[\u4e00-\u9fff]/g)
+    return m ? m.length : 0
+}
+
+function pushEn(list, v) {
+    const s = String(v || '').trim()
+    if (!s) return
+    if (list.length && list[list.length - 1].toLowerCase() === s.toLowerCase()) return
+    list.push(s)
+}
+
+// 词库翻译：返回 { ok, text, confident, coverage }。confident 表示所有汉字都识别到了。
+function glossaryTranslate(text) {
+    const s = String(text || '').replace(/[，。；：、！？（）【】「」《》〈〉…—]/g, ' ')
+    const out = []
+    let i = 0
+    let known = 0
+    let unknown = 0
+    while (i < s.length) {
+        let hit = null
+        const max = Math.min(GLOSSARY_MAX, s.length - i)
+        for (let len = max; len >= 1; len--) {
+            const word = s.slice(i, i + len)
+            if (GLOSSARY.has(word)) { hit = { word, en: GLOSSARY.get(word), len }; break }
+        }
+        if (hit) {
+            pushEn(out, hit.en)
+            known += countHan(hit.word)
+            i += hit.len
+            continue
+        }
+        const ch = s[i]
+        if (/[\u4e00-\u9fff]/.test(ch)) {
+            unknown++
+            i++
+            continue
+        }
+        if (/[A-Za-z0-9]/.test(ch)) {
+            let j = i + 1
+            while (j < s.length && /[A-Za-z0-9.'_-]/.test(s[j])) j++
+            pushEn(out, s.slice(i, j))
+            i = j
+            continue
+        }
+        i++
+    }
+    const total = known + unknown
+    return {
+        ok: out.length > 0,
+        text: out.join(' ').replace(/\s+/g, ' ').trim(),
+        confident: out.length > 0 && unknown === 0,
+        coverage: total ? known / total : 0,
+        total,
+    }
+}
+
+function htmlDecode(v) {
+    return String(v || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+}
+
+// MyMemory 免费网页翻译：无需 Key，匿名每天约 5000 字符；质量一般，仅供参照。
+async function translateWithMyMemory(text) {
+    const q = String(text || '').trim()
+    if (q.length > MYMEMORY_MAX_CHARS) {
+        throw new Error('提示词太长，MyMemory 免费接口最多支持 ' + MYMEMORY_MAX_CHARS + ' 字；请缩短或直接写英文')
+    }
+    const url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(q) + '&langpair=zh-CN%7Cen'
+    const res = await request(url, { timeout: 15000 })
+    const json = parseJson(res.body)
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw new Error('MyMemory 网页翻译失败（HTTP ' + res.statusCode + '）')
+    }
+    if (!json) throw new Error('MyMemory 网页翻译返回的数据无法解析')
+    if (json.quotaFinished) throw new Error('MyMemory 今天的免费额度已用完，可改用内置词库或百炼 AI')
+    const status = Number(json.responseStatus)
+    if (status && status !== 200) {
+        throw new Error(String(json.responseDetails || ('MyMemory 翻译失败（' + status + '）')))
+    }
+    const raw = json.responseData && json.responseData.translatedText
+    const out = cleanTranslateText(htmlDecode(raw))
+    if (!out) throw new Error('MyMemory 没有返回译文')
+    if (/MYMEMORY WARNING|USED ALL AVAILABLE FREE TRANSLATIONS|QUERY LENGTH LIMIT/i.test(out)) {
+        throw new Error('MyMemory 今天的免费额度已用完或文本过长，可改用内置词库或百炼 AI')
+    }
+    return out
+}
+
+function compatibleChatUrl(endpoint) {
+    const base = normalizeEndpoint(endpoint)
+    const host = base.replace(/\/+$/, '').replace(/\/api\/v1$/i, '')
+    return host + '/compatible-mode/v1/chat/completions'
+}
+
+function chatErrText(json, statusCode) {
+    const e = json && json.error
+    const msg = (e && (e.message || e.code)) || (json && (json.message || json.code)) || ''
+    if (msg) return String(msg)
+    if (statusCode === 401 || statusCode === 403) return 'API Key 无效或没有文本模型权限（HTTP ' + statusCode + '）'
+    if (statusCode === 404) return '文本模型不可用（HTTP 404），请检查服务地址是否为百炼 API Host'
+    return '翻译失败（HTTP ' + statusCode + '）'
+}
+
+// 清理模型 / 网页返回的文本：去掉引号 / 代码块 / 「英文提示词：」之类的前缀，压成一行
+function cleanTranslateText(v) {
+    let s = String(v || '').trim()
+    s = s.replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim()
+    s = s.replace(/^(english\s*prompt|prompt|translation|英文提示词|英文|翻译)\s*[:：]\s*/i, '')
+    s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    s = s.replace(/\s+/g, ' ').trim()
+    return s.slice(0, TRANSLATE_MAX_LEN)
+}
+
+async function translateWithAi(text) {
+    const raw = readRaw()
+    const apiKey = decryptKey(raw)
+    if (!apiKey) {
+        return {
+            ok: false,
+            code: 'no-key',
+            err: 'AI 翻译需要「AI 设置」里的百炼 API Key。也可以在翻译确认框里改用「内置词库 + MyMemory」（默认，无需 Key）',
+        }
+    }
+    const endpoint = normalizeEndpoint(raw.endpoint)
+    if (!/^https:\/\//i.test(endpoint) || /^https:\/\/bailian\.console\.aliyun\.com/i.test(endpoint)) {
+        return { ok: false, code: 'bad-endpoint', err: 'AI 服务地址无效，请在「AI 设置」中填写 API Host' }
+    }
+    const body = {
+        model: TRANSLATE_MODEL,
+        temperature: 0.2,
+        max_tokens: 220,
+        messages: [
+            { role: 'system', content: TRANSLATE_SYSTEM },
+            { role: 'user', content: text },
+        ],
+    }
+    try {
+        const res = await request(compatibleChatUrl(endpoint), {
+            method: 'POST',
+            timeout: 30000,
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + apiKey,
+            },
+            body: Buffer.from(JSON.stringify(body), 'utf8'),
+        })
+        const json = parseJson(res.body)
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            return { ok: false, code: 'http', err: chatErrText(json, res.statusCode) }
+        }
+        const choices = (json && Array.isArray(json.choices)) ? json.choices : []
+        const content = choices[0] && choices[0].message && choices[0].message.content
+        const out = cleanTranslateText(content)
+        if (!out) return { ok: false, code: 'empty-result', err: '翻译结果为空，请重试或直接手写英文' }
+        return { ok: true, text: out, source: 'ai', model: TRANSLATE_MODEL }
+    } catch (e) {
+        return { ok: false, code: 'net', err: (e && e.message) || String(e) }
+    }
+}
+
+async function Translate(msg) {
+    const text = String((msg && msg.text) || '').trim().slice(0, TRANSLATE_MAX_LEN)
+    if (!text) return { ok: false, code: 'empty', err: '请先填写提示词' }
+    const mode = TRANSLATE_MODES.includes(msg && msg.mode) ? msg.mode : 'auto'
+    if (mode === 'ai') return translateWithAi(text)
+
+    const g = glossaryTranslate(text)
+    if (mode === 'offline') {
+        if (!g.ok) {
+            return {
+                ok: false,
+                code: 'offline-miss',
+                err: '内置词库没有覆盖这段提示词；请改成常见背景描述，或把翻译方式改为「内置词库 + MyMemory」/「百炼 AI」',
+            }
+        }
+        return {
+            ok: true, text: g.text, source: g.confident ? 'glossary' : 'glossary-partial',
+            partial: !g.confident, mode,
+            note: g.confident ? '' : '内置词库只翻译了能识别的部分，请检查后再使用',
+        }
+    }
+
+    // auto：短句且词库能完整覆盖就直接用（离线、准确）；长句或生词再交给 MyMemory
+    if (g.ok && g.confident && g.total <= 40) {
+        return { ok: true, text: g.text, source: 'glossary', mode }
+    }
+    try {
+        const out = await translateWithMyMemory(text)
+        return { ok: true, text: out, source: 'mymemory', mode }
+    } catch (e) {
+        if (g.ok) {
+            return {
+                ok: true, text: g.text, source: 'glossary-partial',
+                partial: true, mode,
+                note: '网页翻译不可用（' + ((e && e.message) || e) + '），只翻译了词库能识别的部分，请检查',
+            }
+        }
+        return {
+            ok: false, code: 'net',
+            err: '内置词库没有覆盖，网页翻译也不可用：' + ((e && e.message) || e),
+        }
+    }
+}
+
+module.exports = {
+    GetConfig, SaveConfig, Run, Translate,
+    DEFAULT_ENDPOINT, DEFAULT_MODEL, DEFAULT_PROMPT,
+}
