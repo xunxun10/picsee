@@ -726,7 +726,7 @@ body.fullscreen #viewport { bottom: 0; }
     padding-right: 6px;
 }
 #inpaint-bar-hint { margin-right: 8px; }
-/* 笔刷模式切换：移除（红）/ 参考（蓝），选中态用对应颜色，提示当前涂的是什么 */
+/* 笔刷模式切换：移除（红）/ 参考（蓝）成组，选中态用对应颜色，提示当前涂的是什么 */
 .inpaint-modes {
     display: inline-block;
     margin-right: 8px;
@@ -743,12 +743,30 @@ body.fullscreen #viewport { bottom: 0; }
 #inpaint-mode-mask.active:hover { background: #ff3b30; }
 #inpaint-mode-source.active { background: #2f7bff; border-color: #2567d8; color: #fff; }
 #inpaint-mode-source.active:hover { background: #2f7bff; }
-/* 只清除蓝色参考区域的小按钮（与「清除全部」区分开） */
+/* 擦除 / 颜色范围等小按钮：与「移除 / 参考」成组按钮区分开，选中态沿用 #inpaint-bar .btn.on */
 #inpaint-bar .inpaint-mini {
     margin-left: 0;
     padding: 4px 6px;
     font-size: 12px;
 }
+/* 颜色范围取到的颜色：小色块，点击可重新取色；未取色时显示斜纹提示 */
+.inpaint-color-chip {
+    width: 22px;
+    height: 22px;
+    margin: 0 8px 0 4px;
+    padding: 0;
+    border: 1px solid #9a9a9a;
+    border-radius: 4px;
+    background-color: #fff;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.inpaint-color-chip.armed,
+.inpaint-color-chip:disabled {
+    background-image: repeating-linear-gradient(45deg, #d8d8d8 0 4px, #fff 4px 8px);
+}
+.inpaint-color-chip.armed { opacity: 0.7; }
+.inpaint-color-chip:disabled { cursor: default; }
 .inpaint-field {
     display: inline-block;
     margin-right: 8px;

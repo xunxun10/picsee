@@ -11,6 +11,7 @@ const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
 const { loadInpaintAddon } = require('./util/inpaint')
 const AiInpaint = require('./util/ai-inpaint')
+const InpaintPrefs = require('./util/inpaint-prefs')
 const Comfyui = require('./util/comfyui')
 
 const is_mac = process.platform === 'darwin'
@@ -740,7 +741,7 @@ async function HandleInvoke(msg) {
                 // 这里再校验一次尺寸与长度，避免异常输入导致越界或超大内存分配。
                 const addonInfo = loadInpaintAddon()
                 if (!addonInfo.addon) {
-                    return { ok: false, err: '创意填充插件未加载: ' + addonInfo.error }
+                    return { ok: false, err: '内容填充插件未加载: ' + addonInfo.error }
                 }
                 const width = Number(msg.width) | 0
                 const height = Number(msg.height) | 0
@@ -783,6 +784,12 @@ async function HandleInvoke(msg) {
                 return AiInpaint.GetConfig()
             case 'ai-inpaint-config-save':
                 return AiInpaint.SaveConfig(msg)
+            case 'inpaint-prefs-get':
+                // 内容填充的共享配置（提示词 / 整图上传 / 翻译方式）：
+                // 多开实例共用 userData 下的 inpaint-prefs.json，不受 localStorage 按实例隔离影响
+                return InpaintPrefs.Get()
+            case 'inpaint-prefs-save':
+                return InpaintPrefs.Save(msg)
             case 'ai-translate':
                 // 提示词翻译（中文 → 英文）：复用百炼 API Key 调文本模型，只发提示词、不发图片
                 return await AiInpaint.Translate(msg)

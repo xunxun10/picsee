@@ -2953,7 +2953,7 @@
         // 填充结果只是画面上的预览，还没写入文件；此时执行其它图片处理命令会处理原始图片，
         // 用户容易误以为结果已经包含在内，因此先提示保存或退出
         if (Inpaint.isActive() && ['changetype', 'compression', 'compressall', 'compresswx', 'compresswxall', 'saverot', 'makeicon'].includes(cmd)) {
-            info('请先保存或退出创意填充')
+            info('请先保存或退出内容填充')
             return
         }
         switch (cmd) {
@@ -2983,7 +2983,7 @@
             }
             case 'inpaint': {
                 // 内容识别填充只针对单张图片
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('创意填充仅支持相框模式 / 原图模式'); break }
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容填充仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 if (Draw.isActive()) Draw.reset()
                 if (Watermark.isActive()) Watermark.exit()

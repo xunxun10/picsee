@@ -78,7 +78,7 @@
         <path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6S2.5 12 2.5 12z" />
         <circle cx="12" cy="12" r="3" />
       </symbol>
-      <!-- 底部工具栏与状态栏共用的快捷入口图标：涂鸦标注（画笔）、添加水印（水滴）、创意填充（魔法棒） -->
+      <!-- 底部工具栏与状态栏共用的快捷入口图标：涂鸦标注（画笔）、添加水印（水滴）、内容填充（魔法棒） -->
       <symbol id="ico-annotate" viewBox="0 0 24 24">
         <path d="M4 20l.9-3.7L16.4 4.8a2.1 2.1 0 0 1 3 3L7.9 19.3 4 20z" />
         <path d="M14.6 6.6l2.9 2.9" />
@@ -131,14 +131,16 @@
       <label class="wm-field">颜色<input type="color" id="wm-color" value="#ffffff"></label>
       <button class="btn primary" id="wm-save" title="保存水印图片（Enter，按原图分辨率输出到 watermarked 文件夹）" aria-label="保存水印图片"><svg class="ico"><use href="#ico-save" /></svg></button>
     </div>
-    <!-- 内容识别填充操作条：移除 / 参考笔刷涂抹后应用；结果先预览在画面上，点保存才写入 inpainted 文件夹 -->
+    <!-- 内容填充操作条：移除 / 参考笔刷涂抹后应用，擦除开关可修掉画错的笔迹；结果先预览在画面上，点保存才写入 inpainted 文件夹 -->
     <div id="inpaint-bar" class="hidden">
-      <span id="inpaint-bar-hint" title="按住拖动操作条">创意填充</span>
+      <span id="inpaint-bar-hint" title="按住拖动操作条">内容填充</span>
       <span class="inpaint-modes" role="group" aria-label="笔刷模式">
         <button class="btn inpaint-mode active" id="inpaint-mode-mask" aria-pressed="true" title="涂抹要移除的区域（红色）">移除</button>
         <button class="btn inpaint-mode" id="inpaint-mode-source" aria-pressed="false" title="涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样">参考</button>
       </span>
-      <button class="btn inpaint-mini" id="inpaint-source-clear" title="清除蓝色参考区域，之后恢复自动从周围取样（可用回退恢复）">清参考</button>
+      <button class="btn inpaint-mini" id="inpaint-erase" aria-pressed="false" title="擦除（开关）：开启后涂抹只擦掉当前笔刷对应的笔迹——选「移除」擦红色，选「参考」擦蓝色；可随时切换笔刷，再点一次关闭（可用回退恢复）">擦除</button>
+      <button class="btn inpaint-mini" id="inpaint-color-range" aria-pressed="false" title="颜色范围：启用后在画面上点一下取色，取画笔圆圈内的实际颜色作为范围，之后只有落在这个范围内的像素才会被涂上；移除 / 参考笔刷都适用，再点一次关闭">颜色范围</button>
+      <button class="inpaint-color-chip hidden" id="inpaint-color-chip" title="当前颜色范围，点击可重新取色" aria-label="当前颜色范围，点击重新取色"></button>
       <label class="inpaint-field">笔刷<input type="number" id="inpaint-brush" min="4" max="300" step="2" value="40" title="笔刷直径（按屏幕像素计，Ctrl+滚轮快速调整）"></label>
       <label class="inpaint-field">质量
         <select id="inpaint-quality" title="快速适合小瑕疵；标准适合大多数场景；高质量更慢">
@@ -150,15 +152,15 @@
       <button class="btn" id="inpaint-ai" aria-pressed="false" title="AI 填充：已关闭，点击启用（需先在「AI 设置」填写 API Key，按张计费）" aria-label="AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
       <button class="btn" id="inpaint-ai-local" aria-pressed="false" title="本地 AI 填充（ComfyUI + Flux Fill / SD Inpainting）：已关闭，点击启用" aria-label="本地 AI 填充：已关闭"><svg class="ico"><use href="#ico-local-ai" /></svg></button>
       <span id="inpaint-status">涂抹要移除的区域</span>
-      <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
+      <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考 / 擦除笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
-      <button class="btn primary" id="inpaint-apply" title="应用创意填充（Enter）">应用</button>
+      <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
       <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="inpaint-exit" title="退出（丢弃遮罩与结果，原图不变）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
       <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
       <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
         <label for="inpaint-ai-prompt">AI 提示词</label>
-        <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词会保存在本机；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
+        <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词保存在应用数据目录，多开实例共用；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
         <button class="btn inpaint-mini" id="inpaint-ai-reset" title="恢复默认提示词">默认</button>
         <button class="btn inpaint-mini" id="inpaint-ai-translate" title="把提示词翻译成英文（Flux 对英文更敏感），翻译后可对照确认再应用">EN</button>
         <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
@@ -212,7 +214,7 @@
     <span class="tb-sep"></span>
     <div class="tb-btn" data-act="drawline" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg><span>涂鸦</span></div>
     <div class="tb-btn" data-act="watermark" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg><span>水印</span></div>
-    <div class="tb-btn" data-act="inpaint" title="创意填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg><span>填充</span></div>
+    <div class="tb-btn" data-act="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg><span>填充</span></div>
   </div>
 
   <!-- 状态栏 -->
@@ -220,7 +222,7 @@
     <span id="st-mode" class="st-item">相框模式</span>
     <span class="st-act st-act-first" data-act="drawline" role="button" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg></span>
     <span class="st-act" data-act="watermark" role="button" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg></span>
-    <span class="st-act" data-act="inpaint" role="button" title="创意填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg></span>
+    <span class="st-act" data-act="inpaint" role="button" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg></span>
     <span id="st-info" class="st-item stretch"></span>
     <span id="st-exif" class="st-item stretch"></span>
     <span id="st-times" class="st-item"></span>
@@ -244,7 +246,7 @@
     <div class="cm-sep"></div>
     <div class="cm-item" data-cmd="drawline">涂鸦标注</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
-    <div class="cm-item" data-cmd="inpaint">创意填充</div>
+    <div class="cm-item" data-cmd="inpaint">内容填充</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -418,7 +420,7 @@
       <div class="modal-title">AI 填充设置</div>
       <div class="modal-body ai-body">
         <p class="ai-tip">使用阿里云百炼「通义万相 2.1」局部重绘（wanx2.1-imageedit）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按张后付费约 0.14 元/张，新用户通常有 500 张免费额度。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
-        <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在本机，点「默认」恢复。</p>
+        <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在应用数据目录（多开实例共用），点「默认」恢复。</p>
         <label class="ai-row">百炼 API Host（通常以 /api/v1 结尾）
           <input type="text" id="ai-endpoint" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/api/v1">
         </label>
@@ -488,7 +490,7 @@
           <li>注册 / 登录阿里云，完成实名认证。</li>
           <li>进入「大模型服务平台百炼」，地域选「华北2（北京）」，开通服务。</li>
           <li>在 <a href="#" id="ai-help-key-link">百炼 API-KEY 页面</a> 创建 Key，复制以 <code>sk-</code> 开头的完整字符串。</li>
-          <li>回到本软件：右键「创意填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
+          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
         </ol>
         <p class="ai-help-sec">2. 收费情况</p>
         <ul>
@@ -497,7 +499,7 @@
         </ul>
         <p class="ai-help-sec">3. 效果与注意事项</p>
         <ul>
-          <li>每次进入创意填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留。</li>
+          <li>每次进入内容填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留（提示词 / 整图上传 / 翻译方式存在应用数据目录，多开实例共用；API Key 与模型存在 <code>ai-inpaint.json</code>）。</li>
           <li>启用后 AI 按钮高亮，操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「默认」可恢复，留空也使用默认语句。</li>
           <li>默认只传遮罩附近的 ROI（外扩约 1 倍边长、最多 512px，长边压到 2048px 内）；背景复杂时可在设置勾选「上传整张图片」，但更慢且会完整上传原图。</li>
           <li>上传前会先用本机 PatchMatch 粗填红色遮罩，避免模型参考残留物体；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。云端 AI 模式下应用成功后，操作条第二行会出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图（保留透明通道），并叠加红色遮罩检查贴回范围，用来判断阴影是返回图本身带的，还是遮罩没有覆盖到物体投影。</li>
@@ -722,8 +724,8 @@
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
           <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的水滴图标（也可用底部工具栏的「水印」）进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，可按住标题（或空白处）拖动到任意位置，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
-          <p><b>创意填充</b>：右键「创意填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可按住标题（或空白处）拖动到任意位置；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「清参考」可提前清除蓝色区域并恢复自动取样（可用「回退」恢复），「回退」按落笔顺序撤销两种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
-          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在本机，点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。云端 AI 模式下应用成功后第二行出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图并叠加红色遮罩：软件只把遮罩内像素贴回（边缘 1.5px 羽化），遮罩外保留原图，返回图的透明像素也保留原图，所以阴影若在遮罩外，需要把投影一起涂进红色区域。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
+          <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可按住标题（或空白处）拖动到任意位置；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「颜色范围」按钮可让笔刷只涂指定颜色：点击启用后在画面上点一下取色，取色直接读取画笔圆圈内的像素，用这批颜色的实际区间作为范围（不再靠固定容差猜），之后只有落在这个范围内的像素才会被涂上（移除 / 参考 / AI 模式的红色遮罩都适用），右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭；「擦除」是叠加在笔刷上的开关：开启后涂抹只擦掉当前笔刷对应的笔迹（选「移除」擦红色异常区域，选「参考」擦蓝色参考区域），切换笔刷不会关掉它，按落笔顺序生效，「回退」按落笔顺序撤销三种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
+          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在应用数据目录（多开实例共用），点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。云端 AI 模式下应用成功后第二行出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图并叠加红色遮罩：软件只把遮罩内像素贴回（边缘 1.5px 羽化），遮罩外保留原图，返回图的透明像素也保留原图，所以阴影若在遮罩外，需要把投影一起涂进红色区域。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
           <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词默认只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。本地提示词要写「正向提示词」：直接描述这里应该是什么，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>；不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，Flux 容易生成人物、图案或色块，应用前会检查并提示修改。中英文都能填，但 Flux 对英文更敏感；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译结果会弹窗对照确认，可先修改英文再应用。生成时显示采样步数进度（如 4/12 步），外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。遮罩会自动向外扩展一圈，把物体边缘的描边和阴影一起重画，ComfyUI 支持时还会启用 Differential Diffusion 减少接缝。本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
@@ -790,7 +792,7 @@
 
   <script src="util/constants.js"></script>
   <script src="util/jpeg-encode.js"></script>
-  <!-- render/ 下为独立的功能模块：图标生成、操作条拖动、涂鸦标注、添加水印、创意填充，均只通过全局对象与 renderer.js 交互 -->
+  <!-- render/ 下为独立的功能模块：图标生成、操作条拖动、涂鸦标注、添加水印、内容填充，均只通过全局对象与 renderer.js 交互 -->
   <script src="render/icon-gen.js"></script>
   <script src="render/bar-drag.js"></script>
   <script src="render/draw.js"></script>

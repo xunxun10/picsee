@@ -1,7 +1,9 @@
-// 创意填充模块（浏览器端，独立于 renderer.js）
+// 内容填充模块（浏览器端，独立于 renderer.js）
 //
-// 交互：右键「创意填充」进入，直接用笔刷在画面上涂抹要移除的区域（红色半透明），
+// 交互：右键「内容填充」进入，直接用笔刷在画面上涂抹要移除的区域（红色半透明），
 // 顶部操作条可切换「移除 / 参考」笔刷：参考区域用蓝色涂抹，涂了以后原生只从蓝色区域找纹理；
+// 「擦除」是叠加在两个笔刷上的开关：开启后涂抹只擦掉当前笔刷对应的笔迹（移除擦红、参考擦蓝）；
+// 勾选「颜色范围」后只涂抹取色范围内（画笔圆圈里出现的颜色）的像素，移除 / 参考都适用；
 // 选择笔刷大小 / 质量后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
 // （默认阿里云百炼通义万相 2.1，主进程负责请求与下载），再把结果按遮罩贴回 ROI。
@@ -9,8 +11,9 @@
 // 再点「保存」才会按原图分辨率写入原图目录的 inpainted 子文件夹。退出时原图不受影响。
 //
 // 坐标与几何：
-//   - 两种笔迹保存在**原图自然方向**的同一张离屏 canvas（不随视图旋转），尺寸 = 全尺寸图片像素；
-//     用纯红 / 纯蓝区分，应用时按颜色拆成孔洞遮罩与参考遮罩，避免大图额外占一份 RGBA 内存
+//   - 三种笔迹保存在**原图自然方向**的同一张离屏 canvas（不随视图旋转），尺寸 = 全尺寸图片像素；
+//     用纯红 / 纯蓝区分，应用时按颜色拆成孔洞遮罩与参考遮罩，避免大图额外占一份 RGBA 内存；
+//     擦除笔迹不写颜色，重建时按目标颜色逐像素下调 alpha
 //     屏幕坐标通过宿主注入的 normFromClient（含 90° 旋转换算）换算成归一化坐标后再乘原图尺寸，
 //     因此缩放 / 平移 / 旋转都不会让遮罩错位
 //   - 覆盖层 #inpaint-canvas 与视口等大，用与 #img-single 相同的中心 + 旋转把遮罩缩放贴上去
@@ -31,6 +34,12 @@
     'use strict'
 
     const CFG_KEY = 'picsee.inpaint-cfg'
+    // 共享配置存主进程的 <userData>/inpaint-prefs.json：多开时每个实例的 localStorage
+    // 是隔离的，只有 userData 下的配置文件才能共用。localStorage 仍作为不可用时的回退。
+    const SHARED_PREF_SAVE_DELAY = 350
+    let sharedPrefTimer = null
+    let sharedPrefPending = null
+    let sharedPrefSerialized = ''
     const BRUSH_MIN = 4, BRUSH_MAX = 300, BRUSH_DEF = 40
     // Ctrl+滚轮每档按当前笔刷直径的比例增减（至少 1px），小笔刷微调、大笔刷快速跳档
     const BRUSH_WHEEL_RATIO = 0.1
@@ -39,6 +48,14 @@
     // 红色 = 要移除的区域（孔洞），蓝色 = 取样参考区域（仅从这里找纹理）
     const MASK_COLOR = '#ff3b30'
     const SOURCE_COLOR = '#2f7bff'
+    // 颜色范围：取画笔圆圈内实际出现的颜色作为范围，不再靠固定容差去猜。
+    // 逐通道取像素的最小 / 最大值，再各留一点余量容忍 JPEG 噪点与抗锯齿边缘。
+    const COLOR_RANGE_PAD = 8
+    // 取色时最多读取画笔圆圈内的 512×512 区域（极端放大时画笔在原图上很大）
+    const COLOR_RANGE_MAX_RADIUS = 256
+    // 笔迹内最近点距（按笔刷直径的比例）：过滤高频重复点，降低大笔刷的绘制开销
+    const STROKE_MIN_STEP_RATIO = 0.02
+    const STROKE_MIN_STEP_PX = 0.35
     // 画笔圈：深色外圈 + 白色内圈叠画，在明暗背景上都看得清（与编码质量无关）
     const CURSOR_RING_DARK = 'rgba(0, 0, 0, 0.85)'
     const CURSOR_RING_LIGHT = 'rgba(255, 255, 255, 0.95)'
@@ -84,20 +101,29 @@
     let file = ''
     let fullImage = null         // 全尺寸源图（HTMLImageElement）
     let maskW = 0, maskH = 0
-    // 同一张全尺寸画布存两种笔迹：纯红 = 移除，纯蓝 = 参考。
+    // 同一张全尺寸画布存三种笔迹：纯红 = 移除，纯蓝 = 参考，擦除不写颜色。
     // 单画布而非两张，避免 4000 万像素图多占一份 RGBA 内存；应用时按颜色拆成两个掩码。
+    // 擦除笔迹按落笔顺序在重建时用 destination-out 擦掉遮罩，不写进画布颜色。
     let maskCanvas = null
     let maskBox = null           // 移除笔迹的外接框（原图像素），用于裁剪 ROI
     let sourceBox = null         // 参考笔迹的外接框，ROI 需要把它也包含进来
     let maskStrokes = []         // { points, width, kind: 'mask', seq }，坐标为原图像素
     let sourceStrokes = []       // { points, width, kind: 'source', seq }
+    let eraseStrokes = []        // { points, width, kind: 'erase', target: 'mask'|'source', seq }
     let curStroke = null
-    let strokeSeq = 0            // 两种笔迹共用的绘制顺序，撤销时按最后落笔回退
+    let strokeSeq = 0            // 三种笔迹共用的绘制顺序，撤销时按最后落笔回退
+    let strokePointer = null     // 当前笔迹对应的指针 id，多指 / 多笔时不会互相打断
     let brushMode = 'mask'       // 当前笔刷：mask = 移除（红），source = 参考（蓝）
-    // 最近一次「清参考」的快照（{ strokes, seq }），让这个批量清除动作也能回退恢复
-    let clearedSource = null
+    // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹只擦掉当前笔刷对应的笔迹
+    let eraseOn = false
+    // 颜色范围：复用同一套笔迹结构，只在落笔时按原图颜色逐像素裁剪（移除 / 参考都适用）
+    let colorRangeOn = false
+    let colorRangeArmed = false  // 已启用但还没取色：下一次点击画面只取色，不涂抹
+    let colorRange = null        // { r, g, b, loR..hiB }，每次重新取色生成新对象，旧笔迹保留自己的范围
+    let strokeScratch = null     // 颜色范围笔迹的形状临时画布（按需扩容，避免反复创建）
+    let sourceScratch = null     // 颜色范围取色 / 比对的可见画面临时画布
     // 已应用的填充结果：{ canvas, x, y, w, h, maskStrokes }，按应用顺序叠加。
-    // 应用后移除笔迹立即清空，继续涂抹时这些结果保持显示，并参与下一轮 ROI 的纹理来源。
+    // 应用后笔迹立即清空，继续涂抹时这些结果保持显示，并参与下一轮 ROI 的纹理来源。
     let resultPatches = []
     let cursor = null            // 画笔圈位置（覆盖层本地坐标）
     let framePending = false
@@ -114,7 +140,9 @@
     let saveEl = null
     let modeMaskEl = null
     let modeSourceEl = null
-    let sourceClearEl = null
+    let eraseEl = null
+    let colorRangeEl = null
+    let colorChipEl = null
     let aiEl = null
     let aiSetEl = null
     let aiDlg = null
@@ -155,7 +183,7 @@
     let aiProgressSteps = 0
     let aiCfg = null             // 主进程返回的 AI 配置（不含完整 Key）
     let aiCfgLoaded = false      // 是否已读过配置（避免初始默认语句覆盖配置里的提示词）
-    let aiPromptStored = { cloud: false, local: false } // localStorage 里是否已有对应引擎的提示词
+    let aiPromptStored = { cloud: false, local: false } // 共享配置 / localStorage 里是否已有对应引擎的提示词
     let aiPromptValues = { cloud: '', local: '' }
     let aiPromptEngine = 'cloud' // 提示词输入框当前对应哪个引擎
     let aiReady = false          // 是否已保存 API Key
@@ -292,6 +320,118 @@
                 translateMode: aiTranslateMode,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
+        // AI 提示词 / 整图上传 / 翻译方式同步到共享配置（防抖，避免每敲一个字都写文件）
+        queueSharedPrefsSave()
+    }
+    // 共享配置：只包含需要跨实例一致的 AI 相关项；笔刷大小、质量等仍按实例保存在 localStorage
+    function sharedPrefsPayload() {
+        capturePromptInput()
+        return {
+            aiPrompts: { cloud: aiPromptValues.cloud, local: aiPromptValues.local },
+            aiFull: !!(aiFullEl && aiFullEl.checked),
+            translateMode: aiTranslateMode,
+        }
+    }
+    // 把共享配置应用到当前界面；返回是否有变化
+    function applySharedPrefs(p) {
+        if (!p) return false
+        let changed = false
+        const aps = p.aiPrompts && typeof p.aiPrompts === 'object' ? p.aiPrompts : null
+        if (aps) {
+            for (const key of ['cloud', 'local']) {
+                if (typeof aps[key] !== 'string') continue
+                let v = aps[key]
+                let stored = true
+                if (key === 'local' && LEGACY_LOCAL_PROMPTS.includes(v.trim())) {
+                    // 与 loadCfg 一致：旧默认提示词会生成人物/图案，清空后引导用户填写背景
+                    v = ''
+                    stored = false
+                }
+                if (aiPromptValues[key] !== v) {
+                    aiPromptValues[key] = v
+                    changed = true
+                }
+                aiPromptStored[key] = stored
+            }
+        }
+        if (typeof p.aiFull === 'boolean' && aiFullEl && aiFullEl.checked !== p.aiFull) {
+            aiFullEl.checked = p.aiFull
+            changed = true
+        }
+        if (['auto', 'offline', 'ai'].includes(p.translateMode) && aiTranslateMode !== p.translateMode) {
+            aiTranslateMode = p.translateMode
+            changed = true
+        }
+        if (changed) {
+            syncTranslateModeSelects()
+            updateTranslateButtonHint()
+            updatePromptHint()
+            updatePromptRow()
+            if (aiPromptEl) aiPromptEl.value = aiPromptValues[aiPromptEngine] || defaultAiPrompt(aiPromptEngine)
+        }
+        return changed
+    }
+    function saveSharedPrefsNow(data) {
+        if (!hook || !hook.invoke) return
+        const serialized = JSON.stringify(data)
+        if (serialized === sharedPrefSerialized) return
+        let p
+        try { p = hook.invoke({ type: 'inpaint-prefs-save', prefs: data }) } catch (e) { return }
+        if (!p || typeof p.then !== 'function') return
+        p.then((r) => {
+            if (!r || !r.ok) return
+            sharedPrefSerialized = serialized
+            // 不回写界面：保存是异步的，回写可能把用户刚输入的新内容覆盖成上一版
+        }).catch(() => { /* 主进程不可用：保留 localStorage 回退 */ })
+    }
+    function queueSharedPrefsSave() {
+        if (!hook || !hook.invoke) return
+        const data = sharedPrefsPayload()
+        if (JSON.stringify(data) === sharedPrefSerialized) return
+        sharedPrefPending = data
+        if (sharedPrefTimer) clearTimeout(sharedPrefTimer)
+        sharedPrefTimer = setTimeout(() => {
+            sharedPrefTimer = null
+            const pending = sharedPrefPending
+            sharedPrefPending = null
+            if (pending) saveSharedPrefsNow(pending)
+        }, SHARED_PREF_SAVE_DELAY)
+    }
+    function flushSharedPrefs() {
+        if (!sharedPrefTimer) return
+        clearTimeout(sharedPrefTimer)
+        sharedPrefTimer = null
+        const pending = sharedPrefPending
+        sharedPrefPending = null
+        if (pending) saveSharedPrefsNow(pending)
+    }
+    // 读共享配置：升级后首次没有文件时，把当前值（localStorage / 主进程旧提示词）迁移过去
+    function loadSharedPrefs() {
+        if (!hook || !hook.invoke) return Promise.resolve(false)
+        // 本实例还有没落盘的修改时以本地为准，避免读回旧文件把刚输入的内容覆盖
+        if (sharedPrefTimer) {
+            flushSharedPrefs()
+            return Promise.resolve(false)
+        }
+        return hook.invoke({ type: 'inpaint-prefs-get' }).then((r) => {
+            if (!r || !r.ok) return false
+            if (!r.saved) {
+                saveSharedPrefsNow({
+                    aiPrompts: { cloud: aiPromptValues.cloud, local: aiPromptValues.local },
+                    aiFull: !!(aiFullEl && aiFullEl.checked),
+                    translateMode: aiTranslateMode,
+                })
+                return false
+            }
+            const changed = applySharedPrefs(r)
+            // 以共享文件为准，避免保存回读时把界面上的默认提示词又写回去
+            sharedPrefSerialized = JSON.stringify({
+                aiPrompts: { cloud: aiPromptValues.cloud, local: aiPromptValues.local },
+                aiFull: !!(aiFullEl && aiFullEl.checked),
+                translateMode: aiTranslateMode,
+            })
+            return changed
+        }).catch(() => false)
     }
     function loadCfg() {
         try {
@@ -689,7 +829,7 @@
             }
         }
         aiCfgLoaded = true
-        // 升级兼容：localStorage 里还没有云端提示词时，用主进程配置里的旧提示词作为初始值
+        // 升级兼容：共享配置和 localStorage 里都还没有云端提示词时，用主进程配置里的旧提示词作为初始值
         if (!aiPromptStored.cloud && !aiPromptValues.cloud.trim() && aiCfg && aiCfg.prompt) {
             aiPromptValues.cloud = aiCfg.prompt
             if (aiPromptEngine === 'cloud' && aiPromptEl) aiPromptEl.value = aiCfg.prompt
@@ -700,6 +840,14 @@
     }
     function updateAiStatus() {
         if (!active || busy) return
+        if (colorRangeOn && colorRangeArmed) {
+            setStatus('点击画面取色（颜色范围）')
+            return
+        }
+        if (eraseOn) {
+            setStatus(brushMode === 'source' ? '擦除参考笔迹（蓝色）' : '擦除移除笔迹（红色）')
+            return
+        }
         if (localAiOn()) {
             if (localDirMissing()) setStatus('本地 AI：请先在「本地 AI 设置」选择 ComfyUI 目录')
             else if (localStatus.starting) setStatus('本地 AI：正在启动 ComfyUI…')
@@ -707,6 +855,8 @@
             else setStatus('本地 AI 未运行，点电源按钮启动')
         } else if (aiOn()) {
             setStatus(aiReady ? 'AI 填充：涂抹后点应用' : 'AI 填充：请先在「AI 设置」填写 API Key')
+        } else if (colorRangeOn) {
+            setStatus(brushMode === 'source' ? '涂抹相近颜色（参考）' : '涂抹相近颜色（移除）')
         } else {
             setStatus(brushMode === 'source' ? '涂抹参考区域（仅从这里取样）' : '涂抹要移除的区域')
         }
@@ -1668,7 +1818,9 @@
 
     // ===== 遮罩绘制 =====
     function maskCtx() {
-        return maskCanvas ? maskCanvas.getContext('2d') : null
+        // 颜色范围需要对遮罩按小块 getImageData / putImageData，声明 willReadFrequently
+        // 让 Chromium 保留 CPU 副本，避免每段笔迹都触发一次 GPU 回读
+        return maskCanvas ? maskCanvas.getContext('2d', { willReadFrequently: true }) : null
     }
     function resetMaskCanvas() {
         if (!maskCanvas) return
@@ -1689,9 +1841,12 @@
         if (y1 > box.y1) box.y1 = y1
         return box
     }
+    function strokeComposite(kind) {
+        return kind === 'source' ? 'destination-over' : 'source-over'
+    }
     function paintDot(ctx, p, width, kind) {
         // 参考笔迹画在已有内容“下面”：红色移除区域永远优先，重叠处不会被蓝色覆盖
-        ctx.globalCompositeOperation = kind === 'source' ? 'destination-over' : 'source-over'
+        ctx.globalCompositeOperation = strokeComposite(kind)
         ctx.fillStyle = strokeColor(kind)
         ctx.beginPath()
         ctx.arc(p.x, p.y, Math.max(width / 2, 0.5), 0, Math.PI * 2)
@@ -1699,7 +1854,7 @@
         ctx.globalCompositeOperation = 'source-over'
     }
     function paintSegment(ctx, a, b, width, kind) {
-        ctx.globalCompositeOperation = kind === 'source' ? 'destination-over' : 'source-over'
+        ctx.globalCompositeOperation = strokeComposite(kind)
         ctx.strokeStyle = strokeColor(kind)
         ctx.lineWidth = width
         ctx.lineCap = 'round'
@@ -1713,11 +1868,156 @@
     function strokeColor(kind) {
         return kind === 'source' ? SOURCE_COLOR : MASK_COLOR
     }
-    // 重画顺序：先参考（蓝）后移除（红），重叠处红色优先；
-    // 参考笔迹本身按落笔顺序，撤销 / 清除后能稳定复现
+    // 可见画面 = 原图 + 已应用的填充结果。取色与颜色比对都用它，
+    // 与应用时交给原生 / AI 的取样来源保持一致（看到什么颜色就按什么颜色算）。
+    function drawVisibleRegion(ctx, x0, y0, w, h) {
+        if (!fullImage) return
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(fullImage, x0, y0, w, h, 0, 0, w, h)
+        for (const p of resultPatches) {
+            const ix0 = Math.max(x0, p.x), iy0 = Math.max(y0, p.y)
+            const ix1 = Math.min(x0 + w, p.x + p.w), iy1 = Math.min(y0 + h, p.y + p.h)
+            if (ix1 <= ix0 || iy1 <= iy0) continue
+            ctx.drawImage(p.canvas,
+                ix0 - p.x, iy0 - p.y, ix1 - ix0, iy1 - iy0,
+                ix0 - x0, iy0 - y0, ix1 - ix0, iy1 - iy0)
+        }
+    }
+    function scratchCanvas(which, w, h) {
+        let c = which === 'stroke' ? strokeScratch : sourceScratch
+        if (!c) {
+            c = document.createElement('canvas')
+            if (which === 'stroke') strokeScratch = c
+            else sourceScratch = c
+        }
+        // 改尺寸会顺带清空；尺寸没变时由调用方 clearRect
+        if (c.width !== w || c.height !== h) {
+            c.width = w
+            c.height = h
+        }
+        return c
+    }
+    function colorMatches(data, i, range) {
+        const r = data[i], g = data[i + 1], b = data[i + 2]
+        return r >= range.loR && r <= range.hiR &&
+            g >= range.loG && g <= range.hiG &&
+            b >= range.loB && b <= range.hiB
+    }
+    // 颜色范围落笔：先在临时画布上画出笔迹形状，再按原图颜色逐像素裁剪后写回遮罩。
+    // a === b 时画圆点，否则画一段圆头线段；kind 仍遵守「红色优先」的合成规则。
+    function paintRanged(a, b, width, kind, range) {
+        if (!fullImage || !maskCanvas || !range) return
+        const ctx = maskCtx()
+        if (!ctx) return
+        const r = width / 2 + 1
+        const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - r))
+        const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - r))
+        const x1 = Math.min(maskW, Math.ceil(Math.max(a.x, b.x) + r))
+        const y1 = Math.min(maskH, Math.ceil(Math.max(a.y, b.y) + r))
+        const w = x1 - x0, h = y1 - y0
+        if (w <= 0 || h <= 0) return
+
+        // 1) 笔迹形状（只关心 alpha）
+        const shape = scratchCanvas('stroke', w, h)
+        const sctx = shape.getContext('2d', { willReadFrequently: true })
+        sctx.setTransform(1, 0, 0, 1, 0, 0)
+        sctx.clearRect(0, 0, w, h)
+        sctx.translate(-x0, -y0)
+        if (a === b) paintDot(sctx, a, width, kind)
+        else paintSegment(sctx, a, b, width, kind)
+        sctx.setTransform(1, 0, 0, 1, 0, 0)
+        const shapeData = sctx.getImageData(0, 0, w, h).data
+
+        // 2) 这块区域当前显示的颜色
+        const src = scratchCanvas('source', w, h)
+        const srcCtx = src.getContext('2d', { willReadFrequently: true })
+        srcCtx.setTransform(1, 0, 0, 1, 0, 0)
+        drawVisibleRegion(srcCtx, x0, y0, w, h)
+        const srcData = srcCtx.getImageData(0, 0, w, h).data
+
+        // 3) 与遮罩现有内容合成：移除（红）覆盖参考（蓝），参考不覆盖任何已有笔迹
+        const out = ctx.getImageData(x0, y0, w, h)
+        const data = out.data
+        const sr = kind === 'source' ? 47 : 255
+        const sg = kind === 'source' ? 123 : 59
+        const sb = kind === 'source' ? 255 : 48
+        for (let i = 0; i < data.length; i += 4) {
+            if (shapeData[i + 3] === 0) continue
+            if (srcData[i + 3] < 8) continue          // 透明像素不涂
+            if (!colorMatches(srcData, i, range)) continue
+            if (kind === 'source' && data[i + 3] !== 0) continue
+            data[i] = sr
+            data[i + 1] = sg
+            data[i + 2] = sb
+            data[i + 3] = kind === 'source'
+                ? shapeData[i + 3]
+                : Math.max(data[i + 3], shapeData[i + 3])
+        }
+        ctx.putImageData(out, x0, y0)
+    }
+    // 擦除：只擦掉当前笔刷对应颜色的笔迹（target = 'mask' 擦红，'source' 擦蓝）。
+    // 用笔迹形状的 alpha 逐像素下调目标颜色的不透明度，另一种颜色的笔迹完全不受影响。
+    function eraseRanged(a, b, width, target) {
+        if (!maskCanvas) return
+        const ctx = maskCtx()
+        if (!ctx) return
+        const r = width / 2 + 1
+        const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - r))
+        const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - r))
+        const x1 = Math.min(maskW, Math.ceil(Math.max(a.x, b.x) + r))
+        const y1 = Math.min(maskH, Math.ceil(Math.max(a.y, b.y) + r))
+        const w = x1 - x0, h = y1 - y0
+        if (w <= 0 || h <= 0) return
+
+        // 1) 笔迹形状（只关心 alpha）
+        const shape = scratchCanvas('stroke', w, h)
+        const sctx = shape.getContext('2d', { willReadFrequently: true })
+        sctx.setTransform(1, 0, 0, 1, 0, 0)
+        sctx.globalCompositeOperation = 'source-over'
+        sctx.clearRect(0, 0, w, h)
+        sctx.fillStyle = '#fff'
+        sctx.strokeStyle = '#fff'
+        sctx.lineWidth = width
+        sctx.lineCap = 'round'
+        sctx.lineJoin = 'round'
+        sctx.beginPath()
+        if (a === b) {
+            sctx.arc(a.x - x0, a.y - y0, Math.max(width / 2, 0.5), 0, Math.PI * 2)
+            sctx.fill()
+        } else {
+            sctx.moveTo(a.x - x0, a.y - y0)
+            sctx.lineTo(b.x - x0, b.y - y0)
+            sctx.stroke()
+        }
+        const shapeData = sctx.getImageData(0, 0, w, h).data
+
+        // 2) 只下调目标颜色的 alpha，另一种笔迹保持原样
+        const out = ctx.getImageData(x0, y0, w, h)
+        const data = out.data
+        for (let i = 0; i < data.length; i += 4) {
+            const sa = shapeData[i + 3]
+            if (!sa || data[i + 3] === 0) continue
+            const isMask = data[i] >= data[i + 2]
+            if (target === 'mask' ? !isMask : isMask) continue
+            data[i + 3] = Math.round(data[i + 3] * (1 - sa / 255))
+        }
+        ctx.putImageData(out, x0, y0)
+    }
+    function paintStrokeDot(st, p) {
+        if (st.kind === 'erase') eraseRanged(p, p, st.width, st.target)
+        else if (st.range) paintRanged(p, p, st.width, st.kind, st.range)
+        else paintDot(maskCtx(), p, st.width, st.kind)
+    }
+    function paintStrokeSegment(st, a, b) {
+        if (st.kind === 'erase') eraseRanged(a, b, st.width, st.target)
+        else if (st.range) paintRanged(a, b, st.width, st.kind, st.range)
+        else paintSegment(maskCtx(), a, b, st.width, st.kind)
+    }
+    // 重画顺序：严格按落笔顺序重放三种笔迹。参考（蓝）用 destination-over 画在红色下面，
+    // 因此红色始终优先；擦除按落笔顺序、只擦掉自己对应的那种颜色。
     function allStrokes() {
         const bySeq = (a, b) => a.seq - b.seq
-        return sourceStrokes.slice().sort(bySeq).concat(maskStrokes.slice().sort(bySeq))
+        return maskStrokes.concat(sourceStrokes, eraseStrokes).sort(bySeq)
     }
     // 撤销 / 清除后按笔迹全量重建，避免依赖增量绘制的中间状态
     function rebuildMask() {
@@ -1728,16 +2028,22 @@
         sourceBox = null
         for (const st of allStrokes()) {
             if (!st.points.length) continue
-            let box = st.kind === 'source' ? sourceBox : maskBox
-            for (const p of st.points) box = expandBox(box, p, st.width)
-            if (st.kind === 'source') sourceBox = box
-            else maskBox = box
+            if (st.kind !== 'erase') {
+                // 擦除笔迹不扩大 ROI：它只会让遮罩变小
+                let box = st.kind === 'source' ? sourceBox : maskBox
+                for (const p of st.points) box = expandBox(box, p, st.width)
+                if (st.kind === 'source') sourceBox = box
+                else maskBox = box
+            }
             if (st.points.length === 1) {
-                paintDot(ctx, st.points[0], st.width, st.kind)
+                paintStrokeDot(st, st.points[0])
                 continue
             }
             for (let i = 1; i < st.points.length; i++) {
-                paintSegment(ctx, st.points[i - 1], st.points[i], st.width, st.kind)
+                const a = st.points[i - 1], b = st.points[i]
+                // 中途离开过图片：这里是一段新笔迹的起点，不能和上一个点连成直线
+                if (b.gap) paintStrokeDot(st, b)
+                else paintStrokeSegment(st, a, b)
             }
         }
     }
@@ -1779,7 +2085,7 @@
             }
         }
         // 新涂抹的笔迹（红 = 移除，蓝 = 参考）叠在已填充结果之上；应用后移除笔迹会清空
-        if (maskCanvas && (maskStrokes.length || sourceStrokes.length)) {
+        if (maskCanvas && (maskStrokes.length || sourceStrokes.length || eraseStrokes.length)) {
             ctx.globalAlpha = 0.42
             ctx.drawImage(maskCanvas, -dw / 2, -dh / 2, dw, dh)
             ctx.globalAlpha = 1
@@ -1795,7 +2101,13 @@
             ctx.strokeStyle = CURSOR_RING_DARK
             ctx.lineWidth = 3
             ctx.stroke()
-            ctx.strokeStyle = CURSOR_RING_LIGHT
+            // 启用颜色范围后内圈用取到的颜色，随时能看出当前按什么颜色涂抹；
+            // 擦除模式下内圈显示将被擦掉的颜色（红 = 移除，蓝 = 参考）
+            ctx.strokeStyle = eraseOn
+                ? (brushMode === 'source' ? SOURCE_COLOR : MASK_COLOR)
+                : (colorRangeOn && colorRange && !colorRangeArmed
+                    ? 'rgb(' + colorRange.r + ', ' + colorRange.g + ', ' + colorRange.b + ')'
+                    : CURSOR_RING_LIGHT)
             ctx.lineWidth = 1
             ctx.stroke()
             ctx.restore()
@@ -1813,7 +2125,7 @@
     // ===== 按钮状态 =====
     function updateButtons() {
         const hasWork = !!(resultPatches.length || maskStrokes.length || sourceStrokes.length ||
-            clearedSource)
+            eraseStrokes.length)
         if (undoEl) undoEl.disabled = busy || !hasWork
         if (clearEl) clearEl.disabled = busy || !hasWork
         if (applyEl) {
@@ -1846,23 +2158,166 @@
         if (aiPromptEl) aiPromptEl.disabled = busy
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
-        // 没有蓝色参考笔迹时「清参考」置灰；AI 模式下参考笔迹不参与，也置灰
-        if (sourceClearEl) sourceClearEl.disabled = busy || aiAnyOn() || !sourceStrokes.length
+        // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边）
+        if (eraseEl) eraseEl.disabled = busy
+        // 颜色范围对移除 / 参考（以及 AI 模式的红色遮罩）都生效，处理中只置灰
+        if (colorRangeEl) colorRangeEl.disabled = busy
+        if (colorChipEl) colorChipEl.disabled = busy
+    }
+
+    // ===== 颜色范围 =====
+    function updateColorRangeUi() {
+        if (colorRangeEl) {
+            colorRangeEl.classList.toggle('on', colorRangeOn)
+            colorRangeEl.setAttribute('aria-pressed', colorRangeOn ? 'true' : 'false')
+            colorRangeEl.title = colorRangeOn
+                ? '颜色范围已启用：只涂抹取色范围内（画笔圆圈里出现的颜色）的像素，再点一次关闭'
+                : '颜色范围：启用后在画面上点一下取色，取画笔圆圈内的实际颜色作为范围，之后只有落在这个范围内的像素才会被涂上；移除 / 参考笔刷都适用'
+        }
+        if (colorChipEl) {
+            colorChipEl.classList.toggle('hidden', !colorRangeOn)
+            colorChipEl.classList.toggle('armed', colorRangeOn && colorRangeArmed)
+            if (colorRange) {
+                colorChipEl.style.backgroundColor = 'rgb(' + colorRange.r + ', ' + colorRange.g + ', ' + colorRange.b + ')'
+                colorChipEl.title = (colorRangeArmed ? '点击画面重新取色；' : '颜色范围 ') + rangeText(colorRange) +
+                    (colorRangeArmed ? '' : '，点击可重新取色')
+            } else {
+                colorChipEl.style.backgroundColor = ''
+                colorChipEl.title = '尚未取色：点击画面取色'
+            }
+        }
+        if (active && canvas) canvas.style.cursor = colorRangeOn && colorRangeArmed ? 'copy' : 'crosshair'
+    }
+    function setColorRange(on) {
+        colorRangeOn = !!on
+        colorRangeArmed = colorRangeOn
+        if (!colorRangeOn) colorRange = null
+        updateColorRangeUi()
+        if (active && !busy) {
+            updateAiStatus()
+            if (colorRangeArmed) info('颜色范围：请在画面上点击，取画笔圆圈内的颜色作为范围')
+        }
+    }
+    function toggleColorRange() {
+        if (!active || busy) return
+        // 启用时先进入取色状态；已取色后再点按钮则关闭（重新取色点右侧色块）
+        if (colorRangeOn) setColorRange(false)
+        else setColorRange(true)
+    }
+    function rearmColorRange() {
+        if (!active || busy || !colorRangeOn) return
+        colorRangeArmed = true
+        updateColorRangeUi()
+        setStatus('点击画面取色（颜色范围）')
+        info('请点击画面上要作为颜色范围的颜色（取画笔圆圈内的颜色）')
+    }
+    // 取色：读取画笔圆圈覆盖到的全部像素，把实际出现的颜色范围（逐通道最小 / 最大值）
+    // 作为后续涂抹的依据；不再用「平均色 + 固定容差」去猜。极端放大时最多读 512px 半径。
+    function sampleVisibleColor(p) {
+        if (!fullImage || !maskW || !maskH) return null
+        const radius = Math.max(1, Math.min(brushFullPx() / 2, COLOR_RANGE_MAX_RADIUS))
+        const x0 = Math.max(0, Math.floor(p.x - radius))
+        const y0 = Math.max(0, Math.floor(p.y - radius))
+        const x1 = Math.min(maskW, Math.ceil(p.x + radius) + 1)
+        const y1 = Math.min(maskH, Math.ceil(p.y + radius) + 1)
+        const w = x1 - x0, h = y1 - y0
+        if (w <= 0 || h <= 0) return null
+        const c = scratchCanvas('source', w, h)
+        const ctx = c.getContext('2d', { willReadFrequently: true })
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        drawVisibleRegion(ctx, x0, y0, w, h)
+        const d = ctx.getImageData(0, 0, w, h).data
+        const cx = p.x - x0, cy = p.y - y0
+        const r2 = radius * radius
+        let loR = 255, loG = 255, loB = 255
+        let hiR = 0, hiG = 0, hiB = 0
+        let sumR = 0, sumG = 0, sumB = 0, cnt = 0
+        for (let y = 0; y < h; y++) {
+            const dy = y + 0.5 - cy
+            for (let x = 0; x < w; x++) {
+                const dx = x + 0.5 - cx
+                if (dx * dx + dy * dy > r2) continue
+                const i = (y * w + x) * 4
+                if (d[i + 3] < 8) continue
+                const r = d[i], g = d[i + 1], b = d[i + 2]
+                if (r < loR) loR = r
+                if (r > hiR) hiR = r
+                if (g < loG) loG = g
+                if (g > hiG) hiG = g
+                if (b < loB) loB = b
+                if (b > hiB) hiB = b
+                sumR += r; sumG += g; sumB += b; cnt++
+            }
+        }
+        if (!cnt) return null
+        const pad = COLOR_RANGE_PAD
+        return {
+            r: Math.round(sumR / cnt),
+            g: Math.round(sumG / cnt),
+            b: Math.round(sumB / cnt),
+            loR: Math.max(0, loR - pad), hiR: Math.min(255, hiR + pad),
+            loG: Math.max(0, loG - pad), hiG: Math.min(255, hiG + pad),
+            loB: Math.max(0, loB - pad), hiB: Math.min(255, hiB + pad),
+        }
+    }
+    function rangeText(range) {
+        return 'RGB ' + range.r + ', ' + range.g + ', ' + range.b +
+            '（R' + range.loR + '~' + range.hiR +
+            ' G' + range.loG + '~' + range.hiG +
+            ' B' + range.loB + '~' + range.hiB + '）'
+    }
+    function pickColorRange(p) {
+        const c = sampleVisibleColor(p)
+        if (!c) {
+            info('这里没有可用的颜色，请点在图片内容上')
+            return
+        }
+        colorRange = c
+        colorRangeArmed = false
+        updateColorRangeUi()
+        setStatus(eraseOn
+            ? '已取色（关闭擦除后生效）'
+            : (brushMode === 'source' ? '已取色：涂抹相近颜色（参考）' : '已取色：涂抹相近颜色（移除）'))
+        info('颜色范围已取色：' + rangeText(c) + '，之后只涂抹这个范围内的颜色')
+        scheduleSync()
     }
 
     // ===== 指针交互 =====
     function onPointerDown(e) {
         if (!active || busy || e.button !== 0 || !maskCanvas) return
+        // 已有笔迹在画：多指 / 第二支笔不打断当前笔迹
+        if (curStroke) return
         const p = toImage(e)
         if (!p) return
+        // 颜色范围待取色：这一次点击只取色，不落笔
+        if (colorRangeOn && colorRangeArmed) {
+            pickColorRange(p)
+            cursor = canvasPoint(e)
+            e.preventDefault()
+            return
+        }
         // 已有填充结果时继续涂抹：结果保持显示，笔迹从空白开始，只叠新笔迹
         const isSource = brushMode === 'source'
-        curStroke = { points: [p], width: brushFullPx(), gap: false, kind: brushMode, seq: ++strokeSeq }
-        const list = isSource ? sourceStrokes : maskStrokes
+        const isErase = eraseOn
+        const width = brushFullPx()
+        // 颜色范围只作用于移除 / 参考；擦除直接擦掉经过的笔迹
+        const range = colorRangeOn && !isErase ? colorRange : null
+        const start = { x: p.x, y: p.y, gap: false }
+        curStroke = {
+            points: [start], width, gap: false,
+            kind: isErase ? 'erase' : brushMode,
+            target: isErase ? brushMode : null,
+            seq: ++strokeSeq,
+            range: range ? Object.assign({}, range) : null,
+        }
+        strokePointer = e.pointerId
+        const list = isErase ? eraseStrokes : (isSource ? sourceStrokes : maskStrokes)
         list.push(curStroke)
-        paintDot(maskCtx(), p, curStroke.width, brushMode)
-        if (isSource) sourceBox = expandBox(sourceBox, p, curStroke.width)
-        else maskBox = expandBox(maskBox, p, curStroke.width)
+        paintStrokeDot(curStroke, start)
+        if (!isErase) {
+            if (isSource) sourceBox = expandBox(sourceBox, start, width)
+            else maskBox = expandBox(maskBox, start, width)
+        }
         try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         cursor = canvasPoint(e)
         updateButtons()
@@ -1873,17 +2328,23 @@
         if (!curStroke || !maskCanvas) return
         const pts = curStroke.points
         const last = pts[pts.length - 1]
-        const ctx = maskCtx()
-        // 中途离开过图片：从重新进入的点起新画一段，避免跨图拉出一条直线
-        if (curStroke.gap) {
-            paintDot(ctx, p, curStroke.width, curStroke.kind)
-            curStroke.gap = false
-        } else {
-            paintSegment(ctx, last, p, curStroke.width, curStroke.kind)
+        const wasGap = !!curStroke.gap
+        // 点距过滤：过近的重复点不落笔（高刷新率鼠标 + 高倍缩放时能省下大量重复绘制），
+        // 但每段都从最后一个点连过来，笔迹仍然连续
+        if (!wasGap) {
+            const minStep = Math.max(STROKE_MIN_STEP_PX, curStroke.width * STROKE_MIN_STEP_RATIO)
+            const dx = p.x - last.x, dy = p.y - last.y
+            if (dx * dx + dy * dy < minStep * minStep) return
         }
-        if (curStroke.kind === 'source') sourceBox = expandBox(sourceBox, p, curStroke.width)
-        else maskBox = expandBox(maskBox, p, curStroke.width)
-        pts.push(p)
+        const pt = { x: p.x, y: p.y, gap: wasGap }
+        if (wasGap) paintStrokeDot(curStroke, pt)
+        else paintStrokeSegment(curStroke, last, pt)
+        curStroke.gap = false
+        if (curStroke.kind !== 'erase') {
+            if (curStroke.kind === 'source') sourceBox = expandBox(sourceBox, pt, curStroke.width)
+            else maskBox = expandBox(maskBox, pt, curStroke.width)
+        }
+        pts.push(pt)
     }
     function onPointerMove(e) {
         if (!active) return
@@ -1892,6 +2353,7 @@
             scheduleSync()
             return
         }
+        if (strokePointer !== null && e.pointerId !== strokePointer) return
         let events = [e]
         if (typeof e.getCoalescedEvents === 'function') {
             const list = e.getCoalescedEvents()
@@ -1910,7 +2372,9 @@
     }
     function endStroke(e) {
         if (!curStroke) return
+        if (e && e.pointerId !== undefined && strokePointer !== null && e.pointerId !== strokePointer) return
         curStroke = null
+        strokePointer = null
         if (e && e.pointerId !== undefined) {
             try { canvas.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         }
@@ -2035,11 +2499,12 @@
             // seq 记录“应用”这个动作的先后，回退时才能先撤销填充、再撤销更早画的笔迹。
             resultPatches.push({
                 canvas: patch, x: x0, y: y0, w: rw, h: rh,
-                maskStrokes, sourceStrokes, seq: ++strokeSeq,
+                maskStrokes, sourceStrokes, eraseStrokes, seq: ++strokeSeq,
             })
             const hadSource = sourceStrokes.length > 0
             maskStrokes = []
             sourceStrokes = []
+            eraseStrokes = []
             curStroke = null
             maskBox = null
             sourceBox = null
@@ -2047,7 +2512,7 @@
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
             setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') +
                 (hadSource ? '，参考区域已清除，可继续涂抹' : '，可保存或继续涂抹其他区域'))
-            info('创意填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
+            info('内容填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
                 (hadSource ? '；参考区域已自动清除' : ''))
         } catch (e) {
             info('填充失败：' + ((e && e.message) || e))
@@ -2581,10 +3046,11 @@
 
             resultPatches.push({
                 canvas: patch, x: box.x0, y: box.y0, w: rw, h: rh,
-                maskStrokes, sourceStrokes, seq: ++strokeSeq,
+                maskStrokes, sourceStrokes, eraseStrokes, seq: ++strokeSeq,
             })
             maskStrokes = []
             sourceStrokes = []
+            eraseStrokes = []
             curStroke = null
             maskBox = null
             sourceBox = null
@@ -2657,7 +3123,7 @@
                 return
             }
             setStatus('已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
-            info('创意填充结果已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
+            info('内容填充结果已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
         } finally {
             busy = false
             updateButtons()
@@ -2669,44 +3135,42 @@
         if (!active || busy) return
         const lastMask = maskStrokes[maskStrokes.length - 1]
         const lastSource = sourceStrokes[sourceStrokes.length - 1]
+        const lastErase = eraseStrokes[eraseStrokes.length - 1]
         const patch = resultPatches[resultPatches.length - 1]
-        const lastStrokeSeq = Math.max(lastMask ? lastMask.seq : -1, lastSource ? lastSource.seq : -1)
-        // 「应用」和「清参考」也是动作，按 seq 和笔迹一起排序，回退时严格按操作先后执行
-        const lastActionSeq = Math.max(lastStrokeSeq,
-            clearedSource ? clearedSource.seq : -1,
-            patch ? patch.seq : -1)
-        if (clearedSource && clearedSource.seq === lastActionSeq) {
-            sourceStrokes = clearedSource.strokes
-            for (const st of sourceStrokes) st.seq = ++strokeSeq
-            clearedSource = null
-            rebuildMask()
-            setStatus('已恢复参考区域')
-            updateButtons()
-            scheduleSync()
-            return
-        }
+        const lastStrokeSeq = Math.max(
+            lastMask ? lastMask.seq : -1,
+            lastSource ? lastSource.seq : -1,
+            lastErase ? lastErase.seq : -1)
+        // 「应用」也是动作，按 seq 和笔迹一起排序，回退时严格按操作先后执行
+        const lastActionSeq = Math.max(lastStrokeSeq, patch ? patch.seq : -1)
         if (patch && patch.seq === lastActionSeq) {
             resultPatches.pop()
             maskStrokes = patch.maskStrokes || []
             sourceStrokes = patch.sourceStrokes || []
+            eraseStrokes = patch.eraseStrokes || []
             // 还原出来的笔迹现在是最新可见状态：按原来的落笔顺序重排 seq，
             // 下一次回退先逐笔撤销它们，而不是越过它们去撤销更早的填充
-            const restored = maskStrokes.concat(sourceStrokes).sort((a, b) => a.seq - b.seq)
+            const restored = maskStrokes.concat(sourceStrokes, eraseStrokes).sort((a, b) => a.seq - b.seq)
             for (const st of restored) st.seq = ++strokeSeq
             rebuildMask()
-            setStatus(maskStrokes.length || sourceStrokes.length
+            setStatus(maskStrokes.length || sourceStrokes.length || eraseStrokes.length
                 ? '已撤销上一次填充，可调整遮罩 / 参考区域后重新应用'
                 : '涂抹要移除的区域')
             updateButtons()
             scheduleSync()
             return
         }
-        if (!lastMask && !lastSource) return
-        // 再按落笔先后撤销还没应用的笔迹（红 / 蓝混在一起）
-        if (lastSource && (!lastMask || lastSource.seq > lastMask.seq)) sourceStrokes.pop()
+        if (!lastMask && !lastSource && !lastErase) return
+        // 再按落笔先后撤销还没应用的笔迹（红 / 蓝 / 擦除混在一起）
+        const last = Math.max(
+            lastMask ? lastMask.seq : -1,
+            lastSource ? lastSource.seq : -1,
+            lastErase ? lastErase.seq : -1)
+        if (lastErase && lastErase.seq === last) eraseStrokes.pop()
+        else if (lastSource && lastSource.seq === last) sourceStrokes.pop()
         else maskStrokes.pop()
-        if (!maskStrokes.length && !sourceStrokes.length && !resultPatches.length && !clearedSource) {
-            setStatus('涂抹要移除的区域')
+        if (!maskStrokes.length && !sourceStrokes.length && !eraseStrokes.length && !resultPatches.length) {
+            updateAiStatus()
         }
         rebuildMask()
         updateButtons()
@@ -2716,7 +3180,7 @@
         if (!active || busy) return
         maskStrokes = []
         sourceStrokes = []
-        clearedSource = null
+        eraseStrokes = []
         curStroke = null
         resultPatches = []
         lastAiView = null
@@ -2725,18 +3189,7 @@
         maskBox = null
         sourceBox = null
         if (maskCanvas) maskCtx().clearRect(0, 0, maskW, maskH)
-        setStatus(brushMode === 'source' ? '涂抹参考区域（仅从这里取样）' : '涂抹要移除的区域')
-        updateButtons()
-        scheduleSync()
-    }
-    // 只清除蓝色参考区域，保留红色遮罩与已应用结果；之后恢复自动取样
-    function clearSource() {
-        if (!active || busy || !sourceStrokes.length) return
-        clearedSource = { strokes: sourceStrokes, seq: ++strokeSeq }
-        sourceStrokes = []
-        rebuildMask()
-        setStatus('参考区域已清除，恢复自动取样')
-        info('已清除参考区域，之后将自动从周围取样')
+        updateAiStatus()
         updateButtons()
         scheduleSync()
     }
@@ -2755,7 +3208,8 @@
         if (need > avail && hook.widenWindow) hook.widenWindow(need)
     }
 
-    // 切换笔刷：mask = 移除（红），source = 参考（蓝）；AI 模式下只允许红色移除笔刷
+    // 切换笔刷：mask = 移除（红），source = 参考（蓝）；AI 模式下只禁止参考笔刷。
+    // 擦除是独立开关，切换笔刷不会关掉它，擦除时按当前笔刷决定擦哪种颜色的笔迹。
     function setBrushMode(mode) {
         brushMode = (mode === 'source' && !aiAnyOn()) ? 'source' : 'mask'
         if (modeMaskEl) {
@@ -2766,9 +3220,18 @@
             modeSourceEl.classList.toggle('active', brushMode === 'source')
             modeSourceEl.setAttribute('aria-pressed', brushMode === 'source' ? 'true' : 'false')
         }
-        if (active && !busy) {
-            updateAiStatus()
+        updateColorRangeUi()
+        if (active && !busy) updateAiStatus()
+        scheduleSync()
+    }
+    // 擦除开关：与「移除 / 参考」可任意组合，开启后涂抹擦掉当前笔刷对应的笔迹
+    function setEraseOn(on) {
+        eraseOn = !!on
+        if (eraseEl) {
+            eraseEl.classList.toggle('on', eraseOn)
+            eraseEl.setAttribute('aria-pressed', eraseOn ? 'true' : 'false')
         }
+        if (active && !busy) updateAiStatus()
         scheduleSync()
     }
 
@@ -2782,7 +3245,7 @@
         const token = ++session
         maskStrokes = []
         sourceStrokes = []
-        clearedSource = null
+        eraseStrokes = []
         strokeSeq = 0
         // AI 填充每次进入都默认关闭，避免沿用上次的启用状态误用；
         // 提示词、API Key、模型、整图选项等设置仍然保留。
@@ -2790,6 +3253,14 @@
         setLocalAiButton(false)
         updatePromptRow()
         setBrushMode('mask')
+        // 颜色范围也每次进入重置：启用后必须先重新取色，避免沿用上一张图的颜色
+        colorRangeOn = false
+        colorRangeArmed = false
+        colorRange = null
+        updateColorRangeUi()
+        setEraseOn(false)
+        // 多开时另一个实例可能刚改过提示词 / AI 选项，进入填充前再读一次共享配置
+        loadSharedPrefs()
         curStroke = null
         resultPatches = []
         lastAiView = null
@@ -2806,7 +3277,7 @@
         // 进入时顺便探测一次本地 AI 是否已在运行，操作条上的电源按钮会显示状态
         refreshLocalStatus()
 
-        if (menuItem) menuItem.textContent = '退出创意填充'
+        if (menuItem) menuItem.textContent = '退出内容填充'
         bar.classList.remove('hidden')
         canvas.style.pointerEvents = 'auto'
         canvas.style.cursor = 'crosshair'
@@ -2821,7 +3292,7 @@
             const w = img.naturalWidth || img.width
             const h = img.naturalHeight || img.height
             if (!w || !h) throw new Error('图片无法解码')
-            if (w * h > 40000000) throw new Error('图片超过 4000 万像素，暂不支持创意填充')
+            if (w * h > 40000000) throw new Error('图片超过 4000 万像素，暂不支持内容填充')
             fullImage = img
             maskW = w
             maskH = h
@@ -2831,7 +3302,7 @@
             sync()
         } catch (e) {
             if (token === session) {
-                info('创意填充：' + ((e && e.message) || '原图加载失败'))
+                info('内容填充：' + ((e && e.message) || '原图加载失败'))
                 exit()
             }
         }
@@ -2847,10 +3318,17 @@
         maskCanvas = null
         maskStrokes = []
         sourceStrokes = []
-        clearedSource = null
+        eraseStrokes = []
         strokeSeq = 0
         setBrushMode('mask')
+        setEraseOn(false)
+        colorRangeOn = false
+        colorRangeArmed = false
+        colorRange = null
+        strokeScratch = null
+        sourceScratch = null
         curStroke = null
+        strokePointer = null
         resultPatches = []
         lastAiView = null
         closeAiResultView()
@@ -2871,16 +3349,17 @@
         setAiButton(false)
         setLocalAiButton(false)
         updatePromptRow()
+        updateColorRangeUi()
         if (bar) bar.classList.add('hidden')
         if (aiDlg) aiDlg.classList.add('hidden')
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
         if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
-        if (menuItem) menuItem.textContent = '创意填充'
+        if (menuItem) menuItem.textContent = '内容填充'
         if (!silent) {
             if (hook && hook.render) hook.render()
-            info('已退出创意填充，原图未修改')
+            info('已退出内容填充，原图未修改')
         }
     }
 
@@ -2905,7 +3384,9 @@
         saveEl = el('inpaint-save')
         modeMaskEl = el('inpaint-mode-mask')
         modeSourceEl = el('inpaint-mode-source')
-        sourceClearEl = el('inpaint-source-clear')
+        eraseEl = el('inpaint-erase')
+        colorRangeEl = el('inpaint-color-range')
+        colorChipEl = el('inpaint-color-chip')
         aiEl = el('inpaint-ai')
         aiSetEl = el('inpaint-ai-set')
         aiDlg = el('dlg-ai')
@@ -2982,9 +3463,12 @@
         setLocalAiButton(false)
         updatePromptHint()
         updatePromptRow()
-        refreshAiConfig()
+        updateColorRangeUi()
+        // 共享配置要在主进程旧提示词迁移之后再读，否则会把旧提示词覆盖成默认值
+        const aiCfgReady = refreshAiConfig()
         refreshLocalConfig()
         refreshLocalStatus()
+        aiCfgReady.then(() => loadSharedPrefs()).catch(() => { /* 忽略 */ })
         brushEl.addEventListener('change', () => {
             brushEl.value = brushPx()
             saveCfg()
@@ -2998,7 +3482,9 @@
         saveEl.addEventListener('click', save)
         modeMaskEl.addEventListener('click', () => setBrushMode('mask'))
         modeSourceEl.addEventListener('click', () => setBrushMode('source'))
-        sourceClearEl.addEventListener('click', clearSource)
+        if (eraseEl) eraseEl.addEventListener('click', () => setEraseOn(!eraseOn))
+        if (colorRangeEl) colorRangeEl.addEventListener('click', toggleColorRange)
+        if (colorChipEl) colorChipEl.addEventListener('click', rearmColorRange)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
         if (aiSetEl) aiSetEl.addEventListener('click', openAiSettings)
         if (aiViewEl) aiViewEl.addEventListener('click', openAiResultView)
