@@ -1,4 +1,5 @@
-// 本地 AI 填充（主进程）：调用本机 ComfyUI 的 Flux Fill 局部重绘。
+// 本地 AI 填充（主进程）：调用本机 ComfyUI 做局部重绘。
+// 支持 Flux Fill、SD / SDXL Inpainting 和 Qwen-Image 2.1 三种架构。
 //
 // 与云端「AI 填充」的区别：
 //   - 图片、遮罩、提示词都只在本机流转，不上传任何服务器，也不产生按张费用；
@@ -7,7 +8,7 @@
 //   - 可以在软件里直接启动 / 停止 ComfyUI（只管理由本软件启动的进程）。
 //
 // 调用流程（ComfyUI HTTP API）：
-//   1. POST /upload/image 上传 ROI 原图（JPEG）和黑白遮罩（PNG）
+//   1. POST /upload/image 上传 ROI 原图（JPEG）和遮罩（PNG，黑白 / 灰度）
 //   2. POST /prompt 提交 Flux Fill 工作流，得到 prompt_id
 //   3. 轮询 GET /history/{prompt_id}，完成后从 outputs 里取预览图
 //   4. GET /view 下载结果图片，把二进制交给渲染进程贴回 ROI
@@ -29,6 +30,10 @@ const DEFAULT_UNET = 'flux1-fill-dev-fp8.safetensors'
 const DEFAULT_CLIP_L = 'clip_l.safetensors'
 const DEFAULT_T5 = 't5xxl_fp8_e4m3fn.safetensors'
 const DEFAULT_VAE = 'ae.safetensors'
+// Qwen-Image 2.1：扩散模型、Qwen3-VL 文本编码器、VAE 分开下载（默认用 int8，显存占用更低）
+const DEFAULT_QWEN_UNET = 'qwen_image_2.1_int8_convrot.safetensors'
+const DEFAULT_QWEN_CLIP = 'qwen3vl_8b_int8_convrot.safetensors'
+const DEFAULT_QWEN_VAE = 'qwen_image_2.1_vae_bf16.safetensors'
 const DEFAULT_PROMPT = 'Continue the surrounding background texture, matching the material, color and lighting. No people, faces, logos, emblems, text, symbols, holes, windows, scenes, dark shadows or vignette.'
 const WEIGHT_DTYPES = ['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2']
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -38,6 +43,51 @@ const PROBE_TIMEOUT_MS = 2500
 const START_TIMEOUT_MS = 300000
 const RUN_TIMEOUT_MS = 900000
 const POLL_INTERVAL_MS = 1000
+
+// ===== 各模型的提示词写法（只读配置，随模型架构切换） =====
+// Flux / SD 要写「正向内容描述」；Qwen-Image 2.1 是编辑模型，用遮罩做局部重绘（SetLatentNoiseMask），
+// 再给一句编辑指令。这里由主进程把用户写的内容描述补全成完整指令，界面只读展示 placeholder / title / note。
+// 注意：Qwen 的局部重绘不靠「把区域涂红」的参考图，红色标注只适合圈选编辑；
+// 用它做去水印时模型会重画整块 ROI，容易在贴回区域留下涂抹感，因此工作流改用真正的遮罩 latent。
+// check: 'content' 仍按「有没有写具体内容」检查；'none' 表示不检查。
+const PROMPT_SPECS = {
+    flux: {
+        default: '',
+        placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
+        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳',
+        check: 'content',
+        note: 'Flux Fill 的提示词要写「正向内容」：直接描述这里应该是什么（red brick wall / green grass），不要写 remove / 去掉 这类动作。',
+    },
+    sd: {
+        default: '',
+        placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
+        title: 'SD / SDXL Inpainting 同样用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则模型会自由发挥。英文效果通常更稳',
+        check: 'content',
+        note: 'SD / SDXL Inpainting 的提示词要写「正向内容」：直接描述这里应该是什么，不要写 remove / 去掉。',
+    },
+    qwen: {
+        default: '',
+        placeholder: '可以写动作：remove the watermark / 去掉水印；也可以写这里应该是什么：red brick wall',
+        title: 'Qwen-Image 2.1 是编辑模型，可以直接写动作，例如 remove the watermark / 去掉水印 / 去掉红色小球，也可以写这里应该是什么，例如 red brick wall / green grass / blue sky；中英文都可以。遮罩只重绘涂抹区域，遮罩外保持不变',
+        check: 'none',
+        note: 'Qwen-Image 2.1 需要较新的 ComfyUI（0.37.0 以上）；遮罩会作为局部重绘区域，可以写「去掉水印 / remove the watermark」这类动作，也可以写该处应有的内容，软件会补全成编辑指令。',
+        template: 'Apply this edit only inside the masked area: {prompt}. Keep everything outside the masked area unchanged, and match the surrounding lighting, perspective, texture and color.',
+    },
+}
+
+function promptSpecOf(arch) {
+    return PROMPT_SPECS[arch] || PROMPT_SPECS.flux
+}
+
+// Qwen 用编辑指令：把用户写的内容 / 动作套进固定句式，遮罩区域由工作流作为 latent 噪声区域重绘。
+function qwenPromptText(prompt) {
+    const spec = promptSpecOf('qwen')
+    const user = String(prompt || '').trim() ||
+        'Remove the object or watermark in the masked area and fill it with the surrounding background'
+    const text = String(spec.template || '{prompt}').replace('{prompt}', () => user)
+    return text.slice(0, MAX_PROMPT_LEN * 2)
+}
+
 
 // ComfyUI 目录在不同电脑上不一样，默认留空，由用户在「本地 AI 设置」里选择后保存。
 const DEFAULT_DIR = ''
@@ -109,7 +159,7 @@ function pickModel(dirs, test) {
     return ''
 }
 
-// 从整合包里猜一组 Flux Fill 模型名；猜不到就用内置默认值，运行时 ComfyUI 会给出明确错误。
+// 从整合包里猜一组模型名；猜不到就用内置默认值，运行时 ComfyUI 会给出明确错误。
 function detectModels(dir) {
     const comfy = resolveComfyDir(dir)
     const out = {
@@ -117,6 +167,9 @@ function detectModels(dir) {
         clipL: DEFAULT_CLIP_L,
         t5: DEFAULT_T5,
         vae: DEFAULT_VAE,
+        qwenUnet: DEFAULT_QWEN_UNET,
+        qwenClip: DEFAULT_QWEN_CLIP,
+        qwenVae: DEFAULT_QWEN_VAE,
     }
     if (!comfy) return out
     const unetDirs = [path.join(comfy, 'models', 'diffusion_models'), path.join(comfy, 'models', 'unet')]
@@ -131,10 +184,19 @@ function detectModels(dir) {
         || pickModel(clipDirs, (f) => /t5.*\.(safetensors|sft)$/i.test(f))
     const vae = pickModel(vaeDirs, (f) => /^ae\.(safetensors|sft)$/i.test(f))
         || pickModel(vaeDirs, (f) => /\.(safetensors|sft|pt)$/i.test(f))
+    // Qwen-Image 2.1：优先 qwen_image_2.1（排除 turbo），文本编码器优先 qwen3vl（排除提示词增强 pe 模型）
+    const qwenUnet = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*\.(safetensors|sft|gguf)$/i.test(f) && !/turbo/i.test(f))
+    const qwenClip = pickModel(clipDirs, (f) => /^qwen3vl.*\.(safetensors|sft)$/i.test(f))
+        || pickModel(clipDirs, (f) => /qwen3.*vl.*\.(safetensors|sft)$/i.test(f) && !/_pe_/i.test(f))
+    const qwenVae = pickModel(vaeDirs, (f) => /qwen.*image.*vae.*\.(safetensors|sft|pt)$/i.test(f))
+        || pickModel(vaeDirs, (f) => /qwen.*vae.*\.(safetensors|sft|pt)$/i.test(f))
     if (unet) out.unet = unet
     if (clipL) out.clipL = clipL
     if (t5) out.t5 = t5
     if (vae) out.vae = vae
+    if (qwenUnet) out.qwenUnet = qwenUnet
+    if (qwenClip) out.qwenClip = qwenClip
+    if (qwenVae) out.qwenVae = qwenVae
     return out
 }
 
@@ -145,44 +207,45 @@ const DEFAULT_GUIDANCE = 30
 const DEFAULT_MAX_SIDE = 1024
 const CONFIG_VERSION = 2
 
-// 内置配置方案：把「模型 + 参数」打包命名，设置里选一下即可套用。
-// Flux Fill 是大模型（fp8 约 12GB），8G 及以下显存改用 SD / SDXL Inpainting 单文件 checkpoint。
+// 内置配置方案：按「模型 + 显存档位」划分，不再为步数单独加相近方案。
+// 每个方案用 stepOptions 给出 3 个推荐步数，前台下拉和设置里的推荐值都从这里来。
 const PRESETS = [
     {
         id: 'flux-fill-fp8-12g',
         arch: 'flux',
         name: 'Flux Fill fp8 · 12G 以上显存（默认）',
-        note: 'Flux Fill 局部重绘：12 步 / 引导 30 / 最长边 1024，画质最好',
+        note: 'Flux Fill 局部重绘：12 步 / 引导 30 / 最长边 1024，画质最好；步数可选 8 / 12 / 20',
         unet: DEFAULT_UNET,
         clipL: DEFAULT_CLIP_L,
         t5: DEFAULT_T5,
         vae: DEFAULT_VAE,
         weightDtype: 'fp8_e4m3fn',
         steps: DEFAULT_STEPS,
+        stepOptions: [8, 12, 20],
         guidance: DEFAULT_GUIDANCE,
         maxSide: DEFAULT_MAX_SIDE,
     },
     {
-        id: 'flux-fill-fp8-fast',
-        arch: 'flux',
-        name: 'Flux Fill fp8 · 快速预览（12G 以上）',
-        note: '8 步 / 引导 30 / 最长边 640，先看构图；细节会少一些，满意后换默认方案',
-        unet: DEFAULT_UNET,
-        clipL: DEFAULT_CLIP_L,
-        t5: DEFAULT_T5,
-        vae: DEFAULT_VAE,
-        weightDtype: 'fp8_e4m3fn',
-        steps: 8,
-        guidance: 30,
-        maxSide: 640,
+        id: 'qwen-image-2.1-int8',
+        arch: 'qwen',
+        name: 'Qwen-Image 2.1 int8 · 12G 以上显存',
+        note: '25 步 / CFG 1 / 最长边 1024；步数可选 8 / 12 / 25，嫌慢选 12 或 8；需要较新的 ComfyUI',
+        qwenUnet: DEFAULT_QWEN_UNET,
+        qwenClip: DEFAULT_QWEN_CLIP,
+        qwenVae: DEFAULT_QWEN_VAE,
+        steps: 25,
+        stepOptions: [8, 12, 25],
+        guidance: 1,
+        maxSide: 1024,
     },
     {
         id: 'sdxl-inpaint-8g',
         arch: 'sd',
         name: 'SDXL Inpainting · 8G 显存推荐',
-        note: '单个 checkpoint（约 7GB）：25 步 / CFG 7 / 最长边 1024；需自备 SDXL Inpainting 模型',
+        note: '单个 checkpoint（约 7GB）：25 步 / CFG 7 / 最长边 1024；步数可选 15 / 25 / 35；需自备 SDXL Inpainting 模型',
         checkpoint: 'sd_xl_base_1.0_inpainting_0.1.safetensors',
         steps: 25,
+        stepOptions: [15, 25, 35],
         guidance: 7,
         maxSide: 1024,
     },
@@ -190,9 +253,10 @@ const PRESETS = [
         id: 'sd15-inpaint-6g',
         arch: 'sd',
         name: 'SD 1.5 Inpainting · 4~6G 显存',
-        note: '单个 checkpoint（约 4GB）：25 步 / CFG 7.5 / 最长边 768，老显卡也能跑；需自备 SD 1.5 Inpainting 模型',
+        note: '单个 checkpoint（约 4GB）：25 步 / CFG 7.5 / 最长边 768，老显卡也能跑；步数可选 15 / 25 / 35；需自备 SD 1.5 Inpainting 模型',
         checkpoint: '512-inpainting-ema.safetensors',
         steps: 25,
+        stepOptions: [15, 25, 35],
         guidance: 7.5,
         maxSide: 768,
     },
@@ -219,6 +283,9 @@ function defaultConfig() {
         t5: models.t5,
         vae: models.vae,
         checkpoint: '',
+        qwenUnet: models.qwenUnet,
+        qwenClip: models.qwenClip,
+        qwenVae: models.qwenVae,
         weightDtype: 'fp8_e4m3fn',
         steps: DEFAULT_STEPS,
         guidance: DEFAULT_GUIDANCE,
@@ -241,7 +308,7 @@ function normalizeConfig(raw) {
     let steps = clampInt(r.steps, 1, 100, DEFAULT_STEPS)
     if (cfgVersion < CONFIG_VERSION && Number(r.steps) === 20) steps = DEFAULT_STEPS
     const dir = String(r.dir == null ? DEFAULT_DIR : r.dir).trim()
-    const arch = r.arch === 'sd' ? 'sd' : 'flux'
+    const arch = r.arch === 'sd' ? 'sd' : r.arch === 'qwen' ? 'qwen' : 'flux'
     const models = detectModels(dir)
     const unet = str(r.unet, models.unet, 300)
     const defaultDtype = /fp8/i.test(unet) ? 'fp8_e4m3fn' : 'default'
@@ -257,9 +324,12 @@ function normalizeConfig(raw) {
         t5: str(r.t5, models.t5, 300),
         vae: str(r.vae, models.vae, 300),
         checkpoint: String(r.checkpoint == null ? '' : r.checkpoint).trim().slice(0, 300),
+        qwenUnet: str(r.qwenUnet, models.qwenUnet, 300),
+        qwenClip: str(r.qwenClip, models.qwenClip, 300),
+        qwenVae: str(r.qwenVae, models.qwenVae, 300),
         weightDtype: WEIGHT_DTYPES.includes(r.weightDtype) ? r.weightDtype : defaultDtype,
         steps,
-        guidance: clampNum(r.guidance, 0, 100, arch === 'sd' ? 7 : DEFAULT_GUIDANCE),
+        guidance: clampNum(r.guidance, 0, 100, arch === 'sd' ? 7 : arch === 'qwen' ? 1 : DEFAULT_GUIDANCE),
         maxSide: clampInt(r.maxSide, 512, 2048, DEFAULT_MAX_SIDE),
         seed: clampInt(r.seed, -1, 0x7fffffff, -1),
         sampler: str(r.sampler, samplerOf(arch), 60),
@@ -276,7 +346,10 @@ function readConfig() {
 }
 
 function GetConfig() {
-    return { ok: true, ...readConfig(), presets: PRESETS, defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT }
+    return {
+        ok: true, ...readConfig(), presets: PRESETS, promptSpecs: PROMPT_SPECS,
+        defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT,
+    }
 }
 
 function SaveConfig(msg) {
@@ -295,6 +368,10 @@ function SaveConfig(msg) {
         if (!next.checkpoint) {
             return { ok: false, err: '请选择 SD / SDXL Inpainting 主模型（models/checkpoints 里的文件）' }
         }
+    } else if (next.arch === 'qwen') {
+        if (!next.qwenUnet || !next.qwenClip || !next.qwenVae) {
+            return { ok: false, err: '请填写 Qwen-Image 2.1 的扩散模型、文本编码器和 VAE 模型名' }
+        }
     } else if (!next.unet || !next.clipL || !next.t5 || !next.vae) {
         return { ok: false, err: '请填写扩散模型、CLIP-L、T5 和 VAE 模型名' }
     }
@@ -305,7 +382,10 @@ function SaveConfig(msg) {
     }
     // 目录 / 地址变了，之前接管的进程不再对应当前配置，重新判断
     if (next.dir !== prev.dir || next.url !== prev.url) adoptCache = { at: 0, pid: 0, startedAt: 0 }
-    return { ok: true, ...next, presets: PRESETS, defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT }
+    return {
+        ok: true, ...next, presets: PRESETS, promptSpecs: PROMPT_SPECS,
+        defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT,
+    }
 }
 
 // ===== HTTP =====
@@ -1025,6 +1105,58 @@ async function uploadImage(cfg, data, filename, mime) {
 
 function workflowOf(cfg, baseName, maskName, prompt, seed) {
     const neg = String(cfg.negative || '').slice(0, MAX_PROMPT_LEN)
+    if (cfg.arch === 'qwen') {
+        // Qwen-Image 2.1：真正的局部重绘走「VAEEncode + SetLatentNoiseMask」，
+        // 和官方 / 社区 inpaint 工作流一致：遮罩区域重新加噪，遮罩外保留原图 latent。
+        // 之前用「把遮罩涂成红色再作为参考图」的圈选编辑方式，模型会把整块 ROI 重新画一遍，
+        // 贴回后容易留下涂抹感 / 红色边缘，因此这里改为遮罩条件，不再往参考图里画红。
+        // 采样参数按官方模板：25 步 / CFG 1 / euler + simple；CFG 1 时负面提示词不生效。
+        return {
+            1: { class_type: 'UNETLoader', inputs: { unet_name: cfg.qwenUnet, weight_dtype: 'default' } },
+            2: { class_type: 'CLIPLoader', inputs: { clip_name: cfg.qwenClip, type: 'qwen_image', device: 'default' } },
+            3: { class_type: 'VAELoader', inputs: { vae_name: cfg.qwenVae } },
+            4: { class_type: 'LoadImage', inputs: { image: baseName } },
+            5: { class_type: 'LoadImageMask', inputs: { image: maskName, channel: 'red' } },
+            6: {
+                class_type: 'VAEEncode',
+                inputs: { pixels: ['4', 0], vae: ['3', 0] },
+            },
+            7: {
+                class_type: 'SetLatentNoiseMask',
+                inputs: { samples: ['6', 0], mask: ['5', 0] },
+            },
+            8: {
+                class_type: 'TextEncodeQwenImage21',
+                inputs: {
+                    clip: ['2', 0],
+                    prompt: qwenPromptText(prompt),
+                    negative_prompt: neg,
+                    vae: ['3', 0],
+                    // 0：按参考图自身尺寸（对齐到 32）生成，贴回 ROI 时不用再缩放太多
+                    resolution: 0,
+                    'images.image_1': ['4', 0],
+                },
+            },
+            9: {
+                class_type: 'KSampler',
+                inputs: {
+                    model: ['1', 0],
+                    seed,
+                    steps: cfg.steps,
+                    // Qwen-Image 2.1 官方用 CFG 1；想用负面提示词时再提高
+                    cfg: cfg.guidance,
+                    sampler_name: cfg.sampler,
+                    scheduler: cfg.scheduler,
+                    positive: ['8', 0],
+                    negative: ['8', 1],
+                    latent_image: ['7', 0],
+                    denoise: 1.0,
+                },
+            },
+            10: { class_type: 'VAEDecode', inputs: { samples: ['9', 0], vae: ['3', 0] } },
+            11: { class_type: 'PreviewImage', inputs: { images: ['10', 0] } },
+        }
+    }
     if (cfg.arch === 'sd') {
         // SD / SDXL Inpainting：单个 checkpoint 自带 CLIP + VAE，用 VAEEncodeForInpaint 生成 9 通道输入
         return {
@@ -1101,6 +1233,23 @@ function workflowOf(cfg, baseName, maskName, prompt, seed) {
         11: { class_type: 'VAEDecode', inputs: { samples: ['10', 0], vae: ['3', 0] } },
         12: { class_type: 'PreviewImage', inputs: { images: ['11', 0] } },
     }
+}
+
+// 判断 ComfyUI 是否有某个节点（用于提示版本过旧）。只缓存成功结果：
+// 升级 ComfyUI 后不用重启软件也能重新探测到新节点。
+const nodeInfoCache = new Set()
+async function hasNode(cfg, name) {
+    const url = baseUrl(cfg)
+    const key = url + '|' + name
+    if (nodeInfoCache.has(key)) return true
+    try {
+        const res = await request(url + '/object_info/' + encodeURIComponent(name), { timeout: 5000 })
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+            nodeInfoCache.add(key)
+            return true
+        }
+    } catch (e) { /* 探测失败按没有处理 */ }
+    return false
 }
 
 // Differential Diffusion：ComfyUI 内置节点，柔化重绘区域和周边的接缝。
@@ -1295,6 +1444,14 @@ async function Run(msg, onProgress) {
             const s = await Start()
             if (!s.ok) return { ok: false, err: s.err || '启动本地 AI 失败' }
         }
+        // Qwen-Image 2.1 需要较新的 ComfyUI：缺节点时直接给出可操作的提示，避免上传后才报错
+        if (cfg.arch === 'qwen' && !(await hasNode(cfg, 'TextEncodeQwenImage21'))) {
+            return {
+                ok: false,
+                err: '当前 ComfyUI 不支持 Qwen-Image 2.1（缺少 TextEncodeQwenImage21 节点）。' +
+                    '请先把 ComfyUI 更新到 0.37.0 或更新版本，重启本地 AI 后再试。',
+            }
+        }
 
         emit({ stage: 'uploading' })
         const stamp = Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex')
@@ -1304,7 +1461,8 @@ async function Run(msg, onProgress) {
 
         const seed = cfg.seed >= 0 ? cfg.seed : randomSeed()
         const wf = workflowOf(cfg, baseName, maskName, prompt, seed)
-        if (cfg.arch !== 'sd' && await supportsDifferentialDiffusion(cfg)) addDifferentialDiffusion(wf)
+        // Differential Diffusion 只对 Flux 有意义；Qwen 用遮罩 latent 做局部重绘
+        if (cfg.arch === 'flux' && await supportsDifferentialDiffusion(cfg)) addDifferentialDiffusion(wf)
         // 采样进度从日志读：只有本软件启动 / 接管的 ComfyUI 才写 comfyui.log
         const logWatch = !!managedPid()
         let logPos = logSize()

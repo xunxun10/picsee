@@ -46,6 +46,8 @@
     // 保存时的重编码质量（共享常量见 util/constants.js，与格式转换 / 旋转保存 / 水印一致）
     const { IMG_QUALITY } = PICSEE_CONST
     // 红色 = 要移除的区域（孔洞），蓝色 = 取样参考区域（仅从这里找纹理）
+    // 注意：#ff3b30 的 R > B，拆遮罩时按「红通道 >= 蓝通道」判断，所以这个颜色会稳定被判为移除区域；
+    // 真正上传给云端 / ComfyUI 的是黑白（Qwen 为灰度）遮罩 PNG，涂抹颜色只影响屏幕显示，不影响模型结果。
     const MASK_COLOR = '#ff3b30'
     const SOURCE_COLOR = '#2f7bff'
     // 颜色范围：取画笔圆圈内实际出现的颜色作为范围，不再靠固定容差去猜。
@@ -78,10 +80,30 @@
     const AI_MARGIN_MIN = 96
     const AI_MARGIN_MAX = 512
     const AI_DEFAULT_PROMPT = '将涂抹区域替换为与周围环境自然衔接的干净背景，保持原有光照、亮度、色彩、纹理和透视一致，不要出现新的物体、黑色阴影或暗角。'
-    // 本地 Flux Fill 不会根据周围自动猜出背景：提示词必须是正向内容描述（这里应该是什么，如 red brick wall），
-    // 而不是 remove the ball / 去掉球 这类动作。因此本地默认留空，由输入框的占位提示引导填写；
-    // 空提示词、笼统提示词、动作式提示词在应用前都会被拦下。和云端提示词分开记忆，切换引擎时自动换回。
-    const LOCAL_AI_DEFAULT_PROMPT = ''
+    // 推荐步数从「配置方案」里的 stepOptions 读取（Flux 8/12/20、Qwen 8/12/25、SD 15/25/35）；
+    // 这里只是配置还没读回时的兜底，不再额外维护一份常用步数列表。
+    const LOCAL_AI_STEP_FALLBACK = {
+        flux: [8, 12, 20],
+        qwen: [8, 12, 25],
+        sd: [15, 25, 35],
+    }
+    // 本地模式的提示词默认留空，由输入框的占位提示引导填写。不同模型的提示词写法（placeholder / title /
+    // 检查方式 / 是否补成编辑指令）是主进程的只读配置，随配置一起下发；这里只是还没读回配置时的兜底。
+    const LOCAL_PROMPT_FALLBACK = {
+        default: '',
+        placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
+        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——模型不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，英文效果通常更稳',
+        check: 'content',
+        note: '',
+    }
+    // Qwen 是编辑模型，配置还没读回时也按「允许动作指令、只拦空提示词」处理
+    const QWEN_PROMPT_FALLBACK = {
+        default: '',
+        placeholder: '可以写动作：remove the watermark / 去掉水印；也可以写这里应该是什么：red brick wall',
+        title: 'Qwen-Image 2.1 可以直接写动作，例如 remove the watermark / 去掉水印 / 去掉红色小球，也可以写这里应该是什么，例如 red brick wall / green grass',
+        check: 'none',
+        note: '',
+    }
     // 旧版本的本地默认提示词：加载配置时清掉，避免用户继续用“clean background”生成人物或图案
     const LEGACY_LOCAL_PROMPTS = [
         'plain empty background matching the scene with soft even lighting and natural color, no objects, no text, no symbols, no dark shadows',
@@ -146,6 +168,8 @@
     let aiEl = null
     let aiSetEl = null
     let aiDlg = null
+    let aiTipEl = null
+    let aiTipBtnEl = null
     let aiTranslateDlg = null
     let aiTranslateSrcEl = null
     let aiTranslateDstEl = null
@@ -188,9 +212,10 @@
     let aiPromptEngine = 'cloud' // 提示词输入框当前对应哪个引擎
     let aiReady = false          // 是否已保存 API Key
     let aiCfgSeq = 0             // 配置读取竞态保护
-    // 最近一次云端 AI 返回的原始 ROI 图与「查看」窗口：只保存压缩后的返回字节和遮罩 PNG，
-    // 点开时再解码，避免长期占用几十 MB 的 canvas 内存。本地 AI 不保存、也不显示该按钮。
-    let lastAiView = null
+    // 最近一次 AI 返回的原始 ROI 图与「查看」窗口：云端 / 本地各存一份，
+    // 按当前启用的模式显示对应的那一份。只保存压缩后的返回字节和遮罩 PNG，
+    // 点开时再解码，避免长期占用几十 MB 的 canvas 内存。
+    let aiViews = { cloud: null, local: null }
     let aiViewEl = null
     let aiResultDlg = null
     let aiResultViewEl = null
@@ -199,16 +224,27 @@
     let aiResultNoteEl = null
     let aiResultBgEl = null
     let aiResultMaskEl = null
-    let aiViewState = null       // { image, mask, width, height, overlay }
+    let aiResultBaseTabEl = null
+    let aiResultMaskTabEl = null
+    let aiResultResultTabEl = null
+    let aiViewMode = 'result'    // 当前查看的是「发送图 / 遮罩 / AI 返回图」
+    let aiViewState = null       // { image, mask, base, width, height, overlay }
+    let aiViewFor = null         // 当前查看窗口对应哪一份返回图（云端 / 本地，解码中也算）
     let aiViewSeq = 0            // 关闭 / 重开竞态保护
 
-    // 本地 AI（ComfyUI + Flux Fill）
+    // 本地 AI（ComfyUI：Flux Fill / Qwen-Image 2.1 / SD Inpainting）
     let aiLocalEl = null
     let aiLocalSetEl = null
     let aiLocalStartEl = null
     let aiLocalLogBtnEl = null
+    // 操作条上的本地 AI 步数选择（第二行，仅本地模式显示）
+    let aiStepFieldEl = null
+    let aiStepEl = null
+    let aiStepSaving = false
     let aiLocalDlg = null
     let aiLocalHelpDlg = null
+    let aiLocalTipEl = null
+    let aiLocalTipBtnEl = null
     let aiLocalDirEl = null
     let aiLocalUrlEl = null
     let aiLocalUnetEl = null
@@ -216,6 +252,7 @@
     let aiLocalT5El = null
     let aiLocalVaeEl = null
     let aiLocalStepsEl = null
+    let aiLocalStepListEl = null
     let aiLocalGuidanceEl = null
     let aiLocalMaxSideEl = null
     let aiLocalSeedEl = null
@@ -227,6 +264,11 @@
     let aiLocalArchEl = null
     let aiLocalCheckpointEl = null
     let aiLocalFluxModelsEl = null
+    let aiLocalQwenModelsEl = null
+    let aiLocalQwenUnetEl = null
+    let aiLocalQwenClipEl = null
+    let aiLocalQwenVaeEl = null
+    let aiLocalPromptNoteEl = null
     let aiLocalSdModelEl = null
     let aiLocalStatusEl = null
     let aiLocalDlgStatusEl = null
@@ -238,7 +280,7 @@
     let localCfg = null
     let localCfgLoaded = false
     let localCfgSeq = 0
-    // 最近一次套用的内置方案：手动改参后下拉会变成「自定义」，重置仍能找回它
+    // 最近一次套用的内置方案：改模型 / 引导 / 最长边后下拉会变成「自定义」，重置仍能找回它
     let lastLocalPresetId = ''
     let localStatus = { state: 'stopped', running: false, starting: false, managed: false, pid: 0 }
     let localStartPending = false
@@ -490,21 +532,143 @@
     function setLocalAiButton(on) {
         if (!aiLocalEl) return
         const label = on
-            ? '本地 AI 填充：已启用，点击关闭（ComfyUI + Flux Fill）'
-            : '本地 AI 填充（ComfyUI + Flux Fill）：已关闭，点击启用'
+            ? '本地 AI 填充：已启用，点击关闭（ComfyUI + Flux Fill / Qwen-Image 2.1）'
+            : '本地 AI 填充（ComfyUI + Flux Fill / Qwen-Image 2.1）：已关闭，点击启用'
         aiLocalEl.setAttribute('aria-pressed', on ? 'true' : 'false')
         aiLocalEl.classList.toggle('on', !!on)
         aiLocalEl.title = label
         aiLocalEl.setAttribute('aria-label', label)
     }
-    function defaultAiPrompt(engine) {
-        return engine === 'local' ? LOCAL_AI_DEFAULT_PROMPT : AI_DEFAULT_PROMPT
+    // 本地 AI 在「查看」窗口里显示的名称（跟着当前模型类型）
+    function localModelLabel() {
+        const a = (localCfg && localCfg.arch) || 'flux'
+        if (a === 'qwen') return 'Qwen-Image 2.1'
+        if (a === 'sd') return 'SD / SDXL Inpainting'
+        return 'Flux Fill'
     }
-    // 本地提示词检查：空 → 必须填写；只写 clean background → 会生成人物；
-    // 写成“去掉球 / remove the ball”这类动作 → 没有交代内容，Flux 同样会自由发挥。
+    // ===== 本地 AI 步数：推荐值来自「配置方案」的 stepOptions =====
+    // 每个模型方案只带 3 个推荐步数（Qwen 8/12/25、Flux 8/12/20、SD 15/25/35），
+    // 不再为步数单独建相近方案；配置里是其它值时在下拉里临时补一项「自定义」。
+    function stepOptionsFor(arch) {
+        const a = arch || (localCfg && localCfg.arch) || 'flux'
+        for (const p of localPresets()) {
+            if (!p || p.arch !== a) continue
+            if (Array.isArray(p.stepOptions) && p.stepOptions.length) {
+                return p.stepOptions
+                    .map((v) => Math.round(Number(v)))
+                    .filter((v) => Number.isFinite(v) && v > 0)
+                    .sort((x, y) => x - y)
+            }
+        }
+        // 兼容旧配置 / 配置还没读回：退回到该架构方案的 steps
+        const list = []
+        for (const p of localPresets()) {
+            if (!p || p.arch !== a) continue
+            const v = Math.round(Number(p.steps))
+            if (Number.isFinite(v) && v > 0 && !list.includes(v)) list.push(v)
+        }
+        if (list.length) return list.sort((x, y) => x - y)
+        return LOCAL_AI_STEP_FALLBACK[a] || LOCAL_AI_STEP_FALLBACK.flux
+    }
+    function stepLabel(v) {
+        if (v === 8) return '8 · 最快'
+        if (v === 12) return '12 · 均衡'
+        if (v === 15) return '15 · 快速'
+        if (v === 20) return '20 · 精细'
+        if (v === 25) return '25 · 质量'
+        if (v === 35) return '35 · 高质量'
+        return String(v)
+    }
+    // 操作条下拉：只显示当前模型类型的推荐步数；配置里是其它值时临时补一项
+    let aiStepOptionsKey = ''
+    function syncLocalStepsUi() {
+        if (!aiStepEl) return
+        const arch = (localCfg && localCfg.arch) || 'flux'
+        const list = stepOptionsFor(arch)
+        const key = arch + ':' + list.join(',')
+        if (key !== aiStepOptionsKey) {
+            aiStepOptionsKey = key
+            aiStepEl.innerHTML = ''
+            for (const v of list) {
+                const o = document.createElement('option')
+                o.value = String(v)
+                o.textContent = stepLabel(v)
+                aiStepEl.appendChild(o)
+            }
+        }
+        const steps = Math.max(1, Math.min(100, Math.round(Number(localCfg && localCfg.steps) || 12)))
+        // 配置里是自定义步数（如 18）时补一个选项，避免下拉显示成别的值
+        const old = aiStepEl.querySelector('option[data-custom="1"]')
+        if (old) old.remove()
+        if (!list.includes(steps)) {
+            const o = document.createElement('option')
+            o.value = String(steps)
+            o.textContent = String(steps) + ' · 自定义'
+            o.dataset.custom = '1'
+            aiStepEl.appendChild(o)
+        }
+        aiStepEl.value = String(steps)
+        aiStepEl.title = '本地 AI 采样步数（' + localModelLabel() + '）：' + list.join(' / ') +
+            '，越少越快。修改后立即保存，下次应用生效（不用重启 ComfyUI）'
+    }
+    // 设置里的步数输入：datalist 跟着模型类型切换，只给 3 个推荐值
+    function updateStepDatalist() {
+        if (!aiLocalStepListEl) return
+        const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
+        aiLocalStepListEl.innerHTML = ''
+        for (const v of stepOptionsFor(arch)) {
+            const o = document.createElement('option')
+            o.value = String(v)
+            o.label = stepLabel(v)
+            aiLocalStepListEl.appendChild(o)
+        }
+    }
+    async function saveLocalSteps(value) {
+        if (!aiStepEl || aiStepSaving) return
+        const steps = Math.max(1, Math.min(100, Math.round(Number(value) || 0)))
+        if (!steps) { syncLocalStepsUi(); return }
+        if (localCfg && Number(localCfg.steps) === steps) return
+        aiStepSaving = true
+        aiStepEl.disabled = true
+        try {
+            // 只把 steps 合并进 comfyui.json，不动目录 / 模型等其它设置
+            const r = await hook.invoke({ type: 'comfyui-config-save', steps })
+            if (r && r.ok) {
+                localCfg = r
+                localCfgLoaded = true
+                if (aiLocalStepsEl) aiLocalStepsEl.value = steps
+                syncLocalStepsUi()
+                info('本地 AI 步数已改为 ' + steps + '，下次应用生效')
+            } else {
+                syncLocalStepsUi()
+                info('步数保存失败：' + ((r && r.err) || '未知错误'))
+            }
+        } catch (e) {
+            syncLocalStepsUi()
+            info('步数保存失败：' + ((e && e.message) || e))
+        } finally {
+            aiStepSaving = false
+            if (aiStepEl) aiStepEl.disabled = busy
+        }
+    }
+    // 当前模型架构对应的提示词配置（由主进程 comfyui.js 的 PROMPT_SPECS 下发，界面只读展示）
+    function localPromptSpec(arch) {
+        const a = arch || (localCfg && localCfg.arch) || 'flux'
+        const all = localCfg && localCfg.promptSpecs
+        const spec = all && all[a]
+        if (spec && typeof spec === 'object') return spec
+        return a === 'qwen' ? QWEN_PROMPT_FALLBACK : LOCAL_PROMPT_FALLBACK
+    }
+    function defaultAiPrompt(engine) {
+        return engine === 'local' ? String(localPromptSpec().default || '') : AI_DEFAULT_PROMPT
+    }
+    // 本地提示词检查：空 → 必须填写；Flux / SD 只写 clean background → 会生成人物；
+    // 写成“去掉球 / remove the ball”这类动作 → 没有交代内容，模型同样会自由发挥。
+    // Qwen-Image 2.1 是编辑模型，check = 'none'：允许动作指令（去掉水印 / remove the watermark），只拦截空提示词。
     function localPromptProblem(text) {
         const p = String(text || '').trim()
         if (!p) return 'empty'
+        if (localPromptSpec().check === 'none') return ''
         // 先去掉「clean background」这类笼统说法再找具体名词，否则 background 里的 ground
         // 会被当成「地面」，让只写了 clean background 的提示词蒙混过关。
         const rest = p.replace(new RegExp(LOCAL_PROMPT_VAGUE.source, 'gi'), ' ')
@@ -513,15 +677,16 @@
         if (LOCAL_PROMPT_ACTION.test(p)) return 'action'
         return ''
     }
-    // 本地模式提示词必须写背景内容，输入框的占位提示和悬停说明跟着模式切换
+    // 本地模式提示词必须写背景内容，输入框的占位提示和悬停说明跟着模型类型切换
     function updatePromptHint() {
         if (!aiPromptEl) return
         const local = aiPromptEngine === 'local'
+        const spec = localPromptSpec()
         aiPromptEl.placeholder = local
-            ? '正向提示词：这里应该是什么，例如 red brick wall with mortar lines'
+            ? (spec.placeholder || LOCAL_PROMPT_FALLBACK.placeholder)
             : '描述涂抹区域要生成什么；留空使用默认语句'
         aiPromptEl.title = local
-            ? 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳'
+            ? (spec.title || LOCAL_PROMPT_FALLBACK.title)
             : '提示词会保存在本机；留空使用默认语句'
     }
     // ===== 提示词翻译方式（默认词库 + MyMemory，可选离线或百炼 AI）=====
@@ -701,12 +866,14 @@
         }
         return String(aiPromptValues[e] || '').trim() || defaultAiPrompt(e)
     }
-    // 第二行的按钮只在对应模式开启时出现：云端齿轮跟云端 AI，本地齿轮 / 日志 / 重启跟本地 AI
+    // 第二行的按钮只在对应模式开启时出现：云端齿轮跟云端 AI，本地齿轮 / 日志 / 重启 / 步数跟本地 AI
     function updateAiToolsVisibility() {
         if (aiSetEl) aiSetEl.classList.toggle('hidden', !aiOn())
         if (aiLocalSetEl) aiLocalSetEl.classList.toggle('hidden', !localAiOn())
         if (aiLocalLogBtnEl) aiLocalLogBtnEl.classList.toggle('hidden', !localAiOn())
         if (aiLocalStartEl) aiLocalStartEl.classList.toggle('hidden', !localAiOn())
+        if (aiStepFieldEl) aiStepFieldEl.classList.toggle('hidden', !localAiOn())
+        if (localAiOn()) syncLocalStepsUi()
     }
     function updatePromptRow() {
         if (aiPromptRowEl) aiPromptRowEl.classList.toggle('hidden', !aiAnyOn())
@@ -714,18 +881,26 @@
         updateAiViewBtn()
     }
     function hasAiView() {
-        return !!(lastAiView && lastAiView.bytes && lastAiView.bytes.length)
+        return !!(currentAiView() && currentAiView().bytes && currentAiView().bytes.length)
     }
-    // 「查看」只用于云端 AI：本地 ComfyUI 的返回图可以在本地直接查看，
-    // 这里按用户要求不在本地模式显示；切回云端 AI 时才出现最近一次云端返回图。
+    // 当前模式对应的返回图：云端 / 本地分开保存，切换模式时显示各自的最近一次结果
+    function currentAiView() {
+        return aiViews[localAiOn() ? 'local' : 'cloud'] || null
+    }
+    // 「查看」云端和本地模式都提供：切到哪个模式就显示哪个模式最近一次的返回图
     function updateAiViewBtn() {
         if (!aiViewEl) return
-        const has = aiOn() && hasAiView()
+        const v = currentAiView()
+        const has = aiAnyOn() && !!(v && v.bytes && v.bytes.length)
+        // 切换云端 / 本地后，已打开的窗口还停在上一次的模式上：直接关掉，避免看到错位的遮罩
+        if (aiResultDlg && !aiResultDlg.classList.contains('hidden') && aiViewFor !== v) {
+            closeAiResultView()
+        }
         aiViewEl.classList.toggle('hidden', !has)
         aiViewEl.disabled = !has
         if (has) {
-            const v = lastAiView
-            aiViewEl.title = '查看最近一次云端 AI 返回的原始图片（' + v.width + '×' + v.height +
+            aiViewEl.title = '查看最近一次' + (localAiOn() ? '本地' : '云端') +
+                ' AI 的发送图、遮罩和返回图（返回 ' + v.width + '×' + v.height +
                 '，不参与合成；可叠加红色遮罩检查阴影 / 接缝）'
         }
     }
@@ -1021,7 +1196,7 @@
         }
         if (aiLocalEl && !localAiOn()) {
             const extra = localStatus.running ? '（ComfyUI 已运行）' : ''
-            aiLocalEl.title = '本地 AI 填充（ComfyUI + Flux Fill）：已关闭，点击启用' + extra
+            aiLocalEl.title = '本地 AI 填充（ComfyUI + Flux Fill / Qwen-Image 2.1）：已关闭，点击启用' + extra
         }
     }
     async function refreshLocalStatus() {
@@ -1041,6 +1216,9 @@
             if (seq === localCfgSeq && r && r.ok) {
                 localCfg = r
                 localCfgLoaded = true
+                // 提示词写法跟着模型类型走：配置加载后刷新占位提示和悬停说明
+                updatePromptHint()
+                syncLocalStepsUi()
             }
         } catch (e) { /* 保持上一次配置 */ }
         return localCfg
@@ -1223,7 +1401,7 @@
     function findLocalPreset(id) {
         return localPresets().find((p) => p && p.id === id) || null
     }
-    // 当前表单和哪个内置方案完全一致；不一致就是自定义
+    // 当前表单和哪个内置方案一致（步数不参与匹配，改步数仍算同一方案）；不一致就是自定义
     function matchLocalPreset() {
         const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
         const checkpoint = aiLocalCheckpointEl ? aiLocalCheckpointEl.value.trim() : ''
@@ -1231,14 +1409,20 @@
         const clipL = aiLocalClipEl ? aiLocalClipEl.value.trim() : ''
         const t5 = aiLocalT5El ? aiLocalT5El.value.trim() : ''
         const vae = aiLocalVaeEl ? aiLocalVaeEl.value.trim() : ''
-        const steps = aiLocalStepsEl ? Number(aiLocalStepsEl.value) : NaN
+        const qwenUnet = aiLocalQwenUnetEl ? aiLocalQwenUnetEl.value.trim() : ''
+        const qwenClip = aiLocalQwenClipEl ? aiLocalQwenClipEl.value.trim() : ''
+        const qwenVae = aiLocalQwenVaeEl ? aiLocalQwenVaeEl.value.trim() : ''
         const guidance = aiLocalGuidanceEl ? Number(aiLocalGuidanceEl.value) : NaN
         const maxSide = aiLocalMaxSideEl ? Number(aiLocalMaxSideEl.value) : NaN
         for (const p of localPresets()) {
             if ((p.arch || 'flux') !== arch) continue
-            if (Number(p.steps) !== steps || Number(p.guidance) !== guidance || Number(p.maxSide) !== maxSide) continue
+            // 步数不再参与方案匹配：前台随时改步数（如 Qwen 25 → 12）仍然属于同一个方案，
+            // 避免改个步数就掉到「自定义」；点「重置」仍会恢复方案推荐的步数。
+            if (Number(p.guidance) !== guidance || Number(p.maxSide) !== maxSide) continue
             if (arch === 'sd') {
                 if ((p.checkpoint || '') !== checkpoint) continue
+            } else if (arch === 'qwen') {
+                if (p.qwenUnet !== qwenUnet || p.qwenClip !== qwenClip || p.qwenVae !== qwenVae) continue
             } else if (p.unet !== unet || p.clipL !== clipL || p.t5 !== t5 || p.vae !== vae) {
                 continue
             }
@@ -1246,11 +1430,22 @@
         }
         return null
     }
-    // 模型类型切换：Flux 显示四个模型名，SD / SDXL 只显示一个 checkpoint
+    // 模型类型切换：Flux 显示四个模型名，Qwen 显示扩散模型 + 文本编码器 + VAE，SD / SDXL 只显示一个 checkpoint
     function updateArchFields() {
         const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
         if (aiLocalFluxModelsEl) aiLocalFluxModelsEl.classList.toggle('hidden', arch !== 'flux')
+        if (aiLocalQwenModelsEl) aiLocalQwenModelsEl.classList.toggle('hidden', arch !== 'qwen')
         if (aiLocalSdModelEl) aiLocalSdModelEl.classList.toggle('hidden', arch !== 'sd')
+        updateLocalPromptNote()
+        updateStepDatalist()
+    }
+    // 设置里只读显示当前模型对提示词的要求（提示词写法来自主进程的模型配置）
+    function updateLocalPromptNote() {
+        if (!aiLocalPromptNoteEl) return
+        const spec = localPromptSpec(aiLocalArchEl ? aiLocalArchEl.value : 'flux')
+        aiLocalPromptNoteEl.textContent = spec.note || ''
+        aiLocalPromptNoteEl.title = spec.title || ''
+        aiLocalPromptNoteEl.classList.toggle('hidden', !spec.note)
     }
     // 手动切换模型类型时给一套该架构的常用参数（用户还可以再改）
     function applyArchDefaults(arch) {
@@ -1258,6 +1453,10 @@
             if (aiLocalStepsEl) aiLocalStepsEl.value = 25
             if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 7
             if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = 768
+        } else if (arch === 'qwen') {
+            if (aiLocalStepsEl) aiLocalStepsEl.value = 25
+            if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 1
+            if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = 1024
         } else {
             if (aiLocalStepsEl) aiLocalStepsEl.value = 12
             if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 30
@@ -1308,7 +1507,7 @@
         applyLocalPreset(p.id)
         setLocalDlgStatus('已恢复「' + (p.name || p.id) + '」的推荐值，点「保存」后生效', 'ok')
     }
-    // 手动改了任意模型名 / 参数后同步下拉：匹配到内置方案就显示方案名，否则显示自定义
+    // 手动改了模型名 / 引导 / 最长边后同步下拉：匹配到内置方案就显示方案名，否则显示自定义
     function syncPresetFromFields() {
         if (!aiLocalPresetEl) return
         const p = matchLocalPreset()
@@ -1337,12 +1536,15 @@
         }
         if (aiLocalPresetEl) aiLocalPresetEl.value = p.id
         lastLocalPresetId = p.id
-        if (aiLocalArchEl) aiLocalArchEl.value = p.arch === 'sd' ? 'sd' : 'flux'
+        if (aiLocalArchEl) aiLocalArchEl.value = p.arch === 'sd' || p.arch === 'qwen' ? p.arch : 'flux'
         updateArchFields()
         if (aiLocalUnetEl) aiLocalUnetEl.value = p.unet || ''
         if (aiLocalClipEl) aiLocalClipEl.value = p.clipL || ''
         if (aiLocalT5El) aiLocalT5El.value = p.t5 || ''
         if (aiLocalVaeEl) aiLocalVaeEl.value = p.vae || ''
+        if (aiLocalQwenUnetEl) aiLocalQwenUnetEl.value = p.qwenUnet || ''
+        if (aiLocalQwenClipEl) aiLocalQwenClipEl.value = p.qwenClip || ''
+        if (aiLocalQwenVaeEl) aiLocalQwenVaeEl.value = p.qwenVae || ''
         if (aiLocalCheckpointEl) aiLocalCheckpointEl.value = p.checkpoint || ''
         if (aiLocalStepsEl) aiLocalStepsEl.value = p.steps
         if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = p.guidance
@@ -1353,6 +1555,7 @@
     }
     async function openLocalSettings() {
         if (!active || !aiLocalDlg) return
+        setTipOpen(aiLocalTipEl, aiLocalTipBtnEl, false)
         if (aiDlg) aiDlg.classList.add('hidden')
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
@@ -1362,13 +1565,16 @@
         const c = localCfg || {}
         aiLocalDirEl.value = c.dir || ''
         aiLocalUrlEl.value = c.url || 'http://127.0.0.1:8188'
-        if (aiLocalArchEl) aiLocalArchEl.value = c.arch === 'sd' ? 'sd' : 'flux'
+        if (aiLocalArchEl) aiLocalArchEl.value = c.arch === 'sd' || c.arch === 'qwen' ? c.arch : 'flux'
         if (aiLocalCheckpointEl) aiLocalCheckpointEl.value = c.checkpoint || ''
         updateArchFields()
         aiLocalUnetEl.value = c.unet || ''
         aiLocalClipEl.value = c.clipL || ''
         aiLocalT5El.value = c.t5 || ''
         aiLocalVaeEl.value = c.vae || ''
+        if (aiLocalQwenUnetEl) aiLocalQwenUnetEl.value = c.qwenUnet || ''
+        if (aiLocalQwenClipEl) aiLocalQwenClipEl.value = c.qwenClip || ''
+        if (aiLocalQwenVaeEl) aiLocalQwenVaeEl.value = c.qwenVae || ''
         aiLocalStepsEl.value = c.steps || 12
         aiLocalGuidanceEl.value = c.guidance == null ? 30 : c.guidance
         aiLocalMaxSideEl.value = c.maxSide || 1024
@@ -1394,6 +1600,9 @@
             t5: String(aiLocalT5El.value || '').trim(),
             vae: String(aiLocalVaeEl.value || '').trim(),
             checkpoint: String(aiLocalCheckpointEl ? aiLocalCheckpointEl.value : '').trim(),
+            qwenUnet: String(aiLocalQwenUnetEl ? aiLocalQwenUnetEl.value : '').trim(),
+            qwenClip: String(aiLocalQwenClipEl ? aiLocalQwenClipEl.value : '').trim(),
+            qwenVae: String(aiLocalQwenVaeEl ? aiLocalQwenVaeEl.value : '').trim(),
             steps: Number(aiLocalStepsEl.value),
             guidance: Number(aiLocalGuidanceEl.value),
             maxSide: Number(aiLocalMaxSideEl.value),
@@ -1416,6 +1625,10 @@
             }
             localCfg = r
             localCfgLoaded = true
+            // 模型类型 / 提示词配置可能变了：同步输入框的占位提示、悬停说明和设置里的只读提示
+            updatePromptHint()
+            updateLocalPromptNote()
+            syncLocalStepsUi()
             if (keepOpen) setLocalDlgStatus('设置已保存', 'ok')
             else closeLocalSettings()
             info(keepOpen ? '本地 AI 设置已保存，继续启动' : '本地 AI 设置已保存')
@@ -1687,8 +1900,19 @@
             if (!r || !r.ok) info((r && r.err) || '打开 ComfyUI 目录失败')
         }).catch(() => info('打开 ComfyUI 目录失败'))
     }
+    // 设置弹窗顶部的说明默认收起，点标题旁的问号才展开
+    function setTipOpen(box, btn, open) {
+        if (box) box.classList.toggle('hidden', !open)
+        if (btn) {
+            const label = open ? '隐藏说明' : '显示说明'
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false')
+            btn.title = label
+            btn.setAttribute('aria-label', label)
+        }
+    }
     async function openAiSettings() {
         if (!active || !aiDlg) return
+        setTipOpen(aiTipEl, aiTipBtnEl, false)
         if (aiHelpDlg) aiHelpDlg.classList.add('hidden')
         if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
@@ -2138,7 +2362,7 @@
         if (qualityEl) {
             qualityEl.disabled = busy || aiAnyOn()
             qualityEl.title = aiAnyOn()
-                ? (localAiOn() ? '本地 AI 由 Flux Fill 处理，质量档位不生效' : 'AI 填充由服务端模型处理，质量档位不生效')
+                ? (localAiOn() ? '本地 AI 由 ComfyUI 模型处理，质量档位不生效' : 'AI 填充由服务端模型处理，质量档位不生效')
                 : '快速适合小瑕疵；标准适合大多数场景；高质量更慢'
         }
         if (modeMaskEl) modeMaskEl.disabled = busy || aiAnyOn()
@@ -2156,6 +2380,7 @@
         if (aiLocalSetEl) aiLocalSetEl.disabled = busy
         if (aiLocalStartEl) aiLocalStartEl.disabled = busy || localStartPending || (localStatus.starting && !localStatus.adopted)
         if (aiPromptEl) aiPromptEl.disabled = busy
+        if (aiStepEl) aiStepEl.disabled = busy || aiStepSaving
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
         // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边）
@@ -2555,12 +2780,15 @@
         })
     }
 
-    // ===== 查看云端 AI 返回原图 =====
-    // 只读诊断窗口：显示最近一次云端 AI 返回的 ROI 原图，保留透明通道并可叠加红色遮罩，
-    // 用来判断阴影是返回图本身带的、还是遮罩没覆盖到物体投影。返回字节在应用成功时保存，
-    // 打开窗口时才解码；关闭时释放 ImageBitmap 与叠加画布。本地 AI 不提供此查看窗口。
+    // ===== 查看 AI 返回原图（云端 / 本地） =====
+    // 只读诊断窗口：显示最近一次 AI 返回的 ROI 原图，保留透明通道并可叠加红色遮罩，
+    // 用来判断阴影 / 涂抹痕迹是返回图本身带的、还是遮罩没覆盖到物体投影。返回字节在应用成功时保存，
+    // 打开窗口时才解码；关闭时释放 ImageBitmap 与叠加画布。云端和本地各保存一份。
     function aiViewMetaText(v) {
-        const parts = ['云端 AI（' + (v.model || 'wanx2.1-imageedit') + '）',
+        const engine = v.engine === 'local'
+            ? '本地 AI（ComfyUI · ' + (v.model || '本地模型') + '）'
+            : '云端 AI（' + (v.model || 'wanx2.1-imageedit') + '）'
+        const parts = [engine,
             '返回 ' + v.width + '×' + v.height, 'ROI ' + v.roiW + '×' + v.roiH]
         if (v.width !== v.roiW || v.height !== v.roiH) parts.push('贴回时缩放')
         if (v.useFull) parts.push('整图上传')
@@ -2595,18 +2823,58 @@
         const bg = (aiResultBgEl && aiResultBgEl.value) || 'checker'
         aiResultViewEl.className = 'ai-result-view bg-' + bg
     }
+    // 当前视图的说明文字：发送图 / 遮罩 / 返回图各说各的，避免把遮罩当成返回图
+    function aiViewNoteText() {
+        const v = aiViewFor
+        if (!v) return ''
+        if (aiViewMode === 'base') {
+            return '这是实际发送给 AI 的 ROI 图（JPEG 压缩，不含遮罩）。遮罩作为单独的 PNG 一起上传，模型只在遮罩内重绘。'
+        }
+        if (aiViewMode === 'mask') {
+            return '随图上传的遮罩：白色是交给模型重绘的区域（来自红色涂抹范围）。本地 AI 会先把遮罩向外扩一圈，上传的仍是黑白二值遮罩。'
+        }
+        return '这是' + (v.engine === 'local' ? '本地 AI（ComfyUI）' : '云端 AI') +
+            '直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
+            '软件只把红色遮罩内的像素贴回原图（边缘 1px 羽化），遮罩外的原图以及返回图里的透明像素都会保留；' +
+            '如果阴影落在遮罩外，把物体投影一起涂进红色区域再应用。'
+    }
+    function syncAiViewTabs() {
+        const tabs = [
+            ['base', aiResultBaseTabEl],
+            ['mask', aiResultMaskTabEl],
+            ['result', aiResultResultTabEl],
+        ]
+        for (const [mode, btn] of tabs) {
+            if (!btn) continue
+            const on = aiViewMode === mode
+            btn.classList.toggle('on', on)
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false')
+            if (mode === 'base' && aiViewFor) btn.disabled = !aiViewFor.baseBytes
+            if (mode === 'mask' && aiViewFor) btn.disabled = !aiViewFor.maskBytes
+        }
+        // 红色遮罩叠加只对返回图有意义：发送图本身没有遮罩，遮罩视图已经是遮罩本身
+        if (aiResultMaskEl) aiResultMaskEl.disabled = aiViewMode !== 'result' || !(aiViewState && aiViewState.mask)
+        if (aiResultNoteEl) aiResultNoteEl.textContent = aiViewNoteText()
+    }
+    function setAiViewMode(mode) {
+        aiViewMode = mode
+        syncAiViewTabs()
+        drawAiView()
+    }
     function drawAiView() {
         const st = aiViewState
         if (!st || !aiResultCanvasEl) return
-        const w = st.width
-        const h = st.height
+        const img = aiViewMode === 'mask' ? st.mask : (aiViewMode === 'base' ? st.base : st.image)
+        if (!img) return
+        const w = img.width || img.naturalWidth || st.width
+        const h = img.height || img.naturalHeight || st.height
         if (!w || !h) return
         if (aiResultCanvasEl.width !== w) aiResultCanvasEl.width = w
         if (aiResultCanvasEl.height !== h) aiResultCanvasEl.height = h
         const ctx = aiResultCanvasEl.getContext('2d')
         ctx.clearRect(0, 0, w, h)
-        ctx.drawImage(st.image, 0, 0, w, h)
-        if (aiResultMaskEl && aiResultMaskEl.checked && st.mask) {
+        ctx.drawImage(img, 0, 0, w, h)
+        if (aiViewMode === 'result' && aiResultMaskEl && aiResultMaskEl.checked && st.mask) {
             if (!st.overlay || st.overlay.width !== w || st.overlay.height !== h) {
                 st.overlay = buildAiMaskOverlay(st.mask, w, h)
             }
@@ -2616,7 +2884,7 @@
     function closeAiResultView() {
         aiViewSeq++
         if (aiViewState) {
-            for (const b of [aiViewState.image, aiViewState.mask]) {
+            for (const b of [aiViewState.image, aiViewState.mask, aiViewState.base]) {
                 if (b && typeof b.close === 'function') {
                     try { b.close() } catch (e) { /* 忽略 */ }
                 }
@@ -2630,11 +2898,13 @@
             aiResultCanvasEl.height = 0
         }
         if (aiResultDlg) aiResultDlg.classList.add('hidden')
+        aiViewFor = null
     }
     async function openAiResultView() {
-        if (!active || !aiOn() || !aiResultDlg || !hasAiView()) return
-        const v = lastAiView
+        if (!active || !aiAnyOn() || !aiResultDlg || !hasAiView()) return
+        const v = currentAiView()
         closeAiResultView()
+        aiViewFor = v
         const seq = aiViewSeq
         aiResultDlg.classList.remove('hidden')
         if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v) + ' · 正在解码…'
@@ -2646,14 +2916,17 @@
         if (aiResultBgEl) aiResultBgEl.value = 'checker'
         applyAiResultBg()
         try {
-            const [image, mask] = await Promise.all([
+            const [image, mask, base] = await Promise.all([
                 decodeAiImage(new Blob([v.bytes], { type: v.mime || 'image/png' })),
                 v.maskBytes
                     ? decodeAiImage(new Blob([v.maskBytes], { type: 'image/png' }))
                     : Promise.resolve(null),
+                v.baseBytes
+                    ? decodeAiImage(new Blob([v.baseBytes], { type: v.baseMime || 'image/jpeg' }))
+                    : Promise.resolve(null),
             ])
             if (seq !== aiViewSeq || !active) {
-                for (const b of [image, mask]) {
+                for (const b of [image, mask, base]) {
                     if (b && typeof b.close === 'function') {
                         try { b.close() } catch (e) { /* 忽略 */ }
                     }
@@ -2663,17 +2936,14 @@
             aiViewState = {
                 image,
                 mask,
+                base,
                 width: image.width || image.naturalWidth || v.width,
                 height: image.height || image.naturalHeight || v.height,
                 overlay: null,
             }
             if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v)
-            if (aiResultNoteEl) {
-                aiResultNoteEl.textContent = '这是云端 AI 直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
-                    '软件只把红色遮罩内的像素贴回原图（边缘 1.5px 羽化），遮罩外的原图以及返回图里的透明像素都会保留；' +
-                    '如果阴影落在遮罩外，把物体投影一起涂进红色区域再应用。'
-            }
-            drawAiView()
+            // 每次打开都从返回图开始，再按需切到发送图 / 遮罩
+            setAiViewMode('result')
         } catch (e) {
             if (seq !== aiViewSeq) return
             if (aiResultMetaEl) {
@@ -2688,33 +2958,35 @@
         }, 0)
     }
 
-    // AI 填充：把 ROI 做成「原图 + 黑白遮罩」交给云端（通义万相）或本机 ComfyUI（Flux Fill），
+    // AI 填充：把 ROI 做成「原图 + 遮罩（黑白 / 灰度）」交给云端（通义万相）或本机 ComfyUI，
     // 结果按遮罩贴回 ROI。只取遮罩内的像素，遮罩外保持原图（模型即使改了背景也不会写到画面里）。
     async function applyAi() { return applyAiEngine(false) }
     async function applyLocalAi() { return applyAiEngine(true) }
     async function applyAiEngine(isLocal) {
         if (!active || busy || !maskCanvas || !fullImage) return
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
-        // 本地 Flux Fill 不会自动猜背景：提示词太空泛 / 写成动作时会生成人物或图案，先拦下来
+        // 本地模型提示词检查放在读取配置之后：Qwen 允许动作指令，Flux / SD 仍要求正向内容，
+        // 检查规则跟着当前模型类型走，避免配置还没读回时用 Flux 的规则误拦 Qwen。
         if (isLocal) {
+            if (!localCfg) await refreshLocalConfig()
             const problem = localPromptProblem(currentAiPrompt('local'))
             if (problem) {
                 if (problem === 'empty') {
-                    info('本地 AI 需要正向提示词：请描述这里应该是什么，例如 red brick wall / green grass / blue sky')
-                    setStatus('本地 AI：请先填写要生成的内容')
+                    const qwen = localCfg && localCfg.arch === 'qwen'
+                    info(qwen
+                        ? '本地 AI 需要一句编辑指令：可以写「去掉水印 / remove the watermark」，也可以写这里应该是什么，例如 red brick wall / green grass'
+                        : '本地 AI 需要正向提示词：请描述这里应该是什么，例如 red brick wall / green grass / blue sky')
+                    setStatus(qwen ? '本地 AI：请先填写编辑指令' : '本地 AI：请先填写要生成的内容')
                 } else if (problem === 'action') {
-                    info('这是动作指令：ComfyUI 要写正向提示词，描述该处应有的内容。例如把「去掉红球」写成 red brick wall with white mortar lines，修改后再点应用')
+                    info('这是动作指令：Flux / SD 要写「这里应该是什么」。例如把「去掉红球」写成 red brick wall with white mortar lines，修改后再点应用')
                     setStatus('本地 AI：请改成正向提示词')
                 } else {
-                    info('提示词没有说明内容：只写 clean background 会让 Flux 生成人物或图案。请描述这里应该是什么，例如 red brick wall / green grass，修改后再点应用')
+                    info('提示词没有说明内容：只写 clean background 会让 Flux / SD 生成人物或图案。请描述这里应该是什么，例如 red brick wall / green grass，修改后再点应用')
                     setStatus('本地 AI：请描述要生成的内容')
                 }
                 try { aiPromptEl.focus() } catch (e) { /* 忽略 */ }
                 return
             }
-        }
-        if (isLocal) {
-            if (!localCfg) await refreshLocalConfig()
             if (localDirMissing()) {
                 promptLocalDir()
                 await openLocalSettings()
@@ -2784,7 +3056,7 @@
         const rh = box.y1 - box.y0 + 1
 
         // 上传尺寸：云端长边不超过 2048，本地默认 1024（可在本地 AI 设置里改）；
-        // 小图 / 细长 ROI 放大到短边至少 512。本地再对齐到 8 的倍数，减少 Flux VAE 裁边。
+        // 小图 / 细长 ROI 放大到短边至少 512。本地再按模型对齐（Flux 8 / Qwen 32），减少贴回时的缩放。
         const maxSide = isLocal
             ? Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, (localCfg && localCfg.maxSide) || 1024))
             : AI_MAX_SIDE
@@ -2798,8 +3070,10 @@
         let aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rw * scale)))
         let ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(rh * scale)))
         if (isLocal) {
-            aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(aw / 8) * 8))
-            ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(ah / 8) * 8))
+            // 本地再对齐：Qwen-Image 2.1 的参考图按 32 对齐，先对齐可减少贴回时缩放；Flux 对齐到 8
+            const align = localCfg && localCfg.arch === 'qwen' ? 32 : 8
+            aw = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(aw / align) * align))
+            ah = Math.max(AI_MIN_SIDE, Math.min(AI_API_MAX_SIDE, Math.round(ah / align) * align))
         }
 
         busy = true
@@ -2834,10 +3108,11 @@
             mrctx.imageSmoothingEnabled = true
             mrctx.drawImage(maskCanvas, box.x0, box.y0, rw, rh, 0, 0, aw, ah)
 
-            // 本地 Flux：把遮罩整体向外膨胀一圈（模糊后按低阈值二值化），上传和贴回都用膨胀后的遮罩。
+            // 本地非 SD 架构（Flux / Qwen）：把遮罩整体向外膨胀一圈（模糊后按低阈值二值化），上传和贴回都用膨胀后的遮罩。
             // 物体边缘常带抗锯齿、暗边和投影，这些东西往往落在涂抹范围外；只按涂抹范围贴回，
             // 就会在原地留下一圈暗色描边 / 残留阴影，看起来像没修干净。
-            const localFlux = isLocal && !(localCfg && localCfg.arch === 'sd')
+            const arch = localCfg && localCfg.arch
+            const localFlux = isLocal && arch !== 'sd'
             let mdata = mrctx.getImageData(0, 0, aw, ah)
             if (localFlux) {
                 const growSrc = document.createElement('canvas')
@@ -2877,7 +3152,6 @@
             }
             const bwData = new Uint8ClampedArray(aw * ah * 4)
             const alphaData = new Uint8ClampedArray(aw * ah * 4)
-            const maskPixels = new Uint8Array(aw * ah)
             let maskCount = 0
             for (let i = 0; i < aw * ah; i++) {
                 const a = mdata.data[i * 4 + 3]
@@ -2891,7 +3165,6 @@
                 alphaData[i * 4 + 1] = 255
                 alphaData[i * 4 + 2] = 255
                 alphaData[i * 4 + 3] = v
-                maskPixels[i] = isMask ? 1 : 0
                 if (isMask) maskCount++
             }
             if (!maskCount) throw new Error('没有可用的移除区域，请重新涂抹红色遮罩')
@@ -2903,6 +3176,10 @@
             maskAlpha.width = aw
             maskAlpha.height = ah
             maskAlpha.getContext('2d').putImageData(new ImageData(alphaData, aw, ah), 0, 0)
+            // 上传的遮罩保持二值（只做外扩）：再模糊会让 ComfyUI 的 noise mask 在边界出现
+            // 半原图 / 半噪声的过渡带，模型容易顺着原水印描出一圈淡淡的残影。
+            // 贴回时的接缝改由下面 1px 的合成羽化处理。
+            const maskUpload = maskBW
 
             // 3) 源图缩放到上传尺寸：原图用 JPEG 控制体积，遮罩用 PNG 保持纯黑白
             const aiBase = document.createElement('canvas')
@@ -2915,42 +3192,14 @@
             actx.fillRect(0, 0, aw, ah)
             actx.drawImage(src, 0, 0, rw, rh, 0, 0, aw, ah)
 
-            // 云端 AI 先在本机用 PatchMatch 把遮罩区域粗填一遍，再上传给服务商：
-            // 这样 base 图里不会还留着球/划痕，模型无法把待移除物体当参考。
-            // 本地 Flux Fill 原生支持遮罩条件，不需要预填充，可省一次本机计算。
-            if (!isLocal) try {
-                setStatus('AI 预处理：本机填充遮罩…')
-                const baseData = actx.getImageData(0, 0, aw, ah).data
-                const baseRgba = new Uint8Array(baseData.buffer, baseData.byteOffset, baseData.byteLength)
-                const pre = await hook.invoke({
-                    type: 'inpaint-run',
-                    width: aw,
-                    height: ah,
-                    rgba: baseRgba,
-                    mask: maskPixels,
-                    options: QUALITY.fast,
-                })
-                if (!active || token !== session) return
-                const preBytes = pre && pre.ok ? asBytes(pre.data) : null
-                if (preBytes && preBytes.length >= aw * ah * 4) {
-                    const preData = new ImageData(
-                        new Uint8ClampedArray(preBytes.buffer, preBytes.byteOffset, aw * ah * 4), aw, ah)
-                    const preCanvas = document.createElement('canvas')
-                    preCanvas.width = aw
-                    preCanvas.height = ah
-                    preCanvas.getContext('2d').putImageData(preData, 0, 0)
-                    // 预填结果可能带透明像素，垫白后再画，避免 JPEG 把透明处压成黑
-                    actx.fillStyle = '#fff'
-                    actx.fillRect(0, 0, aw, ah)
-                    actx.drawImage(preCanvas, 0, 0)
-                }
-            } catch (e) { /* 预填充失败则退回原图 */ }
-
+            // 不再在发送前用本机 PatchMatch 预填遮罩：云端 wanx2.1-imageedit（description_edit_with_mask）
+            // 和本地 ComfyUI（Flux Fill / SD / Qwen 的 SetLatentNoiseMask）都支持遮罩条件，直接上传
+            // 原图 + 遮罩即可。预填会把 PatchMatch 的纹理 / 结构错误一起喂给模型，大块水印下反而更乱。
             setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') +
                 (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）')) + '…')
             const [imgBytes, maskBytes] = await Promise.all([
                 canvasToBytes(aiBase, 'image/jpeg', 0.92),
-                canvasToBytes(maskBW, 'image/png', 1),
+                canvasToBytes(maskUpload, 'image/png', 1),
             ])
             ensureAiPrompt(isLocal ? 'local' : 'cloud')
             saveCfg()
@@ -2993,7 +3242,7 @@
                 return
             }
 
-            // 4) 结果只取遮罩内（羽化 1.5px 避免硬边），遮罩外保留原 ROI
+            // 4) 结果只取遮罩内（只留 1px 羽化防锯齿），遮罩外保留原 ROI
             const bmp = await decodeAiImage(new Blob([bytes], { type: res.mime || 'image/png' }))
             // 远端可能返回和上传 ROI 不同的宽高（例如补成正方形）；记下原始尺寸，
             // 「查看」里会标明贴回时是否发生缩放，方便判断接缝 / 变形。
@@ -3037,7 +3286,9 @@
             feather.height = ah
             const fctx = feather.getContext('2d')
             fctx.imageSmoothingEnabled = true
-            try { fctx.filter = 'blur(1.5px)' } catch (e) { /* 旧内核忽略 */ }
+            // 羽化只留 1px：再大就会把遮罩边缘的原图像素按比例混回来，
+            // 去水印时表现为重新出现一圈淡淡的文字 / 描边痕迹。
+            try { fctx.filter = 'blur(1px)' } catch (e) { /* 旧内核忽略 */ }
             fctx.drawImage(maskAlpha, 0, 0)
             cctx.drawImage(feather, 0, 0)
             cctx.globalCompositeOperation = 'source-over'
@@ -3056,23 +3307,25 @@
             sourceBox = null
             rebuildMask()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
-            // 只保留云端 AI 的返回图供「查看」使用；本地 AI 不显示该按钮，
-            // 也不要用本地结果覆盖上一次云端返回图。
-            if (!isLocal) {
-                lastAiView = {
-                    bytes,
-                    mime: res.mime || 'image/png',
-                    width: remoteW,
-                    height: remoteH,
-                    roiW: aw,
-                    roiH: ah,
-                    model: (aiCfg && aiCfg.model) || 'wanx2.1-imageedit',
-                    useFull: !!useFull,
-                    elapsedMs: ms,
-                    maskBytes,
-                }
-                updateAiViewBtn()
+            // 云端 / 本地各保留一份返回图供「查看」使用，互不覆盖；
+            // 切换模式时 updateAiViewBtn 会显示各自最近一次的结果。
+            aiViews[isLocal ? 'local' : 'cloud'] = {
+                bytes,
+                mime: res.mime || 'image/png',
+                width: remoteW,
+                height: remoteH,
+                roiW: aw,
+                roiH: ah,
+                engine: isLocal ? 'local' : 'cloud',
+                model: isLocal ? localModelLabel() : ((aiCfg && aiCfg.model) || 'wanx2.1-imageedit'),
+                useFull: !!useFull,
+                elapsedMs: ms,
+                // 「查看」里对照用：实际发出的 ROI 图、随图上传的遮罩、返回图各一份
+                maskBytes,
+                baseBytes: imgBytes,
+                baseMime: 'image/jpeg',
             }
+            updateAiViewBtn()
             setStatus((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
                 (ms ? '（' + Math.round(ms / 1000) + ' 秒）' : '') + '，可保存或继续涂抹')
             info((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
@@ -3183,7 +3436,7 @@
         eraseStrokes = []
         curStroke = null
         resultPatches = []
-        lastAiView = null
+        aiViews = { cloud: null, local: null }
         closeAiResultView()
         updateAiViewBtn()
         maskBox = null
@@ -3263,7 +3516,7 @@
         loadSharedPrefs()
         curStroke = null
         resultPatches = []
-        lastAiView = null
+        aiViews = { cloud: null, local: null }
         closeAiResultView()
         updateAiViewBtn()
         cursor = null
@@ -3330,7 +3583,7 @@
         curStroke = null
         strokePointer = null
         resultPatches = []
-        lastAiView = null
+        aiViews = { cloud: null, local: null }
         closeAiResultView()
         cursor = null
         maskBox = null
@@ -3390,6 +3643,8 @@
         aiEl = el('inpaint-ai')
         aiSetEl = el('inpaint-ai-set')
         aiDlg = el('dlg-ai')
+        aiTipEl = el('ai-tip')
+        aiTipBtnEl = el('ai-tip-toggle')
         aiTranslateDlg = el('dlg-ai-translate')
         aiTranslateSrcEl = el('ai-translate-src')
         aiTranslateDstEl = el('ai-translate-dst')
@@ -3421,12 +3676,19 @@
         aiResultNoteEl = el('ai-result-note')
         aiResultBgEl = el('ai-result-bg')
         aiResultMaskEl = el('ai-result-mask')
+        aiResultBaseTabEl = el('ai-result-tab-base')
+        aiResultMaskTabEl = el('ai-result-tab-mask')
+        aiResultResultTabEl = el('ai-result-tab-result')
 
         aiLocalEl = el('inpaint-ai-local')
         aiLocalSetEl = el('inpaint-ai-local-set')
         aiLocalStartEl = el('inpaint-ai-local-start')
         aiLocalLogBtnEl = el('inpaint-ai-local-log')
+        aiStepFieldEl = el('inpaint-ai-step-field')
+        aiStepEl = el('inpaint-ai-step')
         aiLocalDlg = el('dlg-ai-local')
+        aiLocalTipEl = el('ai-local-tip')
+        aiLocalTipBtnEl = el('ai-local-tip-toggle')
         aiLocalHelpDlg = el('dlg-ai-local-help')
         aiLocalLogDlg = el('dlg-ai-local-log')
         aiLocalLogTextEl = el('ai-local-log-text')
@@ -3439,6 +3701,7 @@
         aiLocalT5El = el('ai-local-t5')
         aiLocalVaeEl = el('ai-local-vae')
         aiLocalStepsEl = el('ai-local-steps')
+        aiLocalStepListEl = el('ai-local-step-options')
         aiLocalGuidanceEl = el('ai-local-guidance')
         aiLocalMaxSideEl = el('ai-local-max-side')
         aiLocalSeedEl = el('ai-local-seed')
@@ -3450,6 +3713,11 @@
         aiLocalArchEl = el('ai-local-arch')
         aiLocalCheckpointEl = el('ai-local-checkpoint')
         aiLocalFluxModelsEl = el('ai-local-flux-models')
+        aiLocalQwenModelsEl = el('ai-local-qwen-models')
+        aiLocalQwenUnetEl = el('ai-local-qwen-unet')
+        aiLocalQwenClipEl = el('ai-local-qwen-clip')
+        aiLocalQwenVaeEl = el('ai-local-qwen-vae')
+        aiLocalPromptNoteEl = el('ai-local-prompt-note')
         aiLocalSdModelEl = el('ai-local-sd-model')
         aiLocalStatusEl = el('ai-local-status')
         aiLocalDlgStatusEl = el('ai-local-dlg-status')
@@ -3492,6 +3760,9 @@
             el('ai-result-close').addEventListener('click', closeAiResultView)
             if (aiResultBgEl) aiResultBgEl.addEventListener('change', applyAiResultBg)
             if (aiResultMaskEl) aiResultMaskEl.addEventListener('change', drawAiView)
+            if (aiResultBaseTabEl) aiResultBaseTabEl.addEventListener('click', () => setAiViewMode('base'))
+            if (aiResultMaskTabEl) aiResultMaskTabEl.addEventListener('click', () => setAiViewMode('mask'))
+            if (aiResultResultTabEl) aiResultResultTabEl.addEventListener('click', () => setAiViewMode('result'))
             // 弹窗内的按键不触发操作条的 Enter 应用 / Esc 退出
             aiResultDlg.addEventListener('keydown', (e) => {
                 e.stopPropagation()
@@ -3511,6 +3782,7 @@
                 restartLocalAi()
             })
         }
+        if (aiStepEl) aiStepEl.addEventListener('change', () => saveLocalSteps(aiStepEl.value))
         if (aiCountResetEl) {
             aiCountResetEl.addEventListener('click', () => {
                 aiCallStats = { success: 0, failed: 0 }
@@ -3574,6 +3846,11 @@
             el('ai-save').addEventListener('click', saveAiSettings)
             el('ai-cancel').addEventListener('click', closeAiSettings)
             el('ai-help').addEventListener('click', openAiHelp)
+            if (aiTipBtnEl) {
+                aiTipBtnEl.addEventListener('click', () => {
+                    setTipOpen(aiTipEl, aiTipBtnEl, aiTipEl.classList.contains('hidden'))
+                })
+            }
             const consoleLink = el('ai-console-link')
             if (consoleLink) {
                 consoleLink.addEventListener('click', (e) => {
@@ -3623,6 +3900,11 @@
             el('ai-local-cancel').addEventListener('click', closeLocalSettings)
             el('ai-local-help').addEventListener('click', openLocalHelp)
             el('ai-local-pick').addEventListener('click', pickLocalDir)
+            if (aiLocalTipBtnEl) {
+                aiLocalTipBtnEl.addEventListener('click', () => {
+                    setTipOpen(aiLocalTipEl, aiLocalTipBtnEl, aiLocalTipEl.classList.contains('hidden'))
+                })
+            }
             const presetSel = el('ai-local-preset')
             if (presetSel) presetSel.addEventListener('change', () => applyLocalPreset(presetSel.value))
             const presetReset = el('ai-local-preset-reset')
@@ -3637,6 +3919,7 @@
             }
             const presetFields = [
                 'ai-local-unet', 'ai-local-clip', 'ai-local-t5', 'ai-local-vae', 'ai-local-checkpoint',
+                'ai-local-qwen-unet', 'ai-local-qwen-clip', 'ai-local-qwen-vae',
                 'ai-local-steps', 'ai-local-guidance', 'ai-local-max-side',
             ]
             for (const id of presetFields) {

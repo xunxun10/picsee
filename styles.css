@@ -544,6 +544,28 @@ body.fullscreen #viewport { bottom: 0; }
     box-shadow: 0 6px 20px rgba(0,0,0,0.3);
 }
 .modal-title { font-size: 16px; font-weight: bold; margin-bottom: 12px; }
+/* 设置弹窗标题旁的问号：点击展开 / 收起顶部说明，默认隐藏 */
+.tip-toggle {
+    display: inline-block;
+    width: 20px;
+    height: 20px;
+    margin-left: 8px;
+    padding: 0;
+    border: 1px solid #c2c2c2;
+    border-radius: 50%;
+    background: #fff;
+    color: #666;
+    font-size: 12px;
+    font-weight: bold;
+    line-height: 18px;
+    text-align: center;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.tip-toggle:hover { border-color: #ff8a3d; color: #ff8a3d; }
+.tip-toggle[aria-expanded="true"] { background: #ff8a3d; border-color: #ff8a3d; color: #fff; }
+.ai-tip-wrap { margin-bottom: 10px; }
+.ai-tip-wrap > :last-child { margin-bottom: 0; }
 .modal-body { font-size: 13px; margin-bottom: 16px; }
 .modal-body label { display: inline-block; margin-right: 12px; }
 .ct-tip {
@@ -838,7 +860,7 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 #inpaint-ai-prompt {
-    width: 420px;
+    width: 300px;
     max-width: calc(100vw - 220px);
     height: 24px;
     padding: 0 6px;
@@ -850,6 +872,19 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 #inpaint-ai-prompt:disabled { opacity: 0.6; }
+/* 操作条上的本地 AI 步数：常用值下拉，紧凑显示 */
+#inpaint-ai-step {
+    width: 92px;
+    height: 24px;
+    margin-left: 4px;
+    border: 1px solid #b9b9b9;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#inpaint-ai-step:disabled { opacity: 0.6; }
 #inpaint-ai-reset,
 #inpaint-ai-translate {
     margin-left: 6px;
@@ -911,6 +946,19 @@ body.fullscreen #viewport { bottom: 0; }
 }
 .ai-result-body { margin-bottom: 12px; }
 .ai-result-meta { margin: 0 0 8px; color: #555; line-height: 1.6; }
+/* 发送图 / 遮罩 / 返回图 三个视图切换：同一块画布上换内容，方便逐张对照 */
+.ai-result-tabs { margin: 0 0 8px; white-space: nowrap; }
+.ai-result-tabs .btn {
+    margin-right: 6px;
+    padding: 2px 10px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-result-tabs .btn.on {
+    background: #e8a200;
+    border-color: #d29100;
+    color: #fff;
+}
 .ai-result-view {
     max-height: 66vh;
     padding: 8px;
@@ -1185,14 +1233,6 @@ body.fullscreen #viewport { bottom: 0; }
 #inpaint-bar #inpaint-ai-local-start:disabled { opacity: 0.45; cursor: default; }
 /* 日志按钮和齿轮并排，图标稍小一点，避免第二行过宽 */
 #inpaint-bar #inpaint-ai-local-log .ico { width: 15px; height: 15px; }
-/* 「查看」是唯一带文字的图标按钮：图标与文字同一行，别按通用规则上下堆叠 */
-#inpaint-bar #inpaint-ai-view .ico {
-    display: inline-block;
-    width: 14px;
-    height: 14px;
-    margin-right: 3px;
-    vertical-align: -2px;
-}
 #dlg-ai .ai-row-check {
     color: #666;
     font-size: 12px;

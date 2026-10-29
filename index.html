@@ -150,7 +150,7 @@
         </select>
       </label>
       <button class="btn" id="inpaint-ai" aria-pressed="false" title="AI 填充：已关闭，点击启用（需先在「AI 设置」填写 API Key，按张计费）" aria-label="AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
-      <button class="btn" id="inpaint-ai-local" aria-pressed="false" title="本地 AI 填充（ComfyUI + Flux Fill / SD Inpainting）：已关闭，点击启用" aria-label="本地 AI 填充：已关闭"><svg class="ico"><use href="#ico-local-ai" /></svg></button>
+      <button class="btn" id="inpaint-ai-local" aria-pressed="false" title="本地 AI 填充（ComfyUI + Flux Fill / SD Inpainting / Qwen-Image 2.1）：已关闭，点击启用" aria-label="本地 AI 填充：已关闭"><svg class="ico"><use href="#ico-local-ai" /></svg></button>
       <span id="inpaint-status">涂抹要移除的区域</span>
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考 / 擦除笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
@@ -167,8 +167,11 @@
         <span id="inpaint-ai-progress" class="inpaint-ai-progress hidden">
           <i class="ai-progress-dot"></i><span id="inpaint-ai-progress-text">准备中…</span>
         </span>
+        <label class="inpaint-field hidden" id="inpaint-ai-step-field" title="本地 AI 采样步数：推荐值来自「配置方案」，修改后立即保存，下次应用生效">步数
+          <select id="inpaint-ai-step" title="本地 AI 采样步数：推荐值来自「配置方案」，修改后立即保存，下次应用生效"></select>
+        </label>
         <span id="inpaint-ai-tools" class="inpaint-ai-tools">
-          <button class="btn inpaint-mini hidden" id="inpaint-ai-view" title="查看最近一次云端 AI 返回的原始图片（不参与合成，可叠加遮罩检查阴影 / 接缝）" aria-label="查看云端 AI 返回原图"><svg class="ico"><use href="#ico-view" /></svg>查看</button>
+          <button class="btn hidden" id="inpaint-ai-view" title="查看最近一次 AI 的发送图、遮罩和返回图（云端 / 本地，不参与合成，可叠加遮罩检查阴影 / 接缝）" aria-label="查看 AI 填充详情"><svg class="ico"><use href="#ico-view" /></svg></button>
           <button class="btn" id="inpaint-ai-set" title="AI 填充设置（云端）：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-set" title="本地 AI 设置：ComfyUI 目录 / 模型 / 启停与配置方案" aria-label="本地 AI 设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
@@ -417,10 +420,14 @@
   <!-- AI 填充设置：默认接阿里云百炼「通义万相 2.1」局部重绘，按量后付费 -->
   <div id="dlg-ai" class="modal hidden">
     <div class="modal-box">
-      <div class="modal-title">AI 填充设置</div>
+      <div class="modal-title">AI 填充设置
+        <button class="tip-toggle" id="ai-tip-toggle" type="button" aria-controls="ai-tip" aria-expanded="false" title="显示说明" aria-label="显示说明">?</button>
+      </div>
       <div class="modal-body ai-body">
-        <p class="ai-tip">使用阿里云百炼「通义万相 2.1」局部重绘（wanx2.1-imageedit）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按张后付费约 0.14 元/张，新用户通常有 500 张免费额度。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
-        <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在应用数据目录（多开实例共用），点「默认」恢复。</p>
+        <div class="ai-tip-wrap hidden" id="ai-tip">
+          <p class="ai-tip">使用阿里云百炼「通义万相 2.1」局部重绘（wanx2.1-imageedit）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按张后付费约 0.14 元/张，新用户通常有 500 张免费额度。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
+          <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在应用数据目录（多开实例共用），点「默认」恢复。</p>
+        </div>
         <label class="ai-row">百炼 API Host（通常以 /api/v1 结尾）
           <input type="text" id="ai-endpoint" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/api/v1">
         </label>
@@ -502,7 +509,7 @@
           <li>每次进入内容填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留（提示词 / 整图上传 / 翻译方式存在应用数据目录，多开实例共用；API Key 与模型存在 <code>ai-inpaint.json</code>）。</li>
           <li>启用后 AI 按钮高亮，操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「默认」可恢复，留空也使用默认语句。</li>
           <li>默认只传遮罩附近的 ROI（外扩约 1 倍边长、最多 512px，长边压到 2048px 内）；背景复杂时可在设置勾选「上传整张图片」，但更慢且会完整上传原图。</li>
-          <li>上传前会先用本机 PatchMatch 粗填红色遮罩，避免模型参考残留物体；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。云端 AI 模式下应用成功后，操作条第二行会出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图（保留透明通道），并叠加红色遮罩检查贴回范围，用来判断阴影是返回图本身带的，还是遮罩没有覆盖到物体投影。</li>
+          <li>原图和遮罩会一起上传，由服务端按遮罩局部重绘（不在本机预填）；蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。云端 / 本地 AI 模式下应用成功后，操作条第二行都会出现「查看」按钮，可在发送图 / 遮罩 / AI 返回图之间切换：对照实际发给模型的 ROI 图、随图上传的黑白遮罩和返回图（保留透明通道），并叠加红色遮罩检查贴回范围，用来判断阴影是返回图本身带的，还是遮罩没有覆盖到物体投影。</li>
           <li>API Key 只保存在应用数据目录的 <code>ai-inpaint.json</code>（优先系统加密，Linux 无密钥环时明文 0600），不写入 localStorage，可在设置勾选「清除已保存的 Key」删除。图片会上传至服务商，敏感图片请勿使用。</li>
         </ul>
       </div>
@@ -514,13 +521,17 @@
     </div>
   </div>
 
-  <!-- 本地 AI 填充设置：调用本机 ComfyUI（Flux Fill / SD Inpainting），图片不离开本机；可在这里启动 / 停止 ComfyUI -->
+  <!-- 本地 AI 填充设置：调用本机 ComfyUI（Flux Fill / Qwen-Image 2.1 / SD Inpainting），图片不离开本机；可在这里启动 / 停止 ComfyUI -->
   <div id="dlg-ai-local" class="modal hidden">
     <div class="modal-box ai-local-box">
-      <div class="modal-title">本地 AI 填充设置</div>
+      <div class="modal-title">本地 AI 填充设置
+        <button class="tip-toggle" id="ai-local-tip-toggle" type="button" aria-controls="ai-local-tip" aria-expanded="false" title="显示说明" aria-label="显示说明">?</button>
+      </div>
       <div class="modal-body ai-body">
-        <p class="ai-tip">使用本机 ComfyUI 做局部重绘：图片和提示词默认只在本机处理，不联网、不计费。操作条上的「EN」是翻译提示词用的：默认优先内置词库，长句才发到 MyMemory 免费网页翻译（只发送提示词文字、不上传图片），也可在翻译确认框里切换成仅词库或百炼 AI；翻译后弹窗对照确认再应用。ComfyUI 插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。目录和服务地址是通用的，下面的「配置方案」只负责模型与参数。</p>
-        <p class="ai-note">提示词在操作条第二行填写，要写「正向提示词」：直接描述这里应该是什么（如 red brick wall / green grass / blue sky）。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux Fill 不会自己推断背景，容易生成人物、图案或色块。中英文都能填，但 Flux 对英文更敏感；中文可点提示词旁的「EN」翻译，默认方式不需要 Key。</p>
+        <div class="ai-tip-wrap hidden" id="ai-local-tip">
+          <p class="ai-tip">使用本机 ComfyUI 做局部重绘：图片和提示词默认只在本机处理，不联网、不计费。操作条上的「EN」是翻译提示词用的：默认优先内置词库，长句才发到 MyMemory 免费网页翻译（只发送提示词文字、不上传图片），也可在翻译确认框里切换成仅词库或百炼 AI；翻译后弹窗对照确认再应用。ComfyUI 插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。目录和服务地址是通用的，下面的「配置方案」只负责模型与参数。Qwen-Image 2.1 需要较新的 ComfyUI（0.37.0 以上），遮罩会作为局部重绘区域，可以直接写「去掉水印」这类动作，也可以写这里应该是什么，软件会自动补成编辑指令。</p>
+          <p class="ai-note">提示词在操作条第二行填写，写法跟着模型类型走（这里只读显示，不用手改）：Flux / SD 直接写正向内容（如 red brick wall），不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux / SD 不会自己推断背景，容易生成人物、图案或色块；Qwen-Image 2.1 是编辑模型，可以写「去掉水印 / remove the watermark」这类动作，也可以写这里应该是什么，软件会自动补成编辑指令。中英文都能填，但英文通常更稳；中文可点提示词旁的「EN」翻译，默认方式不需要 Key。</p>
+        </div>
         <div class="ai-row">
           <span class="ai-row-label">ComfyUI 目录（整合包根目录，下面有 ComfyUI 文件夹）</span>
           <span class="ai-path-row">
@@ -548,11 +559,13 @@
         </div>
         <p class="ai-note" id="ai-local-preset-note">选择方案会填入对应的模型名和参数；也可以手动修改下面的字段。</p>
         <label class="ai-row">模型类型
-          <select id="ai-local-arch" title="Flux Fill 需要 12G 以上显存；8G 及以下建议用 SD / SDXL Inpainting 单文件模型">
+          <select id="ai-local-arch" title="Flux Fill / Qwen-Image 2.1 需要 12G 以上显存；8G 及以下建议用 SD / SDXL Inpainting 单文件模型">
             <option value="flux">Flux Fill（扩散模型 + CLIP + VAE，12G 以上）</option>
+            <option value="qwen">Qwen-Image 2.1（扩散模型 + Qwen3-VL 文本编码器 + VAE，12G 以上）</option>
             <option value="sd">SD / SDXL Inpainting（单个 checkpoint，8G 及以下）</option>
           </select>
         </label>
+        <p class="ai-note hidden" id="ai-local-prompt-note"></p>
         <!-- Flux：模型名两列排布（float，不用 flex），宽弹框里不会把输入框拉得过长 -->
         <div class="ai-model-grid" id="ai-local-flux-models">
           <div class="ai-model-col">
@@ -575,12 +588,28 @@
             </label>
           </div>
         </div>
+        <!-- Qwen-Image 2.1：扩散模型 + Qwen3-VL 文本编码器 + VAE（同样复用上面的模型名下拉提示） -->
+        <div class="ai-model-grid hidden" id="ai-local-qwen-models">
+          <div class="ai-model-col">
+            <label class="ai-row">扩散模型（models / diffusion_models）
+              <input type="text" id="ai-local-qwen-unet" spellcheck="false" list="ai-local-unets" placeholder="qwen_image_2.1_int8_convrot.safetensors">
+            </label>
+          </div>
+          <div class="ai-model-col">
+            <label class="ai-row">文本编码器（models / text_encoders）
+              <input type="text" id="ai-local-qwen-clip" spellcheck="false" list="ai-local-clips" placeholder="qwen3vl_8b_int8_convrot.safetensors">
+            </label>
+            <label class="ai-row">VAE（models / vae）
+              <input type="text" id="ai-local-qwen-vae" spellcheck="false" list="ai-local-vaes" placeholder="qwen_image_2.1_vae_bf16.safetensors">
+            </label>
+          </div>
+        </div>
         <label class="ai-row hidden" id="ai-local-sd-model">主模型（models / checkpoints，SD / SDXL Inpainting）
           <input type="text" id="ai-local-checkpoint" spellcheck="false" list="ai-local-checkpoints" placeholder="sd_xl_base_1.0_inpainting_0.1.safetensors">
           <datalist id="ai-local-checkpoints"></datalist>
         </label>
         <div class="ai-param-row">
-          <label class="ai-row ai-row-inline">步数 <input type="number" id="ai-local-steps" min="1" max="100" step="1" value="12" title="Flux 推荐 12；SD / SDXL 推荐 25"></label>
+          <label class="ai-row ai-row-inline">步数 <input type="number" id="ai-local-steps" min="1" max="100" step="1" value="12" list="ai-local-step-options" title="推荐步数来自当前配置方案：Flux 8 / 12 / 20，Qwen 8 / 12 / 25，SD 15 / 25 / 35；点输入框可直接选，也可以手填其它值"><datalist id="ai-local-step-options"></datalist></label>
           <label class="ai-row ai-row-inline">引导 / CFG <input type="number" id="ai-local-guidance" min="0" max="100" step="0.5" value="30" title="Flux guidance 推荐 30；SD / SDXL 的 CFG 推荐 7 左右"></label>
           <label class="ai-row ai-row-inline">最长边 <input type="number" id="ai-local-max-side" min="512" max="2048" step="64" value="1024" title="送入 ComfyUI 的图块最长边；显存不足或爆显存时降到 768 / 512"></label>
           <label class="ai-row ai-row-inline">种子 <input type="number" id="ai-local-seed" min="-1" max="2147483647" step="1" value="-1" title="随机种子：-1 表示每次随机；填固定值可复现同一张结果"></label>
@@ -606,13 +635,15 @@
       <div class="modal-body ai-help-body">
         <p class="ai-help-sec">1. 准备 ComfyUI</p>
         <ol>
-          <li>安装绘世 / ComfyUI 整合包（Windows 建议使用 NVIDIA 显卡；Flux Fill 需要 12GB 以上显存，8GB 及以下请用 SD / SDXL Inpainting 方案；首次加载模型较慢）。</li>
+          <li>安装绘世 / ComfyUI 整合包（Windows 建议使用 NVIDIA 显卡；Flux Fill / Qwen-Image 2.1 需要 12GB 以上显存，8GB 及以下请用 SD / SDXL Inpainting 方案；首次加载模型较慢）。</li>
           <li>目录结构通常是 <code>根目录\ComfyUI\main.py</code> 和 <code>根目录\python\python.exe</code>；在设置里选择「根目录」即可。</li>
           <li>本软件会直接调用 <code>python.exe -s ComfyUI\main.py</code> 启动服务；也可以先用整合包自带的「绘世启动器」手动启动，再回软件点「检测连接」。</li>
+          <li>Qwen-Image 2.1 需要 ComfyUI 0.37.0 或更新版本（含 <code>TextEncodeQwenImage21</code> 节点）；版本太旧时软件会提示先更新。</li>
         </ol>
         <p class="ai-help-sec">2. 推荐模型</p>
         <ul>
           <li><b>Flux Fill（12G 以上显存）</b>：扩散模型 <code>flux1-fill-dev-fp8.safetensors</code>（<code>models\diffusion_models</code>）+ <code>clip_l.safetensors</code>、<code>t5xxl_fp8_e4m3fn.safetensors</code>（<code>models\clip</code>）+ VAE <code>ae.safetensors</code>（<code>models\vae</code>），画质最好。</li>
+          <li><b>Qwen-Image 2.1（12G 以上显存，int8）</b>：扩散模型 <code>qwen_image_2.1_int8_convrot.safetensors</code>（<code>models\diffusion_models</code>）+ 文本编码器 <code>qwen3vl_8b_int8_convrot.safetensors</code>（<code>models\text_encoders</code>）+ VAE <code>qwen_image_2.1_vae_bf16.safetensors</code>（<code>models\vae</code>），三个文件都要下载；提示词增强（PE）模型可以不装。</li>
           <li><b>SDXL Inpainting（8G 显存）</b>：单个 checkpoint，如 <code>sd_xl_base_1.0_inpainting_0.1.safetensors</code>，放到 <code>models\checkpoints</code>（可以带子目录）。</li>
           <li><b>SD 1.5 Inpainting（4~6G 显存）</b>：单个 checkpoint，如 <code>512-inpainting-ema.safetensors</code>，放到 <code>models\checkpoints</code>。</li>
           <li>模型名要和设置里填写的完全一致（含扩展名），也可以直接从输入框的下拉提示里选；换模型后点「保存」再点「重启」让新模型生效。</li>
@@ -621,11 +652,12 @@
         <ul>
           <li>点「启动本地 AI」后，状态会从「启动中」变为「运行中」；插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。启用本地 AI 开关时会自动检查并启动，一般不用手动点。操作条第二行的环形箭头按钮是「重启」，未运行时点它等同启动。Windows 下会隐藏 ComfyUI 控制台，插件安装依赖时也不会弹出 Python 黑框。</li>
           <li>换模型、服务无响应或显存没释放时，点「重启」：先停止再由本软件重新启动；由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。</li>
-          <li>目录和服务地址是通用的；「配置方案」只负责模型与参数，内置 Flux Fill（12G 以上，12 步 / 引导 30）、Flux 快速预览、SDXL Inpainting（8G，25 步 / CFG 7）、SD 1.5 Inpainting（4~6G，25 步 / CFG 7.5）四套。选中方案会一起填入模型名和参数；手动改动后可点方案右侧的「重置」恢复当前方案的推荐值。</li>
-          <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」对 SD / SDXL 更有效（可写 blurry、text、watermark 等），Flux 一般留空。</li>
-          <li>本地提示词是「正向提示词」：直接描述该位置应有的内容，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>。不要写 remove the ball / 去掉球 这类动作指令，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块；应用前会检查，提示词为空、太空泛或写成动作时会提示先修改。遮罩会自动向外扩展一圈（把物体边缘的描边和阴影一起重画），ComfyUI 支持时还会启用 Differential Diffusion 减少接缝和暗边。</li>
+          <li>目录和服务地址是通用的；「配置方案」只负责模型与参数，内置四套：Flux Fill（12G 以上，12 步 / 引导 30，步数可选 8 / 12 / 20）、Qwen-Image 2.1（12G 以上，25 步 / CFG 1，步数可选 8 / 12 / 25）、SDXL Inpainting（8G，25 步 / CFG 7，步数可选 15 / 25 / 35）、SD 1.5 Inpainting（4~6G，25 步 / CFG 7.5，步数可选 15 / 25 / 35）。选中方案会一起填入模型名和参数；只改步数仍算同一方案，改模型 / 引导 / 最长边后显示为「自定义」，可点方案右侧的「重置」恢复当前方案的推荐值。不再为不同步数单独建相近方案，改步数请在操作条或步数输入里直接选。</li>
+          <li>本地模式下操作条第二行还有「步数」下拉：推荐值来自各配置方案内置的 3 个常用步数（Flux 8 / 12 / 20，Qwen 8 / 12 / 25，SD 15 / 25 / 35），选中后立即保存，下一次应用生效，不用重启 ComfyUI；设置里的步数输入也带同一组推荐值，仍可手动填其它数值。</li>
+          <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」对 SD / SDXL 更有效（可写 blurry、text、watermark 等），Flux 一般留空；Qwen-Image 2.1 默认 CFG 1，负面提示词不生效，需要时把「引导 / CFG」调到 2 以上。</li>
+          <li>提示词写法由模型类型决定（设置里只读显示）：Flux / SD 写「正向内容」，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>，不要写 remove the ball / 去掉球 这类动作指令，也不要只写 clean background；Qwen-Image 2.1 是编辑模型，可以直接写动作（例如 <code>remove the watermark</code> / <code>去掉水印</code>），也可以写这里应该是什么，软件会把遮罩作为局部重绘区域并补成编辑指令。Flux / SD 的提示词为空、太空泛或写成动作时会提示先修改；Qwen 只要求不为空。本地模式的遮罩会自动向外扩展一圈（把物体边缘的描边和阴影一起重画），Flux 在 ComfyUI 支持时还会启用 Differential Diffusion 减少接缝和暗边。</li>
           <li>提示文字里出现「未找到模型」时，检查模型是否放在正确目录、文件名是否一致；出现显存不足时，可换 SD / SDXL Inpainting 方案、降低「最长边」或关闭其他占用显卡的程序。</li>
-          <li>本地 AI 只使用图片遮罩和提示词，不上传网络；提示词建议用英文，写成内容描述（这里应该是什么），不要写成动作指令。</li>
+          <li>本地 AI 只使用图片遮罩和提示词，不上传网络；提示词建议用英文。Flux / SD 要写成内容描述（这里应该是什么），不要写成动作指令；Qwen-Image 2.1 可以直接写动作（去掉水印 / remove the watermark）。</li>
           <li>关闭软件时不会停止本地 AI，ComfyUI 会继续在后台运行，下次打开软件可直接复用已加载的模型；重新打开时如果它还在启动，会显示「启动中」并等待，不会重复启动第二个。需要释放显存时到「本地 AI 设置」点「停止」。</li>
           <li>启动失败、生成报错或长时间无响应时，点操作条第二行的「日志」按钮在软件内看日志尾部（默认每 2 秒刷新，自动转换终端颜色，可复制或点「用编辑器打开」查看完整文件）。</li>
         </ul>      </div>
@@ -656,13 +688,18 @@
     </div>
   </div>
 
-  <!-- 云端 AI 返回原图查看：只读诊断窗口，显示服务商最近一次返回的 ROI 原图，
-       可切换透明棋盘格与叠加红色遮罩，用来判断阴影来自返回图还是贴回范围 -->
+  <!-- AI 填充详情（云端 / 本地）：只读诊断窗口，对照实际发给 AI 的 ROI 图、随图上传的遮罩和返回图，
+       可切换透明棋盘格与叠加红色遮罩，用来判断阴影 / 涂抹痕迹来自返回图还是贴回范围 -->
   <div id="dlg-ai-result" class="modal hidden">
     <div class="modal-box ai-result-box">
-      <div class="modal-title">云端 AI 返回的原始图片</div>
+      <div class="modal-title">AI 填充详情</div>
       <div class="modal-body ai-result-body">
         <p class="ai-note ai-result-meta" id="ai-result-meta"></p>
+        <div class="ai-result-tabs" role="group" aria-label="查看内容">
+          <button class="btn inpaint-mini" id="ai-result-tab-base" type="button" title="实际发给 AI 的 ROI 图（JPEG，不含遮罩）">发送图</button>
+          <button class="btn inpaint-mini" id="ai-result-tab-mask" type="button" title="随图一起上传的黑白遮罩：白色是交给模型重绘的区域">遮罩</button>
+          <button class="btn inpaint-mini on" id="ai-result-tab-result" type="button" title="AI 返回的原始 ROI 图（未贴回、未裁剪）">AI 返回图</button>
+        </div>
         <div class="ai-result-view bg-checker" id="ai-result-view">
           <canvas id="ai-result-canvas"></canvas>
         </div>
@@ -725,8 +762,8 @@
           <div class="help-sec-title">图片处理</div>
           <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的水滴图标（也可用底部工具栏的「水印」）进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义。操作条居中，可按住标题（或空白处）拖动到任意位置，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出。日期优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
           <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入（仅相框 / 原图模式），用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积），点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；质量分快速 / 标准 / 高质量，大图上高质量更慢；操作条可按住标题（或空白处）拖动到任意位置；操作条可切换「移除」（红色）与「参考」（蓝色）笔刷：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样，应用后参考区域会自动清除；「颜色范围」按钮可让笔刷只涂指定颜色：点击启用后在画面上点一下取色，取色直接读取画笔圆圈内的像素，用这批颜色的实际区间作为范围（不再靠固定容差猜），之后只有落在这个范围内的像素才会被涂上（移除 / 参考 / AI 模式的红色遮罩都适用），右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭；「擦除」是叠加在笔刷上的开关：开启后涂抹只擦掉当前笔刷对应的笔迹（选「移除」擦红色异常区域，选「参考」擦蓝色参考区域），切换笔刷不会关掉它，按落笔顺序生效，「回退」按落笔顺序撤销三种笔迹，没有待应用笔迹时撤销上一次已应用的填充并还原该次遮罩与参考区域，「清除」清空全部，<kbd>Enter</kbd> 应用，<kbd>Esc</kbd> 退出。强结构（人脸、长直线）的大面积移除效果有限，超过 4000 万像素的图片暂不支持</p>
-          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在应用数据目录（多开实例共用），点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。云端 AI 模式下应用成功后第二行出现「查看」按钮（本地 AI 模式不显示），可查看服务商返回的原始 ROI 图并叠加红色遮罩：软件只把遮罩内像素贴回（边缘 1.5px 羽化），遮罩外保留原图，返回图的透明像素也保留原图，所以阴影若在遮罩外，需要把投影一起涂进红色区域。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
-          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词默认只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。本地提示词要写「正向提示词」：直接描述这里应该是什么，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>；不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，Flux 容易生成人物、图案或色块，应用前会检查并提示修改。中英文都能填，但 Flux 对英文更敏感；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译结果会弹窗对照确认，可先修改英文再应用。生成时显示采样步数进度（如 4/12 步），外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。遮罩会自动向外扩展一圈，把物体边缘的描边和阴影一起重画，ComfyUI 支持时还会启用 Differential Diffusion 减少接缝。本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
+          <p><b>AI 填充</b>：点操作条上的 AI 按钮启用，点「应用」会把遮罩附近的图块上传到云端做局部重绘，再按遮罩贴回原图；每次进入填充都默认关闭，启用后第二行右侧的齿轮按钮是 AI 设置（另一个齿轮是本地 AI 设置）。首次使用需填 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。启用后下方出现「AI 提示词」，保存在应用数据目录（多开实例共用），点「默认」恢复；默认只传遮罩附近 ROI，可在设置勾选「上传整张图片」（更慢、会完整上传原图）。云端 / 本地 AI 模式下应用成功后第二行都会出现「查看」按钮（各自保存最近一次结果），可在发送图 / 遮罩 / AI 返回图之间切换，返回图还能叠加红色遮罩：软件只把遮罩内像素贴回（边缘只留 1px 羽化），遮罩外保留原图，返回图的透明像素也保留原图，所以阴影若在遮罩外，需要把投影一起涂进红色区域。AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒，请勿处理敏感图片；DeepSeek 无图像编辑接口，不能用于填充</p>
+          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill 需要 12G 以上显存；8G 及以下可在「配置方案」选 SDXL / SD 1.5 Inpainting），图片和提示词默认只在本机处理、不联网、不计费。启用时会自动检查服务：没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 AI 设置 / 本地 AI 设置齿轮，本地模式还有日志和重启）；「重启」按钮在未运行时等同启动，换模型或服务卡住时点它。设置里可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务。日志用操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色、去掉控制符号，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」。本地提示词跟着模型类型走：Flux / SD 要写「正向提示词」，直接描述这里应该是什么，例如 <code>red brick wall</code> / <code>green grass</code> / <code>blue sky</code>；不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则容易生成人物、图案或色块，应用前会检查并提示修改。Qwen-Image 2.1 是编辑模型，可以直接写「去掉水印 / remove the watermark」这类动作，也可以写这里应该是什么，只要求提示词不为空。中英文都能填，但英文通常更稳；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译结果会弹窗对照确认，可先修改英文再应用。生成时显示采样步数进度（如 4/12 步），外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。遮罩会自动向外扩展一圈，把物体边缘的描边和阴影一起重画，ComfyUI 支持时还会启用 Differential Diffusion 减少接缝。本地模式同样只使用红色移除区域，质量档位和蓝色「参考」笔刷不生效</p>
           <p><b>生成图标</b>：右键「图片处理 → 生成图标」，设置尺寸（16~256）、边距与形状（圆形 / 圆角正方形），拖动遮罩选取内容、拖四角调整范围，按 <kbd>Enter</kbd> 或点「生成」输出到 iconed 子文件夹，生成 ICO（内嵌 PNG），可同时输出同名 PNG；参数会被记住</p>
 
           <p><b>旋转后保存</b>：工具栏左旋 / 右旋或 <kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd>；「旋转后保存」（<kbd>Ctrl+S</kbd>）输出到 rotaled 文件夹。JPEG 会真实旋转像素并沿用原图量化表 / 霍夫曼表重编码，手机照片的 EXIF 朝向也会写入像素，成品不依赖 EXIF 即可正确显示</p>

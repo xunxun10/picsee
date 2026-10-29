@@ -47,6 +47,10 @@ function ScreenshotSavePath(fileName) {
 // ===== 多开支持：隔离各实例会互相争抢锁的会话数据目录 =====
 // 多个 Electron 实例共享同一 userData 时，Chromium 的磁盘缓存 / LevelDB（Local Storage 等）
 // 会互相争抢文件锁，后启动的实例要等前一个释放锁，表现为「第二个窗口空白几秒才显示内容」。
+// 实测（本机，8000×6000 JPEG）：两个实例共用 userData 时第二个实例约 6.3 秒才显示完图片，
+// 隔离 sessionData 后约 0.6 秒；多出来的 6 秒几乎都卡在页面首次访问 Local Storage 等会话数据上。
+// 所以不要为了「共享 localStorage」把 sessionData 合回去：需要跨实例一致的设置走共享配置文件
+// （见 util/inpaint-prefs.js，如 AI 提示词 / 整图上传 / 翻译方式），其余按实例保存在 localStorage。
 // 只把冲突的会话数据（Session 生成的缓存、Local Storage、Network 等）按实例分到子目录，
 // userData 本身保持共享，Preferences/窗口等配置不复制。
 // 第一个实例继续用默认目录（保留已有配置），之后依次尝试 <userData>/instances/2、<userData>/instances/3……
@@ -81,7 +85,25 @@ function AcquireInstanceDataDir() {
         }
         return { dir, lock }
     }
-    return null // 槽位用尽：退回默认目录（仍可运行，仅多开时可能重新出现缓存竞争）
+    // 槽位用尽：绝不能退回与第一个实例共用的默认目录——实测两个实例共用 sessionData 时，
+    // 后启动的实例会在首次访问 Local Storage 时被 LevelDB 锁卡住约 6 秒。这里改用临时会话目录，
+    // 只是缓存是冷的（启动多花几百毫秒），不会互相等待；退出时尽量删除，残留由下次启动清理。
+    const dir = path.join(app.getPath('temp'), 'picsee-session-' + process.pid)
+    try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { return null }
+    return { dir, lock: null, temp: true }
+}
+// 清理上次异常退出（或退出时文件仍被占用）留下的临时会话目录
+function CleanupTempSessions() {
+    const tmp = app.getPath('temp')
+    let names = []
+    try { names = fs.readdirSync(tmp) } catch (e) { return }
+    for (const name of names) {
+        const m = /^picsee-session-(\d+)$/.exec(name)
+        if (!m) continue
+        const pid = parseInt(m[1], 10) || 0
+        if (pid === process.pid || PidAlive(pid)) continue
+        try { fs.rmSync(path.join(tmp, name), { recursive: true, force: true }) } catch (e) { /* 忽略 */ }
+    }
 }
 const instanceData = AcquireInstanceDataDir()
 if (instanceData) {
@@ -89,9 +111,13 @@ if (instanceData) {
         // 只切换 Session 数据目录：缓存、Local Storage、Network 等按实例隔离，
         // userData 仍共享（Preferences 等不复制），避免整个档案目录都换成新目录
         app.setPath('sessionData', instanceData.dir)
-        app.on('will-quit', () => { try { fs.unlinkSync(instanceData.lock) } catch (e) { /* 忽略 */ } })
+        app.on('will-quit', () => {
+            if (instanceData.lock) { try { fs.unlinkSync(instanceData.lock) } catch (e) { /* 忽略 */ } }
+            if (instanceData.temp) { try { fs.rmSync(instanceData.dir, { recursive: true, force: true }) } catch (e) { /* 忽略 */ } }
+        })
     } catch (e) { /* 设置失败时继续使用默认目录 */ }
 }
+CleanupTempSessions()
 
 let G_MAIN_WINDOW = null
 // 截屏进入全屏的序号：退出截屏/普通全屏切换时递增，用于作废之前排队的全屏重试
