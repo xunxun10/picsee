@@ -164,9 +164,12 @@ body.cursor-none * { cursor: none !important; }
     height: 100%;
 }
 /* 选区：独立 DOM 元素，不随画布重绘而丢失 */
+/* 1px 亮青边框 + 外侧 1px 暗描边：浅色（文档/白底）和深色（照片/终端）背景上都看得清，
+   又不像原来 2px 纯黄那样粗、在白底上还发糊 */
 #sel-rect {
     position: absolute;
-    border: 2px solid #ff0;
+    border: 1px solid #00e5ff;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.8);
     pointer-events: none;
 }
 #sel-hint {
@@ -568,6 +571,19 @@ body.fullscreen #viewport { bottom: 0; }
 .ai-tip-wrap > :last-child { margin-bottom: 0; }
 .modal-body { font-size: 13px; margin-bottom: 16px; }
 .modal-body label { display: inline-block; margin-right: 12px; }
+/* 弹窗正文允许选中复制（帮助、提示词历史、日志、许可证等）；全局 body 是 user-select: none */
+.modal-body,
+.modal-body * {
+    -webkit-user-select: text;
+    user-select: text;
+}
+/* AI 详情里的画布仍禁止选中：放大后要按住拖动平移，拖选文字会打断拖动；预览画布同理 */
+.modal-body .ai-result-view,
+.modal-body .ai-result-view *,
+.modal-body canvas {
+    -webkit-user-select: none;
+    user-select: none;
+}
 .ct-tip {
     font-size: 12px;
     color: #777;
@@ -886,7 +902,8 @@ body.fullscreen #viewport { bottom: 0; }
 }
 #inpaint-ai-step:disabled { opacity: 0.6; }
 #inpaint-ai-reset,
-#inpaint-ai-translate {
+#inpaint-ai-translate,
+#inpaint-ai-history {
     margin-left: 6px;
     padding: 2px 7px;
     font-size: 12px;
@@ -937,15 +954,93 @@ body.fullscreen #viewport { bottom: 0; }
 /* AI 填充设置对话框 */
 #dlg-ai .modal-box { width: 480px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
 
-/* AI 返回原图查看：只读诊断窗口（棋盘格 / 背景色 + 红色遮罩叠加） */
-#dlg-ai-result .modal-box {
+/* 提示词历史：去重后的列表，点一条填入；窄窗口不撑破操作条（不用 flex） */
+#dlg-ai-history .modal-box {
+    width: 620px;
+    max-width: 92vw;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+.ai-history-body { margin-bottom: 12px; }
+.ai-history-head { margin: 0 0 8px; line-height: 24px; }
+.ai-history-head .btn { padding: 2px 10px; font-size: 12px; vertical-align: middle; }
+.ai-history-head .btn.on {
+    background: #e8a200;
+    border-color: #d29100;
+    color: #fff;
+}
+.ai-history-meta {
+    display: inline-block;
+    margin-left: 10px;
+    color: #666;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-history-list {
+    max-height: 56vh;
+    overflow-y: auto;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: #fafafa;
+}
+.ai-history-item {
+    padding: 7px 9px;
+    border-bottom: 1px solid #e6e6e6;
+    cursor: pointer;
+    overflow: hidden;
+}
+.ai-history-item:last-child { border-bottom: 0; }
+.ai-history-item:hover { background: #fff4e0; }
+.ai-history-item.cur { background: #fdf1d9; }
+/* 删除按钮靠右浮动，文字区域留出位置；行本身点击填入 */
+.ai-history-del {
+    float: right;
+    margin: 0 0 2px 10px;
+    padding: 1px 8px;
+    font-size: 12px;
+}
+.ai-history-text {
+    color: #333;
+    font-size: 13px;
+    line-height: 1.55;
+    word-break: break-word;
+}
+.ai-history-sub {
+    margin-top: 2px;
+    color: #888;
+    font-size: 11px;
+    line-height: 18px;
+}
+.ai-history-empty {
+    padding: 24px 12px;
+    color: #888;
+    font-size: 13px;
+    text-align: center;
+}
+
+/* AI 返回原图查看：只读诊断窗口（棋盘格 / 背景色 + 红色遮罩叠加） */#dlg-ai-result .modal-box {
     width: 920px;
     max-width: 94vw;
     max-height: 92vh;
     overflow-y: auto;
 }
 .ai-result-body { margin-bottom: 12px; }
-.ai-result-meta { margin: 0 0 8px; color: #555; line-height: 1.6; }
+/* 视图切换按钮在左、说明文字紧随其后，避免说明文字单独占一行还把按钮挤得太近 */
+.ai-result-head { margin: 0 0 8px; }
+.ai-result-head .ai-result-tabs {
+    display: inline-block;
+    margin: 0;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+.ai-result-head .ai-result-meta {
+    display: inline-block;
+    max-width: calc(100% - 220px);
+    margin: 0 0 0 12px;
+    color: #555;
+    line-height: 1.5;
+    vertical-align: middle;
+}
 /* 发送图 / 遮罩 / 返回图 三个视图切换：同一块画布上换内容，方便逐张对照 */
 .ai-result-tabs { margin: 0 0 8px; white-space: nowrap; }
 .ai-result-tabs .btn {
@@ -987,6 +1082,20 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 24px;
 }
 .ai-result-tools label { display: inline-block; margin-right: 16px; }
+/* 缩放：适应窗口 / 100% / 1.2 倍步进，放大后可直接拖动平移（容器滚动，不用 flex） */
+.ai-result-zoom { display: inline-block; vertical-align: middle; }
+.ai-result-zoom .btn { padding: 2px 8px; font-size: 12px; vertical-align: middle; }
+.ai-result-zoom-val {
+    display: inline-block;
+    min-width: 42px;
+    margin-left: 4px;
+    text-align: center;
+    color: #555;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.ai-result-view.zoomed { text-align: left; cursor: grab; }
+.ai-result-view.zoomed canvas { max-width: none; max-height: none; margin: 0; }
 .ai-result-tools select {
     height: 24px;
     padding: 0 4px;
@@ -997,7 +1106,14 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-.ai-result-note { margin: 8px 0 0; color: #777; line-height: 1.6; }
+/* 说明文字高度固定（4 行）：发送图 / 遮罩 / 返回图的说明长短不一，切换时窗口不跳变；超长在框内滚动 */
+.ai-result-note {
+    height: 6.4em;
+    margin: 8px 0 0;
+    overflow-y: auto;
+    color: #777;
+    line-height: 1.6;
+}
 /* 提示词翻译确认：原文 / 译文两栏对照，窄窗口自动改成上下排列（不用 flex） */
 #dlg-ai-translate .modal-box { width: 720px; max-width: 92vw; max-height: 90vh; overflow-y: auto; }
 .ai-translate-cols { display: block; white-space: normal; }

@@ -43,6 +43,7 @@
         choosePan: { x: 0, y: 0 }, // 放大后的拖动平移量(像素)
         normalCenter: null, // 原图模式画面中心对应的图片归一化坐标 {nu,nv}；null=图片正中
         dialogOpening: false, // 打开对话框是否正在显示（防止重复弹出）
+        shotPath: null,     // 截屏标注窗口对应的截图文件；关闭时把未保存的涂鸦写回该文件并更新剪贴板
     }
 
     const API = window.electronAPI
@@ -687,8 +688,9 @@
 
     // ============ 打开图片 ============
     async function openFile(p, reload) {
-        // 填充遮罩绑定的是某一张具体图片，换图 / 换目录时先退出（不弹提示，马上会重绘新图）
-        if (Inpaint.isActive()) Inpaint.exit(true)
+        // 填充遮罩绑定的是某一张具体图片，换图 / 换目录时先退出；
+        // 有未保存的填充结果时先确认，取消就留在当前图
+        if (Inpaint.isActive() && !(await Inpaint.requestExit({ silent: true }))) return false
         const res = await API.Invoke({ type: 'scan-folder', path: p })
         if (!res || !res.files) { info('该文件夹无图片'); return false }
         // 传入的是具体文件（拖入/双击）且父目录扫不出任何图片：真实原因是文件本身格式不支持
@@ -884,7 +886,9 @@
     let navBusy = false
     let pendingNav = 0
     let pendingNavOffset                        // 漫画滚动越界翻页携带的连续滚动残留（undefined 表示普通翻页）
-    function goStep(dir, cartoonOffset) {
+    async function goStep(dir, cartoonOffset) {
+        // 翻页会丢弃填充里已应用但未保存的结果：先确认，取消就停在当前图
+        if (Inpaint.isActive() && !(await Inpaint.requestExit({ silent: true }))) return false
         // 漫画模式越界翻页沿用残留偏移，保持滚动连续；其它情况一律归零
         State.overHeight = cartoonOffset === undefined ? 0 : cartoonOffset
         cartoonSyncScroll()
@@ -1081,8 +1085,8 @@
     })
 
     // ============ 保存画面 ============
-    // 保存完成后的附加动作：open=在当前窗口重新打开保存结果、clip=放入剪贴板并在新窗口打开截图进入标注
-    //（对应原 OnSaveScreen / OnCutScreenCut）
+    // 保存完成后的附加动作：open=在当前窗口重新打开保存结果、
+    // clip=图片与文件同时放入剪贴板并在新窗口打开截图进入标注（对应原 OnSaveScreen / OnCutScreenCut）
     let pendingAfterSave = null
     // 保存时若要给用户额外说明（如透明画面被改存为 PNG），在此暂存并在保存完成后提示
     let pendingSaveNote = ''
@@ -1176,13 +1180,19 @@
             return
         }
         if (note) info('已保存（' + note + '）: ' + p)
-        // 截屏保存（clip）：放入剪贴板的同时，用新实例打开刚保存的截图并直接进入涂鸦标注。
+        // 截屏保存（clip）：图片数据与文件同时放入剪贴板（可直接 Ctrl+V 粘到其他应用），
+        // 再用新实例打开刚保存的截图并直接进入涂鸦标注。
         // 开新窗口而不是替换当前画面，当前窗口的浏览位置、模式与缩放都不受影响。
         if (act.indexOf('clip') >= 0) {
-            API.Invoke({ type: 'clipboard-put-files', files: [p] })
-            API.Invoke({ type: 'open-in-new-instance', path: p, draw: true }).then((r) => {
-                if (r && r.ok) info('截图已保存到 picsee截图，已在新窗口打开并进入标注')
-                else info('截图已保存，但新窗口打开失败' + (r && r.err ? ': ' + r.err : ''))
+            // 先等剪贴板写完再拉新窗口：新窗口会抢焦点，等它出现时图片已经能粘贴了
+            API.Invoke({ type: 'clipboard-put-image', path: p }).then((r) => {
+                const copied = !!r && r.ok !== false
+                if (!copied) info('截图已保存，但放入剪贴板失败' + (r.err ? ': ' + r.err : ''))
+                return API.Invoke({ type: 'open-in-new-instance', path: p, draw: true, shot: true }).then((win) => {
+                    const head = copied ? '截图已复制，可直接粘贴到其他应用' : '截图已保存'
+                    if (win && win.ok) info(head + '；已在新窗口打开标注')
+                    else info(head + (win && win.err ? '（新窗口打开失败: ' + win.err + '）' : ''))
+                })
             })
         }
     }
@@ -1243,6 +1253,40 @@
             }
             resolve(c)
         })
+    }
+
+    // 关闭截屏标注窗口前，主进程请求把涂鸦结果写回截图文件并同步剪贴板。
+    // 截图本来就自动存到 picsee截图 的未标注版本：这里用标注后的画面覆盖它，
+    // 再把「图片 + 文件」一起放进剪贴板，粘贴图片和粘贴文件拿到的都是标注后的效果。
+    async function saveAndCopyShotDraft() {
+        let ok = false
+        try {
+            if (State.shotPath && currentFile() &&
+                normalizePath(currentFile()) === normalizePath(State.shotPath) &&
+                Draw.isActive() && Draw.hasStrokes()) {
+                const c = await composeView()
+                const type = getExt(State.shotPath) === 'png' ? 'image/png' : 'image/jpeg'
+                const blob = await new Promise((res) => c.toBlob(res, type, IMG_QUALITY.ULTRA))
+                if (blob) {
+                    const bytes = new Uint8Array(await blob.arrayBuffer())
+                    const saved = await API.Invoke({ type: 'save-format-bin', path: State.shotPath, bytes })
+                    if (saved && saved.ok) {
+                        // 文件已更新：剪贴板里的图片和文件路径保持一致
+                        const clip = await API.Invoke({ type: 'clipboard-put-image', path: State.shotPath })
+                        ok = !!(clip && clip.ok)
+                    } else {
+                        // 写文件失败：至少把标注后的图片放进剪贴板，避免关闭后丢失标注
+                        const clip = await API.Invoke({ type: 'clipboard-put-image-data', bytes })
+                        ok = !!(clip && clip.ok)
+                    }
+                }
+            }
+        } catch (e) {
+            ok = false
+        } finally {
+            // 无论成功与否都放行关闭流程，避免窗口卡住关不掉
+            API.CallSys({ type: 'shot-draft-finished', ok })
+        }
     }
 
     // ============ 格式转换 ============
@@ -2400,6 +2444,11 @@
         const stMode = document.getElementById('st-mode')
         if (stMode) stMode.textContent = (MODE_NAMES[State.mode] || State.mode) + '模式'
     }
+    // 菜单切模式：如果填充里还有没保存的结果，先确认再退出，确认后才真正切模式
+    function requestSetMode(m, anchor) {
+        if (!Inpaint.isActive()) { setMode(m, anchor); return }
+        Inpaint.requestExit({ silent: true }).then((ok) => { if (ok) setMode(m, anchor) })
+    }
     function setMode(m, anchor) {
         // 涂鸦标注只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
         // 否则标注坐标对应的是上一个视图，保存会与画面错位
@@ -2648,7 +2697,7 @@
         if (e.altKey && !e.ctrlKey) {
             const modes = { KeyB: 'NOT_OVERFLOW', KeyN: 'NORMAL', KeyM: 'CARTOON', KeyX: 'CHOOSE' }
             const m = modes[e.code]
-            return m ? () => setMode(m) : null
+            return m ? () => requestSetMode(m) : null
         }
         if (!e.ctrlKey && !e.altKey && e.code === 'Space') return () => runCmd('gifswitch')
         if (!e.ctrlKey) return null
@@ -2690,10 +2739,10 @@
             if (Draw.isActive()) { e.preventDefault(); saveScreen(); return }
             if (Watermark.isActive()) { e.preventDefault(); Watermark.save(); return }
         }
-        // 填充模式下按 Esc 退出并丢弃结果
+        // 填充模式下按 Esc 退出；有未保存的填充结果时先确认
         if (e.key === 'Escape' && Inpaint.isActive()) {
             e.preventDefault()
-            Inpaint.exit()
+            Inpaint.requestExit()
             return
         }
         // 水印模式下按 Esc 退出（操作条已不再提供退出按钮）
@@ -2729,6 +2778,22 @@
         }
         // 快捷键（全局）
         if (e.key === 'Delete') { delCurFile(); e.preventDefault() }
+    })
+    // 弹窗打开时 Ctrl+A 只选中当前弹窗的正文：默认行为会连背后的界面一起选中，
+    // 复制出来夹带工具栏文字。输入框 / 下拉框里的 Ctrl+A 仍交给它们自己处理。
+    document.addEventListener('keydown', (e) => {
+        if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.code !== 'KeyA') return
+        const ae = document.activeElement
+        if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return
+        const modals = document.querySelectorAll('.modal:not(.hidden)')
+        const body = modals.length && modals[modals.length - 1].querySelector('.modal-body')
+        if (!body) return
+        const range = document.createRange()
+        range.selectNodeContents(body)
+        const sel = window.getSelection()
+        sel.removeAllRanges()
+        sel.addRange(range)
+        e.preventDefault()
     })
     function panImg(dx, dy) {
         panX += dx; panY += dy
@@ -2931,7 +2996,7 @@
         it.addEventListener('click', (e) => {
             e.stopPropagation()
             // 切「原图模式」时把右键点击处换算成图片内容点作为画面中心（点击在图片外则回落到图片正中）
-            if (it.dataset.mode) setMode(it.dataset.mode, it.dataset.mode === 'NORMAL' ? imgNormFromClient(ctxClick.x, ctxClick.y) : undefined)
+            if (it.dataset.mode) requestSetMode(it.dataset.mode, it.dataset.mode === 'NORMAL' ? imgNormFromClient(ctxClick.x, ctxClick.y) : undefined)
             else if (it.dataset.cmd) runCmd(it.dataset.cmd)
             hideCtxMenu()
         })
@@ -2945,7 +3010,7 @@
     document.querySelectorAll('#modemenu .cm-item').forEach(it => {
         it.addEventListener('click', (e) => {
             e.stopPropagation()
-            if (it.dataset.mode) setMode(it.dataset.mode)
+            if (it.dataset.mode) requestSetMode(it.dataset.mode)
             hideModeMenu()
         })
     })
@@ -2970,14 +3035,21 @@
                 // 涂鸦标注针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('涂鸦标注仅支持相框模式 / 原图模式'); break }
                 if (Watermark.isActive()) Watermark.exit()
-                if (Inpaint.isActive()) Inpaint.exit()
+                if (Inpaint.isActive()) {
+                    // 退出填充有未保存结果时先确认，确认后再进入涂鸦
+                    Inpaint.requestExit().then((ok) => { if (ok) Draw.toggle() })
+                    break
+                }
                 Draw.toggle(); break
             case 'watermark': {
                 // 水印同样只针对单张图片
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('添加水印仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 if (Draw.isActive()) Draw.reset()
-                if (Inpaint.isActive()) Inpaint.exit()
+                if (Inpaint.isActive()) {
+                    Inpaint.requestExit().then((ok) => { if (ok) Watermark.toggle() })
+                    break
+                }
                 Watermark.toggle()
                 break
             }
@@ -3076,9 +3148,10 @@
 
     // 主进程事件：启动参数打开、对话框选择、保存完成
     // 注意：这些消息由主进程用各自频道下发，须用 preload 暴露的对应方法接收
-    // 截屏保存后拉起的新实例带 --draw：打开图片后直接进入涂鸦标注，用户无需再点菜单
-    API.OnStartupOpenImage(async (p, draw) => {
+    // 截屏保存后拉起的新实例带 --draw（进入涂鸦标注）和 --shot（截屏标注窗口）
+    API.OnStartupOpenImage(async (p, draw, shot) => {
         if (!p) return
+        State.shotPath = shot ? p : null
         try {
             await openFile(p)
         } catch (e) {
@@ -3089,7 +3162,7 @@
         if (!Draw.isActive()) Draw.toggle()
         // 操作条显示后再按最终视口尺寸对齐标注画布（窗口尺寸刚被 FitWindowToImage 调过）
         Draw.resize()
-        info('可直接在截图上标注')
+        info(shot ? '可直接在截图上标注；关闭窗口会自动保存并复制' : '可直接在截图上标注')
     })
     API.OnOpenImageFiles((arr) => {
         State.dialogOpening = false
@@ -3127,6 +3200,10 @@
                 break
             case 'save-failed':
                 info('保存失败: ' + (msg.data || '写入文件出错'))
+                break
+            case 'finish-shot-draft':
+                // 主进程准备关闭截屏标注窗口：先把涂鸦写回截图并更新剪贴板，再放行关闭
+                saveAndCopyShotDraft()
                 break
             case 'raw-cache-ready':
                 // RAW 缓存后台生成完毕，若当前正显示则该刷新

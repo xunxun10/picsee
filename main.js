@@ -9,10 +9,12 @@ const JpegEncode = require('./util/jpeg-encode')
 const { IMG_QUALITY } = require('./util/constants')
 const { createRawPool } = require('./util/raw-pool')
 const { rotateBGRA } = require('./util/raw-rotate')
-const { loadInpaintAddon } = require('./util/inpaint')
-const AiInpaint = require('./util/ai-inpaint')
-const InpaintPrefs = require('./util/inpaint-prefs')
-const Comfyui = require('./util/comfyui')
+const { loadInpaintAddon } = require('./main/inpaint')
+const AiInpaint = require('./main/ai-inpaint')
+const InpaintPrefs = require('./main/inpaint-prefs')
+const InpaintMask = require('./main/inpaint-mask')
+const InpaintAiView = require('./main/inpaint-ai-view')
+const Comfyui = require('./main/comfyui')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
@@ -50,7 +52,7 @@ function ScreenshotSavePath(fileName) {
 // 实测（本机，8000×6000 JPEG）：两个实例共用 userData 时第二个实例约 6.3 秒才显示完图片，
 // 隔离 sessionData 后约 0.6 秒；多出来的 6 秒几乎都卡在页面首次访问 Local Storage 等会话数据上。
 // 所以不要为了「共享 localStorage」把 sessionData 合回去：需要跨实例一致的设置走共享配置文件
-// （见 util/inpaint-prefs.js，如 AI 提示词 / 整图上传 / 翻译方式），其余按实例保存在 localStorage。
+// （见 main/inpaint-prefs.js，如 AI 提示词 / 整图上传 / 翻译方式），其余按实例保存在 localStorage。
 // 只把冲突的会话数据（Session 生成的缓存、Local Storage、Network 等）按实例分到子目录，
 // userData 本身保持共享，Preferences/窗口等配置不复制。
 // 第一个实例继续用默认目录（保留已有配置），之后依次尝试 <userData>/instances/2、<userData>/instances/3……
@@ -120,6 +122,13 @@ if (instanceData) {
 CleanupTempSessions()
 
 let G_MAIN_WINDOW = null
+// 渲染进程通知的「内容填充结果尚未保存」状态：关闭窗口时据此决定是否弹确认
+let G_INPAINT_UNSAVED = false
+let G_CLOSE_CONFIRMING = false
+// 截屏标注窗口：--shot 启动的新实例，关闭时把未保存的涂鸦写回截图并更新剪贴板
+let G_SHOT_ANNOTATE = false
+let G_SHOT_SAVE_PENDING = false
+let G_SHOT_SAVE_DONE = null
 // 截屏进入全屏的序号：退出截屏/普通全屏切换时递增，用于作废之前排队的全屏重试
 let G_CAPTURE_FS_SEQ = 0
 
@@ -384,6 +393,79 @@ function ClipboardPutFiles(files) {
     }
 }
 
+// 截图放入剪贴板：除了文件（CF_HDROP，可在资源管理器直接粘贴）之外，同时写入真正的
+// 图片数据（PNG / DIB / Bitmap），这样微信、Word、浏览器等只认图片的应用也能直接 Ctrl+V。
+// Electron 的 clipboard 每次写入都会清空剪贴板，写图片会冲掉 CF_HDROP，写 CF_HDROP 又
+// 只能靠外部命令，所以 Windows 下用 PowerShell 构造一个同时带文件与图片的 DataObject，
+// 一次写入全部格式。SetDataObject 的第二个参数为 true，PowerShell 退出后内容仍然保留。
+function ClipboardPutImage(filePath) {
+    if (!filePath || !IsExist(filePath)) return Promise.resolve({ ok: false, err: '文件不存在' })
+    if (!is_windows) {
+        // Linux 下没有 CF_HDROP；同时放文本会让部分应用优先粘贴出路径，
+        // 所以只写图片，保证微信 / 浏览器 / 文档等直接粘贴到图片
+        try {
+            const img = nativeImage.createFromPath(filePath)
+            if (img.isEmpty()) return Promise.resolve({ ok: false, err: '无法读取图片' })
+            clipboard.writeImage(img)
+            return Promise.resolve({ ok: true })
+        } catch (e) {
+            return Promise.resolve({ ok: false, err: e.message })
+        }
+    }
+    const { execFile } = require('child_process')
+    // 路径用单引号包住并转义内部单引号；整段脚本再以 UTF-16LE Base64 传给 -EncodedCommand，
+    // 中文路径（picsee截图）、空格、引号都不会被命令行拆开
+    const psPath = "'" + String(filePath).replace(/'/g, "''") + "'"
+    const script = [
+        '$ErrorActionPreference = "Stop"',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type -AssemblyName System.Drawing',
+        '$path = ' + psPath,
+        '$img = [System.Drawing.Bitmap]::FromFile($path)',
+        '$data = New-Object System.Windows.Forms.DataObject',
+        '$files = New-Object System.Collections.Specialized.StringCollection',
+        '[void]$files.Add($path)',
+        '$data.SetFileDropList($files)',
+        '$data.SetImage($img)',
+        // PNG：Chromium 系应用（浏览器 / Electron 聊天工具）优先读取
+        '$png = New-Object System.IO.MemoryStream',
+        '$img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)',
+        '$png.Position = 0',
+        '$data.SetData("PNG", $false, $png)',
+        // DeviceIndependentBitmap：Word、部分聊天工具用这个；.NET 的 BMP 去掉 14 字节文件头即为 DIB
+        '$bmp = New-Object System.IO.MemoryStream',
+        '$img.Save($bmp, [System.Drawing.Imaging.ImageFormat]::Bmp)',
+        '$bytes = $bmp.ToArray()',
+        '$dib = New-Object System.IO.MemoryStream',
+        '$dib.Write($bytes, 14, $bytes.Length - 14)',
+        '$dib.Position = 0',
+        '$data.SetData("DeviceIndependentBitmap", $false, $dib)',
+        '[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)',
+        '$img.Dispose()',
+    ].join('; ')
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    return new Promise((resolve) => {
+        execFile(
+            'powershell.exe',
+            ['-NoProfile', '-STA', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+            { windowsHide: true, timeout: 8000 },
+            (err) => {
+                if (!err) { resolve({ ok: true }); return }
+                // PowerShell / 剪贴板被占用时退回 Electron 图片写入：至少保证图片能粘贴，
+                // 代价是剪贴板里不再有文件格式
+                try {
+                    const img = nativeImage.createFromPath(filePath)
+                    if (img.isEmpty()) { resolve({ ok: false, err: err.message }); return }
+                    clipboard.writeImage(img)
+                    resolve({ ok: true, fallback: true })
+                } catch (e) {
+                    resolve({ ok: false, err: e.message })
+                }
+            }
+        )
+    })
+}
+
 // 截屏取屏：Electron 未内置 navigator.mediaDevices.getDisplayMedia 的默认实现，
 // 必须注册该处理器，渲染端调用 getDisplayMedia 时才能拿到窗口所在显示器的画面。
 // 这里只指定源、不生成缩略图（thumbnailSize 为 0），画面走桌面捕获原始帧，分辨率即屏幕原生分辨率。
@@ -428,14 +510,16 @@ function OpenExternal(fp) {
 // 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入涂鸦标注，
 // 当前窗口的浏览位置、模式、缩放都保持不变。
 // 开发模式下 process.execPath 是 electron 可执行文件，需要把应用目录作为首个参数；
-// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入涂鸦标注。
-function OpenInNewInstance(fp, draw) {
+// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入涂鸦标注，
+// --shot 标记这是截屏标注窗口，关闭时把未保存的涂鸦写回截图并更新剪贴板。
+function OpenInNewInstance(fp, draw, shot) {
     if (!fp || !IsExist(fp)) return { ok: false, err: '文件不存在' }
     const { spawn } = require('child_process')
     const args = []
     if (!app.isPackaged) args.push(app.getAppPath())
     args.push(fp)
     if (draw) args.push('--draw')
+    if (shot) args.push('--shot')
     try {
         const child = spawn(process.execPath, args, {
             detached: true, // 新进程独立运行，当前窗口后续关掉也不影响它
@@ -601,10 +685,16 @@ function WidenWindow(contentWidth) {
 
 // 构造窗口
 function createWindow() {
+    G_INPAINT_UNSAVED = false
+    G_CLOSE_CONFIRMING = false
+    G_SHOT_SAVE_PENDING = false
+    G_SHOT_SAVE_DONE = null
     let startFile = null
     let unsupportedArg = null
-    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入涂鸦标注
+    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入涂鸦标注；
+    // 带 --shot 表示这是截屏标注窗口，关闭时把未保存的涂鸦写回截图并更新剪贴板
     const startDraw = process.argv.slice(1).some((a) => a === '--draw')
+    G_SHOT_ANNOTATE = process.argv.slice(1).some((a) => a === '--shot')
     // 解析启动参数中的图片路径
     for (const arg of process.argv.slice(1)) {
         if (PIC_EXT_RE.test(arg)) {
@@ -647,6 +737,51 @@ function createWindow() {
     })
 
     G_MAIN_WINDOW.setMenuBarVisibility(false)
+
+    // 关闭窗口时，如果渲染进程报告内容填充结果还没保存，先确认一次。
+    // 结果只存在画布上，关掉就没有了；不能因为用户误点关闭而丢掉。
+    // 截屏标注窗口例外：关闭前把标注结果写回截图文件并同步剪贴板（没有标注则直接关闭），不弹确认。
+    G_MAIN_WINDOW.on('close', async (e) => {
+        // 保存 / 确认进行中再次点关闭：继续等当前流程完成，避免窗口提前销毁
+        if (G_SHOT_SAVE_PENDING || G_CLOSE_CONFIRMING) { e.preventDefault(); return }
+        if (G_INPAINT_UNSAVED && !G_CLOSE_CONFIRMING) {
+            e.preventDefault()
+            G_CLOSE_CONFIRMING = true
+            try {
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'warning',
+                    title: '内容填充结果尚未保存',
+                    message: '内容填充结果还没有保存，退出后会丢失。',
+                    detail: '可以点「返回保存」回到软件，再点操作条上的「保存」；结果会写入原图目录的 inpainted 子文件夹。',
+                    buttons: ['返回保存', '放弃并退出'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                if (r.response === 1 && G_MAIN_WINDOW && !G_MAIN_WINDOW.isDestroyed()) {
+                    G_INPAINT_UNSAVED = false
+                    G_CLOSE_CONFIRMING = false   // 放行下面的 close()，否则会被顶部的确认中判断拦住
+                    G_MAIN_WINDOW.close()
+                }
+            } finally {
+                G_CLOSE_CONFIRMING = false
+            }
+            return
+        }
+        if (!G_SHOT_ANNOTATE) return
+        // 截屏标注窗口：让渲染进程把标注结果写回截图并更新剪贴板，完成后真正关闭
+        e.preventDefault()
+        G_SHOT_SAVE_PENDING = true
+        try {
+            const wc = G_MAIN_WINDOW && !G_MAIN_WINDOW.isDestroyed() ? G_MAIN_WINDOW.webContents : null
+            // 页面还没加载完时渲染进程收不到请求，直接关闭即可（截图本身已保存）
+            if (wc && !wc.isDestroyed() && !wc.isLoading()) await WaitShotDraftFinished()
+        } finally {
+            G_SHOT_SAVE_PENDING = false
+        }
+        G_SHOT_ANNOTATE = false
+        if (G_MAIN_WINDOW && !G_MAIN_WINDOW.isDestroyed()) G_MAIN_WINDOW.close()
+    })
     G_MAIN_WINDOW.loadFile('index.html')
 
     G_MAIN_WINDOW.webContents.once('did-finish-load', async () => {
@@ -657,7 +792,7 @@ function createWindow() {
             await FitWindowToImage(startFile)
         } finally {
             if (startFile) {
-                G_MAIN_WINDOW.webContents.send('startup-open-image', startFile, startDraw)
+                G_MAIN_WINDOW.webContents.send('startup-open-image', startFile, startDraw, G_SHOT_ANNOTATE)
             } else if (unsupportedArg) {
                 SendToWeb('send-to-web', { type: 'unsupported-file', data: path.basename(unsupportedArg) })
             }
@@ -684,6 +819,26 @@ function SendToWeb(name, data) {
     if (G_MAIN_WINDOW && !G_MAIN_WINDOW.isDestroyed()) {
         G_MAIN_WINDOW.webContents.send(name, data)
     }
+}
+
+// 截屏标注窗口关闭前：让渲染进程把涂鸦结果写回截图文件并更新剪贴板，
+// 完成后才真正关闭。渲染进程无响应时最多等 15 秒，避免窗口关不掉；
+// 失败也继续关闭（未标注的原截图仍在，剪贴板保留截图时的内容）。
+function WaitShotDraftFinished() {
+    return new Promise((resolve) => {
+        let timer = null
+        let finished = false
+        const done = (ok) => {
+            if (finished) return
+            finished = true
+            if (timer) clearTimeout(timer)
+            G_SHOT_SAVE_DONE = null
+            resolve(!!ok)
+        }
+        G_SHOT_SAVE_DONE = done
+        SendToWeb('send-to-web', { type: 'finish-shot-draft' })
+        timer = setTimeout(() => done(false), 15000)
+    })
 }
 
 // ===== IPC 处理 =====
@@ -723,6 +878,20 @@ async function HandleInvoke(msg) {
             case 'clipboard-put-files':
                 ClipboardPutFiles(msg.files || [])
                 return { ok: true }
+            case 'clipboard-put-image':
+                // 截图用：图片数据 + 文件同时写入剪贴板（Windows 下由 PowerShell 完成）
+                return await ClipboardPutImage(msg.path)
+            case 'clipboard-put-image-data':
+                // 仅图片数据（没有对应文件时的兜底）：用于关闭截屏标注窗口时同步标注结果
+                if (!msg.bytes || typeof msg.bytes.length !== 'number') return { ok: false, err: '参数不完整' }
+                try {
+                    const img = nativeImage.createFromBuffer(Buffer.from(msg.bytes))
+                    if (img.isEmpty()) return { ok: false, err: '无法读取图片' }
+                    clipboard.writeImage(img)
+                    return { ok: true }
+                } catch (e) {
+                    return { ok: false, err: e.message }
+                }
             case 'exist':
                 return IsExist(msg.path)
             case 'dir-select':
@@ -734,8 +903,8 @@ async function HandleInvoke(msg) {
             case 'open-external':
                 return await OpenExternal(msg.path)
             case 'open-in-new-instance':
-                // 截屏保存后在新窗口打开截图（draw=打开后进入涂鸦标注），不影响当前窗口
-                return OpenInNewInstance(msg.path, !!msg.draw)
+                // 截屏保存后在新窗口打开截图（draw=打开后进入涂鸦标注，shot=截屏标注窗口）
+                return OpenInNewInstance(msg.path, !!msg.draw, !!msg.shot)
             case 'exif-info':
                 return Exif.ReadExifInfo(msg.path)
             case 'image-date':
@@ -816,6 +985,44 @@ async function HandleInvoke(msg) {
                 return InpaintPrefs.Get()
             case 'inpaint-prefs-save':
                 return InpaintPrefs.Save(msg)
+            case 'inpaint-prefs-history-add':
+                // 记录实际用于 AI 填充的提示词：同一句只留一条，按最后使用时间倒序
+                return InpaintPrefs.HistoryAdd(msg)
+            case 'inpaint-prefs-history-del':
+                return InpaintPrefs.HistoryDel(msg)
+            case 'inpaint-mask-get':
+                // 内容填充遮罩的「最近一次」记录：进入填充时按当前图片路径读取，
+                // 路径 / 大小 / 修改时间不匹配就不恢复，避免把旧遮罩套到别的画面上
+                return await InpaintMask.Get(msg)
+            case 'inpaint-mask-save':
+                return await InpaintMask.Save(msg)
+            case 'inpaint-mask-clear':
+                return await InpaintMask.Clear(msg)
+            case 'inpaint-ai-view-get':
+                // 上次 AI 返回图：进入填充时按当前图片读取，「查看」按钮据此显示
+                return await InpaintAiView.Get(msg)
+            case 'inpaint-ai-view-save':
+                return await InpaintAiView.Save(msg)
+            case 'inpaint-ai-view-clear':
+                return await InpaintAiView.Clear(msg)
+            case 'inpaint-unsaved':
+                // 渲染进程同步「内容填充结果尚未保存」，关闭窗口时用（invoke 通道）
+                G_INPAINT_UNSAVED = !!(msg && msg.unsaved)
+                return { ok: true }
+            case 'confirm-discard-inpaint': {
+                // 退出内容填充时，已应用但没保存的结果会丢失：给用户一次返回保存的机会
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'warning',
+                    title: '内容填充结果尚未保存',
+                    message: '内容填充结果还没有保存，退出后会丢失。',
+                    detail: '可以点「返回保存」，再点操作条上的「保存」；结果会写入原图目录的 inpainted 子文件夹。',
+                    buttons: ['返回保存', '放弃并退出'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                return { ok: r.response === 1, response: r.response }
+            }
             case 'ai-translate':
                 // 提示词翻译（中文 → 英文）：复用百炼 API Key 调文本模型，只发提示词、不发图片
                 return await AiInpaint.Translate(msg)
@@ -1111,6 +1318,17 @@ async function HandleWebMsg(msg) {
         case 'set-window-title':
             if (G_MAIN_WINDOW && msg.title) G_MAIN_WINDOW.setTitle(msg.title)
             break
+        case 'inpaint-unsaved':
+            // 渲染进程在「应用 / 撤销 / 保存 / 退出」后同步状态，关闭窗口时据此确认
+            G_INPAINT_UNSAVED = !!msg.unsaved
+            break
+        case 'shot-draft-finished': {
+            // 渲染进程已把涂鸦写回截图并更新剪贴板（或失败），放行关闭流程
+            const done = G_SHOT_SAVE_DONE
+            G_SHOT_SAVE_DONE = null
+            if (done) done(!!msg.ok)
+            break
+        }
         case 'content-protection':
             // Windows 10 2004+：把窗口从屏幕捕获里排除（WDA_EXCLUDEFROMCAPTURE），
             // 截屏时就不必最小化窗口，也不会把自身截进去
@@ -1143,6 +1361,8 @@ app.whenReady().then(() => {
     registerIpc()
     RegisterDisplayMedia()
     Comfyui.setStatusListener((p) => SendToWeb('comfyui-status', p))
+    // 结果图只保留最近 2 天，启动时清一次（不做定时任务）
+    Comfyui.CleanupTempOutputs()
     createWindow()
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()

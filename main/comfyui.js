@@ -1,5 +1,6 @@
 // 本地 AI 填充（主进程）：调用本机 ComfyUI 做局部重绘。
-// 支持 Flux Fill、SD / SDXL Inpainting 和 Qwen-Image 2.1 三种架构。
+// 目前内置 Flux Fill 和 Qwen-Image 2.1 两套方案；SD / SDXL Inpainting 的工作流代码保留，
+// 但不再作为内置方案暴露（没有对应 checkpoint 的用户容易误选）。
 //
 // 与云端「AI 填充」的区别：
 //   - 图片、遮罩、提示词都只在本机流转，不上传任何服务器，也不产生按张费用；
@@ -12,6 +13,8 @@
 //   2. POST /prompt 提交 Flux Fill 工作流，得到 prompt_id
 //   3. 轮询 GET /history/{prompt_id}，完成后从 outputs 里取预览图
 //   4. GET /view 下载结果图片，把二进制交给渲染进程贴回 ROI
+//   5. 上传的 ROI / 遮罩用完即删；结果图保留在 ComfyUI 的 temp 目录供网页端 history 预览，
+//      只保留最近 2 天，每次启动软件时清理一次（记录在应用数据目录 comfyui-temp.json）
 //
 // 配置保存在应用数据目录的 comfyui.json；ComfyUI 日志在 comfyui.log。
 'use strict'
@@ -25,6 +28,8 @@ const CONFIG_FILE = 'comfyui.json'
 const LOG_FILE = 'comfyui.log'
 const PID_FILE = 'comfyui.pid'
 const LAUNCH_SCRIPT = 'comfyui-launch.py'
+// 记录本软件写到 ComfyUI temp 的结果图，用于按保留期清理
+const TEMP_INDEX_FILE = 'comfyui-temp.json'
 const DEFAULT_URL = 'http://127.0.0.1:8188'
 const DEFAULT_UNET = 'flux1-fill-dev-fp8.safetensors'
 const DEFAULT_CLIP_L = 'clip_l.safetensors'
@@ -43,20 +48,21 @@ const PROBE_TIMEOUT_MS = 2500
 const START_TIMEOUT_MS = 300000
 const RUN_TIMEOUT_MS = 900000
 const POLL_INTERVAL_MS = 1000
+// 结果图保留在 ComfyUI 的 temp 目录供 history 预览，只保留最近 2 天
+const TEMP_KEEP_MS = 2 * 24 * 60 * 60 * 1000
 
 // ===== 各模型的提示词写法（只读配置，随模型架构切换） =====
-// Flux / SD 要写「正向内容描述」；Qwen-Image 2.1 是编辑模型，用遮罩做局部重绘（SetLatentNoiseMask），
-// 再给一句编辑指令。这里由主进程把用户写的内容描述补全成完整指令，界面只读展示 placeholder / title / note。
-// 注意：Qwen 的局部重绘不靠「把区域涂红」的参考图，红色标注只适合圈选编辑；
-// 用它做去水印时模型会重画整块 ROI，容易在贴回区域留下涂抹感，因此工作流改用真正的遮罩 latent。
+// Flux / SD 是「补全」模型，要写正向内容描述；Qwen-Image 2.1 是「编辑」模型，直接写要做的编辑即可，
+// 不再套固定句式——编辑模型按指令改整块 ROI，套模板反而会削弱指令本身。
+// 界面只读展示 placeholder / title / note。
 // check: 'content' 仍按「有没有写具体内容」检查；'none' 表示不检查。
 const PROMPT_SPECS = {
     flux: {
         default: '',
         placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
-        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳',
+        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳。如果画面是满屏平铺的重复水印，最好一次把所有水印都涂进遮罩再应用：只涂其中一处时，Flux 会把周围的重复水印当成纹理延续进洞里',
         check: 'content',
-        note: 'Flux Fill 的提示词要写「正向内容」：直接描述这里应该是什么（red brick wall / green grass），不要写 remove / 去掉 这类动作。',
+        note: 'Flux Fill 的提示词要写「正向内容」：直接描述这里应该是什么（red brick wall / green grass），不要写 remove / 去掉 这类动作。满屏重复水印请一次把所有水印都涂进遮罩再应用，只涂一处时模型容易把周围的水印延续进洞里。',
     },
     sd: {
         default: '',
@@ -68,10 +74,9 @@ const PROMPT_SPECS = {
     qwen: {
         default: '',
         placeholder: '可以写动作：remove the watermark / 去掉水印；也可以写这里应该是什么：red brick wall',
-        title: 'Qwen-Image 2.1 是编辑模型，可以直接写动作，例如 remove the watermark / 去掉水印 / 去掉红色小球，也可以写这里应该是什么，例如 red brick wall / green grass / blue sky；中英文都可以。遮罩只重绘涂抹区域，遮罩外保持不变',
+        title: 'Qwen-Image 2.1 是编辑模型，直接写要做的修改或该处应有的内容即可，例如 remove the watermark / 去掉水印 / 去掉红色小球 / red brick wall / green grass / blue sky；中英文都可以。模型会重绘整块 ROI，软件只把遮罩内（外扩 3px）的像素贴回原图，遮罩外保持不变',
         check: 'none',
-        note: 'Qwen-Image 2.1 需要较新的 ComfyUI（0.37.0 以上）；遮罩会作为局部重绘区域，可以写「去掉水印 / remove the watermark」这类动作，也可以写该处应有的内容，软件会补全成编辑指令。',
-        template: 'Apply this edit only inside the masked area: {prompt}. Keep everything outside the masked area unchanged, and match the surrounding lighting, perspective, texture and color.',
+        note: 'Qwen-Image 2.1 是编辑模型：直接写动作或内容，软件不会改写成固定句式。模型会重绘整块 ROI，最终只贴回遮罩内的像素；CFG 低于 3 时提示词几乎不生效（推荐 4）。',
     },
 }
 
@@ -79,13 +84,10 @@ function promptSpecOf(arch) {
     return PROMPT_SPECS[arch] || PROMPT_SPECS.flux
 }
 
-// Qwen 用编辑指令：把用户写的内容 / 动作套进固定句式，遮罩区域由工作流作为 latent 噪声区域重绘。
+// Qwen 是编辑模型，用户写什么就交什么；留空时给一句通用的去除指令（否则模型没有指令可用）。
+const QWEN_DEFAULT_PROMPT = 'Remove the object or watermark and fill the area with the surrounding background'
 function qwenPromptText(prompt) {
-    const spec = promptSpecOf('qwen')
-    const user = String(prompt || '').trim() ||
-        'Remove the object or watermark in the masked area and fill it with the surrounding background'
-    const text = String(spec.template || '{prompt}').replace('{prompt}', () => user)
-    return text.slice(0, MAX_PROMPT_LEN * 2)
+    return (String(prompt || '').trim() || QWEN_DEFAULT_PROMPT).slice(0, MAX_PROMPT_LEN)
 }
 
 
@@ -101,6 +103,69 @@ function logPath() {
 function pidPath() {
     return path.join(app.getPath('userData'), PID_FILE)
 }
+function tempIndexPath() {
+    return path.join(app.getPath('userData'), TEMP_INDEX_FILE)
+}
+
+// ===== ComfyUI temp 结果图：保留 2 天供 history 预览 =====
+// 只记录本软件生成并下载过的输出，清理时也只删这些文件，不碰 ComfyUI 自己 / 其它工具的临时图。
+// 清理只在每次启动软件时做一次，不做定时任务。
+function readTempIndex() {
+    try {
+        const list = JSON.parse(fs.readFileSync(tempIndexPath(), 'utf8') || '[]')
+        if (!Array.isArray(list)) return []
+        return list.filter((x) => x && typeof x.filename === 'string' && x.filename)
+    } catch (e) {
+        return []
+    }
+}
+
+function writeTempIndex(list) {
+    try {
+        fs.writeFileSync(tempIndexPath(), JSON.stringify(list), 'utf8')
+    } catch (e) { /* 忽略 */ }
+}
+
+// 拼接 temp 下的文件路径，拒绝跳出 temp 目录的 subfolder
+function tempOutputPath(comfy, item) {
+    const dir = path.resolve(comfy, 'temp')
+    const p = path.resolve(dir, String(item.subfolder || ''), String(item.filename))
+    return p.startsWith(dir + path.sep) ? p : ''
+}
+
+// 清掉超过保留期的结果图；文件可能已被 ComfyUI 或用户手动删除，忽略即可。
+// 每条记录都带写入时的 ComfyUI 目录，换目录后不会误删新目录里的同名文件。
+function pruneTempOutputs() {
+    const list = readTempIndex()
+    if (!list.length) return
+    const now = Date.now()
+    const keep = []
+    for (const item of list) {
+        const t = Number(item.time) || 0
+        if (t && now - t < TEMP_KEEP_MS) {
+            keep.push(item)
+            continue
+        }
+        // 旧记录没有目录信息时不猜路径，只丢掉记录
+        if (!item.dir) continue
+        const p = tempOutputPath(item.dir, item)
+        if (p) {
+            try { fs.unlinkSync(p) } catch (e) { /* 已不存在 */ }
+        }
+    }
+    writeTempIndex(keep)
+}
+
+// 下载成功后记下输出；下次检查时按保留期清理
+function trackTempOutput(comfy, entry) {
+    if (!comfy || !entry || !entry.filename) return
+    const dir = path.resolve(comfy)
+    const subfolder = entry.subfolder || ''
+    const list = readTempIndex().filter((x) => !(x.filename === entry.filename && (x.subfolder || '') === subfolder && x.dir === dir))
+    list.push({ filename: entry.filename, subfolder, dir, time: Date.now() })
+    writeTempIndex(list)
+}
+
 
 function readRaw() {
     try {
@@ -200,21 +265,24 @@ function detectModels(dir) {
     return out
 }
 
-// 推荐参数：Flux Fill 在 12 步就能得到干净结果，继续加到 20+ 只换少量细节却明显变慢；
-// 引导 30 是 ComfyUI Flux Fill 示例的标准值；最长边 1024 兼顾质量和 8GB 显存。
-const DEFAULT_STEPS = 12
+// 推荐参数跟 ComfyUI 官方 Flux.1 Fill 示例（flux_fill_inpaint_example）保持一致：
+// 20 步 / 引导 30 / euler + normal / cfg 1 / denoise 1；最长边 1024 兼顾质量和显存。
+// 步数仍可在前台选 8 / 12，少步数更快，但细节和接缝会比 20 步差。
+const DEFAULT_STEPS = 20
 const DEFAULT_GUIDANCE = 30
 const DEFAULT_MAX_SIDE = 1024
-const CONFIG_VERSION = 2
+const CONFIG_VERSION = 4
 
 // 内置配置方案：按「模型 + 显存档位」划分，不再为步数单独加相近方案。
+// 目前只保留 Flux Fill 与 Qwen-Image 2.1 两套；SD / SDXL 的工作流代码仍保留，但不再内置方案，
+// 避免没有对应 checkpoint 的用户误选后运行失败。
 // 每个方案用 stepOptions 给出 3 个推荐步数，前台下拉和设置里的推荐值都从这里来。
 const PRESETS = [
     {
         id: 'flux-fill-fp8-12g',
         arch: 'flux',
         name: 'Flux Fill fp8 · 12G 以上显存（默认）',
-        note: 'Flux Fill 局部重绘：12 步 / 引导 30 / 最长边 1024，画质最好；步数可选 8 / 12 / 20',
+        note: 'Flux Fill 局部重绘（官方示例参数）：20 步 / 引导 30 / euler + normal / 最长边 1024；步数可选 8 / 12 / 20，越少越快、但接缝和细节会变差',
         unet: DEFAULT_UNET,
         clipL: DEFAULT_CLIP_L,
         t5: DEFAULT_T5,
@@ -229,45 +297,24 @@ const PRESETS = [
         id: 'qwen-image-2.1-int8',
         arch: 'qwen',
         name: 'Qwen-Image 2.1 int8 · 12G 以上显存',
-        note: '25 步 / CFG 1 / 最长边 1024；步数可选 8 / 12 / 25，嫌慢选 12 或 8；需要较新的 ComfyUI',
+        note: 'Qwen-Image 2.1 编辑模型：25 步 / CFG 4 / 最长边 1024；步数可选 8 / 12 / 25，嫌慢选 12 或 8；需要较新的 ComfyUI',
         qwenUnet: DEFAULT_QWEN_UNET,
         qwenClip: DEFAULT_QWEN_CLIP,
         qwenVae: DEFAULT_QWEN_VAE,
         steps: 25,
         stepOptions: [8, 12, 25],
-        guidance: 1,
+        guidance: 4,
         maxSide: 1024,
-    },
-    {
-        id: 'sdxl-inpaint-8g',
-        arch: 'sd',
-        name: 'SDXL Inpainting · 8G 显存推荐',
-        note: '单个 checkpoint（约 7GB）：25 步 / CFG 7 / 最长边 1024；步数可选 15 / 25 / 35；需自备 SDXL Inpainting 模型',
-        checkpoint: 'sd_xl_base_1.0_inpainting_0.1.safetensors',
-        steps: 25,
-        stepOptions: [15, 25, 35],
-        guidance: 7,
-        maxSide: 1024,
-    },
-    {
-        id: 'sd15-inpaint-6g',
-        arch: 'sd',
-        name: 'SD 1.5 Inpainting · 4~6G 显存',
-        note: '单个 checkpoint（约 4GB）：25 步 / CFG 7.5 / 最长边 768，老显卡也能跑；步数可选 15 / 25 / 35；需自备 SD 1.5 Inpainting 模型',
-        checkpoint: '512-inpainting-ema.safetensors',
-        steps: 25,
-        stepOptions: [15, 25, 35],
-        guidance: 7.5,
-        maxSide: 768,
     },
 ]
 
 // 架构不同，采样器和 CFG 的推荐值也不同（表单里不暴露，跟着方案 / 架构走）
+// Flux Fill 官方示例用 euler + normal；Qwen 编辑蓝图用 euler + simple；SD 用 dpmpp_2m + karras。
 function samplerOf(arch) {
     return arch === 'sd' ? 'dpmpp_2m' : 'euler'
 }
 function schedulerOf(arch) {
-    return arch === 'sd' ? 'karras' : 'simple'
+    return arch === 'sd' ? 'karras' : arch === 'qwen' ? 'simple' : 'normal'
 }
 
 function defaultConfig() {
@@ -292,7 +339,7 @@ function defaultConfig() {
         maxSide: DEFAULT_MAX_SIDE,
         seed: -1,
         sampler: 'euler',
-        scheduler: 'simple',
+        scheduler: schedulerOf('flux'),
         negative: '',
         timeoutSec: 900,
         autoStart: true,
@@ -302,16 +349,23 @@ function defaultConfig() {
 
 function normalizeConfig(raw) {
     const r = raw && typeof raw === 'object' ? raw : {}
-    // v1 的默认步数是 20：没写过 cfgVersion 且步数仍是旧默认值时，跟随新推荐值降到 12；
-    // 用户自己改过的步数（≠20）保持不动。
     const cfgVersion = clampInt(r.cfgVersion, 1, CONFIG_VERSION, 1)
     let steps = clampInt(r.steps, 1, 100, DEFAULT_STEPS)
-    if (cfgVersion < CONFIG_VERSION && Number(r.steps) === 20) steps = DEFAULT_STEPS
     const dir = String(r.dir == null ? DEFAULT_DIR : r.dir).trim()
-    const arch = r.arch === 'sd' ? 'sd' : r.arch === 'qwen' ? 'qwen' : 'flux'
+    // SD / SDXL 已不再作为内置方案暴露；旧配置如果还是 sd，回落到 Flux（SD 工作流代码保留）
+    const arch = r.arch === 'qwen' ? 'qwen' : 'flux'
+    // v4 起 Flux 跟 ComfyUI 官方 Fill 示例：20 步、euler + normal。v3 的 12 步 / simple 是软件
+    // 旧默认值（采样器表单里不暴露），旧配置跟随新默认；用户自己改过其它步数则保持不动。
+    if (cfgVersion < CONFIG_VERSION && arch === 'flux' && Number(r.steps) === 12) steps = DEFAULT_STEPS
+    let scheduler = str(r.scheduler, schedulerOf(arch), 60)
+    if (cfgVersion < CONFIG_VERSION && arch === 'flux' && scheduler === 'simple') scheduler = 'normal'
     const models = detectModels(dir)
     const unet = str(r.unet, models.unet, 300)
     const defaultDtype = /fp8/i.test(unet) ? 'fp8_e4m3fn' : 'default'
+    // v2 的 Qwen 默认 CFG 1：编辑模型的提示词在 CFG 1 下几乎不生效（表现为「基本没效果」），
+    // 没改过这个值的旧配置跟到 4；用户自己填过别的值就保留。
+    let guidanceRaw = r.guidance
+    if (cfgVersion < CONFIG_VERSION && arch === 'qwen' && Number(r.guidance) === 1) guidanceRaw = 4
     let url = String(r.url == null ? DEFAULT_URL : r.url).trim()
     url = url.replace(/\/+$/, '') || DEFAULT_URL
     return {
@@ -329,11 +383,11 @@ function normalizeConfig(raw) {
         qwenVae: str(r.qwenVae, models.qwenVae, 300),
         weightDtype: WEIGHT_DTYPES.includes(r.weightDtype) ? r.weightDtype : defaultDtype,
         steps,
-        guidance: clampNum(r.guidance, 0, 100, arch === 'sd' ? 7 : arch === 'qwen' ? 1 : DEFAULT_GUIDANCE),
+        guidance: clampNum(guidanceRaw, 0, 100, arch === 'sd' ? 7 : arch === 'qwen' ? 4 : DEFAULT_GUIDANCE),
         maxSide: clampInt(r.maxSide, 512, 2048, DEFAULT_MAX_SIDE),
         seed: clampInt(r.seed, -1, 0x7fffffff, -1),
         sampler: str(r.sampler, samplerOf(arch), 60),
-        scheduler: str(r.scheduler, schedulerOf(arch), 60),
+        scheduler,
         negative: String(r.negative == null ? '' : r.negative).slice(0, MAX_PROMPT_LEN),
         timeoutSec: clampInt(r.timeoutSec, 30, 3600, 900),
         autoStart: r.autoStart !== false,
@@ -1106,55 +1160,48 @@ async function uploadImage(cfg, data, filename, mime) {
 function workflowOf(cfg, baseName, maskName, prompt, seed) {
     const neg = String(cfg.negative || '').slice(0, MAX_PROMPT_LEN)
     if (cfg.arch === 'qwen') {
-        // Qwen-Image 2.1：真正的局部重绘走「VAEEncode + SetLatentNoiseMask」，
-        // 和官方 / 社区 inpaint 工作流一致：遮罩区域重新加噪，遮罩外保留原图 latent。
-        // 之前用「把遮罩涂成红色再作为参考图」的圈选编辑方式，模型会把整块 ROI 重新画一遍，
-        // 贴回后容易留下涂抹感 / 红色边缘，因此这里改为遮罩条件，不再往参考图里画红。
-        // 采样参数按官方模板：25 步 / CFG 1 / euler + simple；CFG 1 时负面提示词不生效。
+        // Qwen-Image 2.1 是图像编辑模型，没有遮罩输入：TextEncodeQwenImage21 把参考图（ROI）编码进
+        // 提示词序列，同时输出一张「与参考图同尺寸的空 latent」，采样必须用这张 latent——这是官方
+        // Image Edit blueprint 的连法。模型会重绘整块 ROI，遮罩只参与渲染端合成（只贴回遮罩内）。
+        // 之前接 VAEEncode + SetLatentNoiseMask 是错的：编辑模型训练时从整图噪声开始去噪，
+        // 看到「未加噪的原图 latent + 局部噪声」会保留原图结构（水印原样留下）或把结构画乱；
+        // 再加上 CFG 1 让提示词几乎不生效，就成了「基本没有效果 / 效果诡异」。
+        // CFG 用方案里的 4（官方 blueprint 值）；1 时负面提示词和指令都不起作用。
         return {
             1: { class_type: 'UNETLoader', inputs: { unet_name: cfg.qwenUnet, weight_dtype: 'default' } },
             2: { class_type: 'CLIPLoader', inputs: { clip_name: cfg.qwenClip, type: 'qwen_image', device: 'default' } },
             3: { class_type: 'VAELoader', inputs: { vae_name: cfg.qwenVae } },
             4: { class_type: 'LoadImage', inputs: { image: baseName } },
-            5: { class_type: 'LoadImageMask', inputs: { image: maskName, channel: 'red' } },
-            6: {
-                class_type: 'VAEEncode',
-                inputs: { pixels: ['4', 0], vae: ['3', 0] },
-            },
-            7: {
-                class_type: 'SetLatentNoiseMask',
-                inputs: { samples: ['6', 0], mask: ['5', 0] },
-            },
-            8: {
+            5: {
                 class_type: 'TextEncodeQwenImage21',
                 inputs: {
                     clip: ['2', 0],
                     prompt: qwenPromptText(prompt),
                     negative_prompt: neg,
                     vae: ['3', 0],
-                    // 0：按参考图自身尺寸（对齐到 32）生成，贴回 ROI 时不用再缩放太多
+                    // 0：参考图保持自身尺寸（对齐到 32），输出 latent 与 ROI 同尺寸，贴回时不用缩放
                     resolution: 0,
                     'images.image_1': ['4', 0],
                 },
             },
-            9: {
+            6: {
                 class_type: 'KSampler',
                 inputs: {
                     model: ['1', 0],
                     seed,
                     steps: cfg.steps,
-                    // Qwen-Image 2.1 官方用 CFG 1；想用负面提示词时再提高
                     cfg: cfg.guidance,
                     sampler_name: cfg.sampler,
                     scheduler: cfg.scheduler,
-                    positive: ['8', 0],
-                    negative: ['8', 1],
-                    latent_image: ['7', 0],
+                    positive: ['5', 0],
+                    negative: ['5', 1],
+                    // 节点输出的空 latent（尺寸跟着第一张参考图）
+                    latent_image: ['5', 2],
                     denoise: 1.0,
                 },
             },
-            10: { class_type: 'VAEDecode', inputs: { samples: ['9', 0], vae: ['3', 0] } },
-            11: { class_type: 'PreviewImage', inputs: { images: ['10', 0] } },
+            7: { class_type: 'VAEDecode', inputs: { samples: ['6', 0], vae: ['3', 0] } },
+            8: { class_type: 'PreviewImage', inputs: { images: ['7', 0] } },
         }
     }
     if (cfg.arch === 'sd') {
@@ -1171,8 +1218,9 @@ function workflowOf(cfg, baseName, maskName, prompt, seed) {
                     pixels: ['4', 0],
                     vae: ['1', 2],
                     mask: ['5', 0],
-                    // 遮罩外扩几像素，接缝更自然；过大会让模型改动范围变宽
-                    grow_mask_by: 8,
+                    // 遮罩外扩统一在渲染端按原图分辨率完成（3px），这里不再二次外扩，
+                    // 保证云端 / 本地各架构看到的遮罩几何一致
+                    grow_mask_by: 0,
                 },
             },
             7: {
@@ -1195,6 +1243,13 @@ function workflowOf(cfg, baseName, maskName, prompt, seed) {
             9: { class_type: 'PreviewImage', inputs: { images: ['8', 0] } },
         }
     }
+    // Flux Fill 局部重绘，节点连法与 ComfyUI 官方 flux_fill_inpaint_example 一致：
+    //   UNET -> DifferentialDiffusion -> KSampler
+    //   正向提示词 -> FluxGuidance(30) -> InpaintModelConditioning(noise_mask=true)
+    //   负向条件 = 正向条件 ConditioningZeroOut（cfg 固定 1，负面不参与计算，但结构与官方相同）
+    //   euler + normal，20 步，denoise 1
+    // DifferentialDiffusion 用来按采样进度逐步扩大重绘区域，明显减少遮罩边缘的接缝 / 光晕；
+    // 节点缺失时由 hasNode() 探测并跳过，不影响生成。
     return {
         1: { class_type: 'UNETLoader', inputs: { unet_name: cfg.unet, weight_dtype: cfg.weightDtype } },
         2: { class_type: 'DualCLIPLoader', inputs: { clip_name1: cfg.clipL, clip_name2: cfg.t5, type: 'flux' } },
@@ -1202,7 +1257,9 @@ function workflowOf(cfg, baseName, maskName, prompt, seed) {
         4: { class_type: 'LoadImage', inputs: { image: baseName } },
         5: { class_type: 'LoadImageMask', inputs: { image: maskName, channel: 'red' } },
         6: { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['2', 0] } },
-        7: { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: ['2', 0] } },
+        7: neg
+            ? { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: ['2', 0] } }
+            : { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['6', 0] } },
         8: { class_type: 'FluxGuidance', inputs: { conditioning: ['6', 0], guidance: cfg.guidance } },
         9: {
             class_type: 'InpaintModelConditioning',
@@ -1245,33 +1302,21 @@ async function hasNode(cfg, name) {
     try {
         const res = await request(url + '/object_info/' + encodeURIComponent(name), { timeout: 5000 })
         if (res.statusCode >= 200 && res.statusCode < 300) {
-            nodeInfoCache.add(key)
-            return true
+            // ComfyUI 对不存在的节点同样返回 200，只是响应体为 {}；必须看返回体里有没有这个节点
+            const info = parseJson(res.body)
+            if (info && typeof info === 'object' && info[name]) {
+                nodeInfoCache.add(key)
+                return true
+            }
         }
     } catch (e) { /* 探测失败按没有处理 */ }
     return false
 }
 
-// Differential Diffusion：ComfyUI 内置节点，柔化重绘区域和周边的接缝。
-// 个别旧版本没有这个节点，探测失败就跳过，不影响生成。
-let diffDiffCache = { url: '', ok: false, checked: false }
-async function supportsDifferentialDiffusion(cfg) {
-    const url = baseUrl(cfg)
-    if (diffDiffCache.checked && diffDiffCache.url === url) return diffDiffCache.ok
-    let ok = false
-    try {
-        const res = await request(url + '/object_info/DifferentialDiffusion', { timeout: 5000 })
-        ok = res.statusCode >= 200 && res.statusCode < 300
-    } catch (e) {
-        ok = false
-    }
-    diffDiffCache = { url, ok, checked: true }
-    return ok
-}
 function addDifferentialDiffusion(wf) {
     const sampler = Object.values(wf).find((n) => n && n.class_type === 'KSampler')
     if (!sampler || !sampler.inputs || !sampler.inputs.model) return
-    wf['90'] = { class_type: 'DifferentialDiffusion', inputs: { model: sampler.inputs.model } }
+    wf['90'] = { class_type: 'DifferentialDiffusion', inputs: { model: sampler.inputs.model, strength: 1 } }
     sampler.inputs.model = ['90', 0]
 }
 
@@ -1411,13 +1456,13 @@ async function Run(msg, onProgress) {
     const prompt = String((msg && msg.prompt) || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN) || DEFAULT_PROMPT
     let baseName = ''
     let maskName = ''
-    let tempOutput = null
-    let outputType = ''
     let submitted = false
     let completed = false
 
-    // 清理本机输入 / 临时输出文件；远程 ComfyUI 或清理失败时忽略。
-    // 已提交但超时 / 连接中断时不删，避免 ComfyUI 仍在队列里却找不到图片。
+    // 清理本机上传的输入图（ROI 原图 + 遮罩）；远程 ComfyUI 或清理失败时忽略。
+    // 结果图不在这里删：它留在 ComfyUI 的 temp 目录，网页端 history 才能点开预览，
+    // 下次启动软件时按 2 天保留期清理（history 只存在内存，重启 ComfyUI 后清空）。
+    // 已提交但超时 / 连接中断时不删输入图，避免 ComfyUI 仍在队列里却找不到图片。
     const cleanup = () => {
         if (submitted && !completed) return
         try {
@@ -1426,10 +1471,6 @@ async function Run(msg, onProgress) {
             for (const f of [baseName, maskName]) {
                 if (!f) continue
                 try { fs.unlinkSync(path.join(comfy, 'input', f)) } catch (e) { /* 忽略 */ }
-            }
-            if (tempOutput && outputType === 'temp') {
-                const p = path.join(comfy, 'temp', tempOutput.subfolder || '', tempOutput.filename)
-                try { fs.unlinkSync(p) } catch (e) { /* 忽略 */ }
             }
         } catch (e) { /* 忽略 */ }
     }
@@ -1461,8 +1502,8 @@ async function Run(msg, onProgress) {
 
         const seed = cfg.seed >= 0 ? cfg.seed : randomSeed()
         const wf = workflowOf(cfg, baseName, maskName, prompt, seed)
-        // Differential Diffusion 只对 Flux 有意义；Qwen 用遮罩 latent 做局部重绘
-        if (cfg.arch === 'flux' && await supportsDifferentialDiffusion(cfg)) addDifferentialDiffusion(wf)
+        // DifferentialDiffusion 只对 Flux Fill 有意义；旧版 ComfyUI 缺节点时跳过
+        if (cfg.arch === 'flux' && await hasNode(cfg, 'DifferentialDiffusion')) addDifferentialDiffusion(wf)
         // 采样进度从日志读：只有本软件启动 / 接管的 ComfyUI 才写 comfyui.log
         const logWatch = !!managedPid()
         let logPos = logSize()
@@ -1566,8 +1607,8 @@ async function Run(msg, onProgress) {
             return { ok: false, err: '下载 ComfyUI 结果失败（HTTP ' + img.statusCode + '）' }
         }
         const mime = String(img.headers['content-type'] || 'image/png').split(';')[0]
-        tempOutput = entry
-        outputType = entry.type || 'temp'
+        // 结果图留在 temp 供 ComfyUI history 预览，同时记下路径供 2 天后清理
+        if ((entry.type || 'temp') === 'temp') trackTempOutput(resolveComfyDir(cfg.dir), entry)
         completed = true
         emit({ stage: 'done' })
 
@@ -1600,6 +1641,7 @@ module.exports = {
     ReadLog,
     OpenLog,
     OpenDir,
+    CleanupTempOutputs: pruneTempOutputs,
     setStatusListener,
     DEFAULT_URL,
     DEFAULT_PROMPT,

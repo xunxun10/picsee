@@ -21,6 +21,7 @@
 //   - 文字输入框有内容时，点击画面即按当前颜色/字号放置文字，放完清空输入框回到自由绘制。
 //   - 「回退」撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 文字），可连续撤销；没有标注时按钮置灰。
 //   - 退出模式会丢弃当前标注（需要保留请先「保存画面为图片」）。
+//     截屏后自动打开的这个窗口例外：直接关闭窗口会把标注写回截图并更新剪贴板。
 //
 // 对外只暴露 Draw：
 //   Draw.init({ info, render, saveScreen, viewW, viewH })
@@ -465,6 +466,8 @@
     }
 
     function isActive() { return active }
+    // 是否有标注内容（截屏标注窗口关闭前据此判断是否需要保存并更新剪贴板）
+    function hasStrokes() { return strokes.length > 0 }
 
     // ===== 初始化 =====
     function init(h) {
@@ -516,5 +519,5 @@
         updateUndo()
     }
 
-    root.Draw = { init, toggle, isActive, resize, paint, reset: exit }
+    root.Draw = { init, toggle, isActive, hasStrokes, resize, paint, reset: exit }
 })(typeof self !== 'undefined' ? self : this)
