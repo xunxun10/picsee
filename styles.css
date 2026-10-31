@@ -787,6 +787,10 @@ body.fullscreen #viewport { bottom: 0; }
     padding: 4px 6px;
     font-size: 12px;
 }
+/* 「多次应用」跟在颜色范围 / 色块后面，与后面的「笔刷」留出和其它按钮一致的间距；
+   没取色时色块是隐藏的，这时由按钮自己补上和色块的间距 */
+#inpaint-bar #inpaint-repeat { margin-right: 8px; }
+#inpaint-bar .inpaint-color-chip.hidden + #inpaint-repeat { margin-left: 8px; }
 /* 颜色范围取到的颜色：小色块，点击可重新取色；未取色时显示斜纹提示 */
 .inpaint-color-chip {
     width: 22px;
@@ -815,7 +819,7 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 #inpaint-brush {
-    width: 58px;
+    width: 46px;
     height: 24px;
     margin-left: 4px;
     padding: 0 4px;
@@ -825,6 +829,14 @@ body.fullscreen #viewport { bottom: 0; }
     color: #333;
     font-size: 12px;
     vertical-align: middle;
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+/* 去掉数字框的上下微调箭头：它一直占着宽度、又容易误触；笔刷大小用 Ctrl+滚轮更快 */
+#inpaint-brush::-webkit-outer-spin-button,
+#inpaint-brush::-webkit-inner-spin-button {
+    margin: 0;
+    -webkit-appearance: none;
 }
 #inpaint-quality {
     height: 24px;
@@ -1082,6 +1094,26 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 24px;
 }
 .ai-result-tools label { display: inline-block; margin-right: 16px; }
+/* 工具行的复选框（叠加红色遮罩 / 对比原图）：和其它设置弹窗一致，勾选框按文字中线对齐。
+   默认是基线对齐，勾选框会比文字偏上，两个选项并排时看起来不在一条线上 */
+.ai-result-tools .ai-row-check {
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.ai-result-tools .ai-row-check input[type="checkbox"] {
+    position: relative;
+    top: -1px;
+    width: 13px;
+    height: 13px;
+    margin: 0 4px 0 0;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.ai-result-tools .ai-row-check input[type="checkbox"]:disabled { cursor: default; }
 /* 缩放：适应窗口 / 100% / 1.2 倍步进，放大后可直接拖动平移（容器滚动，不用 flex） */
 .ai-result-zoom { display: inline-block; vertical-align: middle; }
 .ai-result-zoom .btn { padding: 2px 8px; font-size: 12px; vertical-align: middle; }

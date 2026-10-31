@@ -144,6 +144,11 @@
     let brushMode = 'mask'       // 当前笔刷：mask = 移除（红），source = 参考（蓝）
     // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹只擦掉当前笔刷对应的笔迹
     let eraseOn = false
+    // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发）。
+    // autoApplyLock 在 apply() 真正占用 busy 之前挡住新的落笔：AI 路径要先读配置 / 启动服务，
+    // 中间有 await 间隙，不挡的话会并发跑两次填充。
+    let repeatOn = false
+    let autoApplyLock = false
     // 颜色范围：复用同一套笔迹结构，只在落笔时按原图颜色逐像素裁剪（移除 / 参考都适用）
     let colorRangeOn = false
     let colorRangeArmed = false  // 已启用但还没取色：下一次点击画面只取色，不涂抹
@@ -176,6 +181,7 @@
     let eraseEl = null
     let colorRangeEl = null
     let colorChipEl = null
+    let repeatEl = null
     let aiEl = null
     let aiSetEl = null
     let aiDlg = null
@@ -401,6 +407,7 @@
                 aiPrompts: aiPromptValues,
                 aiFull: !!(aiFullEl && aiFullEl.checked),
                 translateMode: aiTranslateMode,
+                repeat: repeatOn,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
         // AI 提示词 / 整图上传 / 翻译方式同步到共享配置（防抖，避免每敲一个字都写文件）
@@ -548,6 +555,7 @@
                 aiPromptStored.cloud = true
             }
             if (o.aiFull === true && aiFullEl) aiFullEl.checked = true
+            if (o.repeat === true) setRepeatOn(true, false)
             if (['auto', 'offline', 'ai'].includes(o.translateMode)) aiTranslateMode = o.translateMode
             // AI 调用次数是「本次打开软件后」的统计，只放内存，不写入 localStorage，
             // 避免多实例各自缓存导致次数不一致。
@@ -2935,14 +2943,17 @@
     function updateButtons() {
         const hasWork = !!(resultPatches.length || maskStrokes.length || sourceStrokes.length ||
             eraseStrokes.length)
-        if (undoEl) undoEl.disabled = busy || !hasWork
-        if (clearEl) clearEl.disabled = busy || !hasWork
+        // autoApplyLock：自动应用刚触发、apply() 还没走到 busy = true 的间隙，同样不能再次落笔 / 应用
+        const locked = busy || autoApplyLock
+        if (undoEl) undoEl.disabled = locked || !hasWork
+        if (clearEl) clearEl.disabled = locked || !hasWork
         if (applyEl) {
-            applyEl.disabled = busy
-            applyEl.textContent = busy ? '处理中…' : '应用'
+            applyEl.disabled = locked
+            applyEl.textContent = locked ? '处理中…' : '应用'
         }
-        if (saveEl) saveEl.disabled = busy || !resultPatches.length
-        if (brushEl) brushEl.disabled = busy
+        if (saveEl) saveEl.disabled = locked || !resultPatches.length
+        if (brushEl) brushEl.disabled = locked
+        if (repeatEl) repeatEl.disabled = locked
         // AI 模式由模型处理，质量档位和蓝色参考笔刷都不参与，直接置灰避免误解
         if (qualityEl) {
             qualityEl.disabled = busy || aiAnyOn()
@@ -3094,7 +3105,7 @@
 
     // ===== 指针交互 =====
     function onPointerDown(e) {
-        if (!active || busy || e.button !== 0 || !maskCanvas) return
+        if (!active || busy || autoApplyLock || e.button !== 0 || !maskCanvas) return
         // 已有笔迹在画：多指 / 第二支笔不打断当前笔迹
         if (curStroke) return
         const p = toImage(e)
@@ -3183,6 +3194,7 @@
     function endStroke(e) {
         if (!curStroke) return
         if (e && e.pointerId !== undefined && strokePointer !== null && e.pointerId !== strokePointer) return
+        const ended = curStroke
         curStroke = null
         strokePointer = null
         if (e && e.pointerId !== undefined) {
@@ -3191,6 +3203,25 @@
         updateButtons()
         saveMaskNow()
         scheduleSync()
+        // 多次应用：松开鼠标就应用本次新增的移除区域。参考 / 擦除笔迹、指针被系统取消都不触发
+        if (repeatOn && ended.kind === 'mask' && !(e && e.type === 'pointercancel')) {
+            autoApplyAfterStroke()
+        }
+    }
+    // 多次应用：在松开鼠标后自动跑一次 apply()。先置 autoApplyLock 再调用，
+    // 因为 AI 路径在 busy = true 之前还有读配置 / 启动服务的 await，期间不能继续落笔。
+    function autoApplyAfterStroke() {
+        if (!repeatOn || autoApplyLock || busy) return
+        if (!maskStrokes.length || !maskBox) return
+        autoApplyLock = true
+        updateButtons()
+        Promise.resolve()
+            .then(() => apply())
+            .catch(() => { /* 失败提示由 apply 内部给出 */ })
+            .finally(() => {
+                autoApplyLock = false
+                if (active) updateButtons()
+            })
     }
     function onPointerLeave() {
         cursor = null
@@ -3306,8 +3337,9 @@
             const imageData = new ImageData(
                 new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, rw * rh * 4), rw, rh)
             pctx.putImageData(imageData, 0, 0)
-            // 结果立即固化到已应用列表：移除笔迹和参考区域都清空，避免上一轮的红色遮罩 /
-            // 蓝色参考区在下一轮里继续显示或继续参与取样。撤销这次填充时两者会一起恢复。
+            // 结果立即固化到已应用列表。应用只消费红色移除笔迹：蓝色参考区保留下来，
+            // 下一次涂抹仍从同一区域取样，不用反复重涂（之前每次应用都会清掉）。
+            // 撤销这次填充时再按快照恢复红色遮罩 / 参考区 / 擦除笔迹。
             // seq 记录“应用”这个动作的先后，回退时才能先撤销填充、再撤销更早画的笔迹。
             resultPatches.push({
                 canvas: patch, x: x0, y: y0, w: rw, h: rh,
@@ -3315,19 +3347,18 @@
             })
             const hadSource = sourceStrokes.length > 0
             maskStrokes = []
-            sourceStrokes = []
-            eraseStrokes = []
+            // 用副本接续显示：上面这次填充记录里的数组要留作回退快照，不能再被后续涂抹改动
+            sourceStrokes = sourceStrokes.slice()
+            eraseStrokes = eraseStrokes.slice()
             curStroke = null
-            maskBox = null
-            sourceBox = null
             rebuildMask()
             refreshUnsaved()
             saveMaskNow()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
             setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') +
-                (hadSource ? '，参考区域已清除，可继续涂抹' : '，可保存或继续涂抹其他区域'))
+                (hadSource ? '，参考区域保留，可继续涂抹' : '，可保存或继续涂抹其他区域'))
             info('内容填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
-                (hadSource ? '；参考区域已自动清除' : ''))
+                (hadSource ? '；参考区域已保留' : ''))
         } catch (e) {
             info('填充失败：' + ((e && e.message) || e))
             setStatus('填充失败')
@@ -3612,18 +3643,19 @@
     // Qwen-Image 这类编辑模型重绘整块 ROI 时，返回图的内容偶尔会比输入整体大 / 小 1% 左右
     // （实测 1024×704 的砖墙 ROI 大约大 0.9%），直接按比例贴回，砖缝、窗框、瓷砖这类
     // 直线会和原图错开几个像素。这里只用遮罩外的像素（模型应保留原内容）估一个很小的
-    // 「缩放 + 平移」，贴回前把返回图反向变换回来；估不出来、得分太低或偏移过大时按原样贴回。
-    function aiAlignGray(src, ww, wh, scale) {
+    // 「横向缩放 + 纵向缩放 + 平移」，贴回前把返回图反向变换回来；
+    // 估不出来、得分太低或偏移过大时按原样贴回。
+    function aiAlignGray(src, ww, wh, sx, sy) {
         const c = document.createElement('canvas')
         c.width = ww
         c.height = wh
         const g = c.getContext('2d', { willReadFrequently: true })
         g.imageSmoothingEnabled = true
-        if (scale && Math.abs(scale - 1) > 1e-6) {
-            // 工作坐标 x 对应返回图坐标 scale * x：放大时内容在画布上缩小，采样坐标变大
+        if (Math.abs(sx - 1) > 1e-6 || Math.abs(sy - 1) > 1e-6) {
+            // 工作坐标 x 对应返回图坐标 sx * x：放大时内容在画布上缩小，采样坐标变大
             const kx = ww / src.width
             const ky = wh / src.height
-            g.setTransform(kx / scale, 0, 0, ky / scale, 0, 0)
+            g.setTransform(kx / sx, 0, 0, ky / sy, 0, 0)
             g.drawImage(src, 0, 0)
         } else {
             g.drawImage(src, 0, 0, ww, wh)
@@ -3692,31 +3724,37 @@
         if (va <= 1e-6 || vb <= 1e-6) return -1
         return cov / Math.sqrt(va * vb)
     }
-    // 返回 { s, tx, ty }：base(x) ≈ ai(s * x + tx)；估不出可信结果时返回 null
+    // 返回 { sx, sy, tx, ty }：base(x) ≈ ai(sx * x + tx, sy * y + ty)；估不出可信结果时返回 null
     function estimateAiAlign(aiCanvas, baseCanvas, mask, w, h) {
         if (!aiCanvas || !baseCanvas || !mask || !w || !h) return null
         const MIN_SCORE = 0.35
-        // 按长边缩到 scaleSide 附近，返回这一档的工作尺寸与采样点
-        function pass(longSide, scales, tRange, sub) {
+        // 某一档工作尺寸：背景灰度图和遮罩外采样点只算一次，后面多次扫描共用
+        function stage(longSide, sub) {
             const f = Math.max(1, Math.ceil(Math.max(w, h) / longSide))
             const ww = Math.max(8, Math.round(w / f))
             const wh = Math.max(8, Math.round(h / f))
-            const bg = aiAlignGray(baseCanvas, ww, wh, 1)
+            const bg = aiAlignGray(baseCanvas, ww, wh, 1, 1)
             const pts = aiAlignPoints(mask, ww, wh, sub)
-            if (pts.xs.length < 200) return null
+            return { ww, wh, bg, pts, ok: pts.xs.length >= 200 }
+        }
+        // 遍历若干组 (sx, sy) 和位移，返回得分最高的
+        function scan(st, pairs, tRange) {
+            if (!st.ok) return null
             let best = null
-            for (let i = 0; i < scales.length; i++) {
-                const s = scales[i]
-                const ag = aiAlignGray(aiCanvas, ww, wh, s)
+            for (let i = 0; i < pairs.length; i++) {
+                const sx = pairs[i][0]
+                const sy = pairs[i][1]
+                const ag = aiAlignGray(aiCanvas, st.ww, st.wh, sx, sy)
                 for (let ty = -tRange; ty <= tRange; ty++) {
                     for (let tx = -tRange; tx <= tRange; tx++) {
-                        const sc = aiAlignScore(bg, ag, ww, wh, pts, tx, ty)
+                        const sc = aiAlignScore(st.bg, ag, st.ww, st.wh, st.pts, tx, ty)
                         if (!best || sc > best.score) {
                             best = {
                                 score: sc,
-                                s,
-                                tx: tx * (w / ww) * s,
-                                ty: ty * (h / wh) * s,
+                                sx,
+                                sy,
+                                tx: tx * (w / st.ww) * sx,
+                                ty: ty * (h / st.wh) * sy,
                             }
                         }
                     }
@@ -3724,15 +3762,29 @@
             }
             return best
         }
-        // 1) 粗搜缩放（±3%）；2) 在粗结果附近细搜（±0.6%）
+        // 在某个值附近按 step 生成 7 档
+        function near(v, step) {
+            const out = []
+            for (let d = -step * 3; d <= step * 3 + 1e-9; d += step) {
+                out.push(Math.round((v + d) * 1e6) / 1e6)
+            }
+            return out
+        }
+        // 1) 粗搜：横竖用同一个缩放（±3%）
         const scales1 = []
         for (let s = 0.97; s <= 1.0301; s += 0.005) scales1.push(Math.round(s * 1e6) / 1e6)
-        const c1 = pass(256, scales1, 1, 2)
+        const st1 = stage(256, 2)
+        const c1 = scan(st1, scales1.map((s) => [s, s]), 1)
         if (!c1) return null
-        const scales2 = []
-        for (let d = -0.006; d <= 0.0061; d += 0.0015) scales2.push(Math.round((c1.s + d) * 1e6) / 1e6)
-        const c2 = pass(512, scales2, 2, 2)
+        // 2) 细搜：横、竖分别按 ±0.6% 各扫一遍（先横后竖，位移同步重估）
+        const st2 = stage(512, 2)
+        let c2 = scan(st2, near(c1.sx, 0.002).map((s) => [s, c1.sy]), 2)
         if (!c2) return null
+        c2 = scan(st2, near(c2.sy, 0.002).map((s) => [c2.sx, s]), 2) || c2
+        // 和「完全不动」比，提升几乎为零就当成没偏移，避免把噪声当缩放去修
+        const idScore = aiAlignScore(st2.bg, aiAlignGray(aiCanvas, st2.ww, st2.wh, 1, 1),
+            st2.ww, st2.wh, st2.pts, 0, 0)
+        if (c2.score < idScore + 0.002) return null
         // 3) 全分辨率整数平移微调（缩放保持不变；超大 ROI 仍按长边 2048 工作）
         const f3 = Math.max(1, Math.ceil(Math.max(w, h) / 2048))
         const ww3 = Math.max(8, Math.round(w / f3))
@@ -3761,8 +3813,8 @@
         }
         if (xs.length >= 200) {
             const pts = { xs: Int32Array.from(xs), ys: Int32Array.from(ys) }
-            const bg = aiAlignGray(baseCanvas, ww3, wh3, 1)
-            const ag = aiAlignGray(aiCanvas, ww3, wh3, c2.s)
+            const bg = aiAlignGray(baseCanvas, ww3, wh3, 1, 1)
+            const ag = aiAlignGray(aiCanvas, ww3, wh3, c2.sx, c2.sy)
             const fx = Math.round(c2.tx / f3)
             const fy = Math.round(c2.ty / f3)
             let best = null
@@ -3779,10 +3831,11 @@
             }
         }
         if (c2.score < MIN_SCORE) return null
-        if (Math.abs(c2.s - 1) > 0.03 || Math.abs(c2.tx) > 8 * f3 || Math.abs(c2.ty) > 8 * f3) return null
-        return { s: c2.s, tx: c2.tx, ty: c2.ty }
+        if (Math.abs(c2.sx - 1) > 0.03 || Math.abs(c2.sy - 1) > 0.03) return null
+        if (Math.abs(c2.tx) > 8 * f3 || Math.abs(c2.ty) > 8 * f3) return null
+        return { sx: c2.sx, sy: c2.sy, tx: c2.tx, ty: c2.ty }
     }
-    // aligned(x) = ai(s * x + tx)：用 fillCanvas（基准 ROI）垫底，缩放后边缘缺的几像素不会变成透明
+    // aligned(x) = ai(sx * x + tx, sy * y + ty)：用 fillCanvas（基准 ROI）垫底，缩放后边缘缺的几像素不会变成透明
     function warpAiAlign(aiCanvas, align, w, h, fillCanvas) {
         const c = document.createElement('canvas')
         c.width = w
@@ -3790,7 +3843,8 @@
         const g = c.getContext('2d')
         if (fillCanvas) g.drawImage(fillCanvas, 0, 0)
         g.imageSmoothingEnabled = true
-        g.setTransform(1 / align.s, 0, 0, 1 / align.s, -align.tx / align.s, -align.ty / align.s)
+        g.setTransform(1 / align.sx, 0, 0, 1 / align.sy,
+            -align.tx / align.sx, -align.ty / align.sy)
         g.drawImage(aiCanvas, 0, 0)
         return c
     }
@@ -4060,12 +4114,12 @@
             aiResultMaskEl.checked = false
             aiResultMaskEl.disabled = !v.maskBytes
         }
-        // 每次打开都从 50% 开始；没有发送图就禁用对比
+        // 每次打开都从 50% 开始；默认勾选对比（左原图 / 右返回图），没有发送图时禁用并取消
         aiViewSplit = 0.5
         aiViewSplitDrag = false
         if (aiResultSplitEl) {
             aiResultSplitEl.disabled = !v.baseBytes
-            if (!v.baseBytes) aiResultSplitEl.checked = false
+            aiResultSplitEl.checked = !!v.baseBytes
         }
         if (aiResultBgEl) aiResultBgEl.value = 'checker'
         applyAiResultBg()
@@ -4180,10 +4234,11 @@
                 return
             }
         }
-        if (sourceStrokes.length) {
+        // 参考区应用后会保留，不能每次应用都提示一遍；只在还没有应用结果时提醒一次
+        if (sourceStrokes.length && !resultPatches.length) {
             info(isLocal
-                ? '本地 AI 填充只使用红色移除区域，蓝色参考区域未参与'
-                : 'AI 填充只使用红色移除区域，蓝色参考区域未参与')
+                ? '本地 AI 填充只使用红色移除区域，蓝色参考区域未参与（切回普通填充仍可用）'
+                : 'AI 填充只使用红色移除区域，蓝色参考区域未参与（切回普通填充仍可用）')
         }
 
         const token = session
@@ -4465,12 +4520,12 @@
                 // 撤销这次填充时同步清掉「查看」里对应的返回图
                 aiEngine: isLocal ? 'local' : 'cloud',
             })
+            // 和普通填充一致：只清红色移除笔迹，蓝色参考区保留（AI 不使用参考区，
+            // 但切回普通填充时还能接着用）；用副本接续，避免改动这次填充的回退快照
             maskStrokes = []
-            sourceStrokes = []
-            eraseStrokes = []
+            sourceStrokes = sourceStrokes.slice()
+            eraseStrokes = eraseStrokes.slice()
             curStroke = null
-            maskBox = null
-            sourceBox = null
             rebuildMask()
             refreshUnsaved()
             saveMaskNow()
@@ -4667,6 +4722,22 @@
         if (active && !busy) updateAiStatus()
         scheduleSync()
     }
+    // 多次应用开关：开启后每次松开鼠标自动应用本次涂的移除区域（参考 / 擦除笔迹不触发）。
+    // 状态记在 localStorage，下次进入内容填充仍保持；persist = false 用于加载配置时回填。
+    function setRepeatOn(on, persist) {
+        repeatOn = !!on
+        if (repeatEl) {
+            repeatEl.classList.toggle('on', repeatOn)
+            repeatEl.setAttribute('aria-pressed', repeatOn ? 'true' : 'false')
+            repeatEl.title = repeatOn
+                ? '多次应用已开启：每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不触发。再点一次关闭'
+                : '多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发。AI 填充会按次调用，确认计费后再用'
+        }
+        if (persist !== false) saveCfg()
+        if (active && !busy) {
+            setStatus(repeatOn ? '多次应用已开启：松开鼠标即应用移除区域' : '多次应用已关闭')
+        }
+    }
     // 擦除开关：与「移除 / 参考」可任意组合，开启后涂抹擦掉当前笔刷对应的笔迹
     function setEraseOn(on) {
         eraseOn = !!on
@@ -4853,6 +4924,7 @@
         eraseEl = el('inpaint-erase')
         colorRangeEl = el('inpaint-color-range')
         colorChipEl = el('inpaint-color-chip')
+        repeatEl = el('inpaint-repeat')
         aiEl = el('inpaint-ai')
         aiSetEl = el('inpaint-ai-set')
         aiDlg = el('dlg-ai')
@@ -4981,6 +5053,7 @@
         modeMaskEl.addEventListener('click', () => setBrushMode('mask'))
         modeSourceEl.addEventListener('click', () => setBrushMode('source'))
         if (eraseEl) eraseEl.addEventListener('click', () => setEraseOn(!eraseOn))
+        if (repeatEl) repeatEl.addEventListener('click', () => setRepeatOn(!repeatOn))
         if (colorRangeEl) colorRangeEl.addEventListener('click', toggleColorRange)
         if (colorChipEl) colorChipEl.addEventListener('click', rearmColorRange)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
