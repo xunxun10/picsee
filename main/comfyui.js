@@ -31,14 +31,12 @@ const LAUNCH_SCRIPT = 'comfyui-launch.py'
 // 记录本软件写到 ComfyUI temp 的结果图，用于按保留期清理
 const TEMP_INDEX_FILE = 'comfyui-temp.json'
 const DEFAULT_URL = 'http://127.0.0.1:8188'
-const DEFAULT_UNET = 'flux1-fill-dev-fp8.safetensors'
-const DEFAULT_CLIP_L = 'clip_l.safetensors'
-const DEFAULT_T5 = 't5xxl_fp8_e4m3fn.safetensors'
-const DEFAULT_VAE = 'ae.safetensors'
-// Qwen-Image 2.1：扩散模型、Qwen3-VL 文本编码器、VAE 分开下载（默认用 int8，显存占用更低）
-const DEFAULT_QWEN_UNET = 'qwen_image_2.1_int8_convrot.safetensors'
-const DEFAULT_QWEN_CLIP = 'qwen3vl_8b_int8_convrot.safetensors'
-const DEFAULT_QWEN_VAE = 'qwen_image_2.1_vae_bf16.safetensors'
+// 模型方案与工作流在单独文件里维护：一个方案一套流程，comfyui.js 只按 cfg.workflow 取用
+const {
+    DEFAULT_UNET, DEFAULT_CLIP_L, DEFAULT_T5, DEFAULT_VAE,
+    DEFAULT_QWEN_UNET, DEFAULT_QWEN_CLIP, DEFAULT_QWEN_VAE,
+    WORKFLOWS, workflowFor, decoratePresets, listWorkflows,
+} = require('./comfyui-workflows')
 const DEFAULT_PROMPT = 'Continue the surrounding background texture, matching the material, color and lighting. No people, faces, logos, emblems, text, symbols, holes, windows, scenes, dark shadows or vignette.'
 const WEIGHT_DTYPES = ['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2']
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -52,31 +50,31 @@ const POLL_INTERVAL_MS = 1000
 const TEMP_KEEP_MS = 2 * 24 * 60 * 60 * 1000
 
 // ===== 各模型的提示词写法（只读配置，随模型架构切换） =====
-// Flux / SD 是「补全」模型，要写正向内容描述；Qwen-Image 2.1 是「编辑」模型，直接写要做的编辑即可，
-// 不再套固定句式——编辑模型按指令改整块 ROI，套模板反而会削弱指令本身。
+// Flux / SD 是「补全」模型，要写正向内容描述；Qwen-Image 2.1 是「编辑」模型（没有遮罩输入，
+// 会重画整块 ROI），直接写要做的编辑即可，不再套固定句式——编辑模型按指令改整块 ROI，套模板反而会削弱指令本身。
 // 界面只读展示 placeholder / title / note。
 // check: 'content' 仍按「有没有写具体内容」检查；'none' 表示不检查。
 const PROMPT_SPECS = {
     flux: {
         default: '',
         placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
-        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——Flux 不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，但 Flux 对英文更敏感，英文效果通常更稳。如果画面是满屏平铺的重复水印，最好一次把所有水印都涂进遮罩再应用：只涂其中一处时，Flux 会把周围的重复水印当成纹理延续进洞里',
+        title: '写这里应该是什么，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则模型会自由发挥；满屏重复水印请一次全部涂进遮罩。英文效果通常更稳。',
         check: 'content',
-        note: 'Flux Fill 的提示词要写「正向内容」：直接描述这里应该是什么（red brick wall / green grass），不要写 remove / 去掉 这类动作。满屏重复水印请一次把所有水印都涂进遮罩再应用，只涂一处时模型容易把周围的水印延续进洞里。',
+        note: 'Flux Fill 只认「正向内容」：描述这里应该是什么，不要写动作或 clean background；满屏重复水印要一次涂完，否则会把周围水印延续进洞里。',
     },
     sd: {
         default: '',
         placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
-        title: 'SD / SDXL Inpainting 同样用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则模型会自由发挥。英文效果通常更稳',
+        title: '写这里应该是什么，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则模型会自由发挥。英文效果通常更稳。',
         check: 'content',
-        note: 'SD / SDXL Inpainting 的提示词要写「正向内容」：直接描述这里应该是什么，不要写 remove / 去掉。',
+        note: 'SD / SDXL Inpainting 同样要写「正向内容」：直接描述这里应该是什么，不要写动作。',
     },
     qwen: {
         default: '',
-        placeholder: '可以写动作：remove the watermark / 去掉水印；也可以写这里应该是什么：red brick wall',
-        title: 'Qwen-Image 2.1 是编辑模型，直接写要做的修改或该处应有的内容即可，例如 remove the watermark / 去掉水印 / 去掉红色小球 / red brick wall / green grass / blue sky；中英文都可以。模型会重绘整块 ROI，软件只把遮罩内（外扩 3px）的像素贴回原图，遮罩外保持不变',
+        placeholder: '写要做的修改（remove the watermark / 去掉水印），或这里应该是什么（red brick wall）',
+        title: 'Qwen 没有遮罩输入，会把整块 ROI 一起重画：提示词要按整块区域写，例如 remove the watermark and fill the area with the surrounding texture，不能只描述要涂掉的东西；软件最后只贴回遮罩内的像素。中英文都可以，英文通常更稳。',
         check: 'none',
-        note: 'Qwen-Image 2.1 是编辑模型：直接写动作或内容，软件不会改写成固定句式。模型会重绘整块 ROI，最终只贴回遮罩内的像素；CFG 低于 3 时提示词几乎不生效（推荐 4）。',
+        note: 'Qwen 看不到遮罩，模型会重画整块 ROI，所以提示词要描述整块区域应该变成什么样，而不只是「去掉水印」；软件只把遮罩内的结果贴回原图。',
     },
 }
 
@@ -84,11 +82,7 @@ function promptSpecOf(arch) {
     return PROMPT_SPECS[arch] || PROMPT_SPECS.flux
 }
 
-// Qwen 是编辑模型，用户写什么就交什么；留空时给一句通用的去除指令（否则模型没有指令可用）。
-const QWEN_DEFAULT_PROMPT = 'Remove the object or watermark and fill the area with the surrounding background'
-function qwenPromptText(prompt) {
-    return (String(prompt || '').trim() || QWEN_DEFAULT_PROMPT).slice(0, MAX_PROMPT_LEN)
-}
+// Qwen 是编辑模型，没有遮罩输入；用户写什么就交什么，留空时的默认指令在 comfyui-workflows.js 里。
 
 
 // ComfyUI 目录在不同电脑上不一样，默认留空，由用户在「本地 AI 设置」里选择后保存。
@@ -229,11 +223,17 @@ function detectModels(dir) {
     const comfy = resolveComfyDir(dir)
     const out = {
         unet: DEFAULT_UNET,
+        unetGguf: '',
         clipL: DEFAULT_CLIP_L,
         t5: DEFAULT_T5,
         vae: DEFAULT_VAE,
         qwenUnet: DEFAULT_QWEN_UNET,
+        qwenUnetGguf: '',
+        qwenUnetGgufBase: '',
+        qwenUnetGgufTurbo: '',
+        qwenUnetTurbo: '',
         qwenClip: DEFAULT_QWEN_CLIP,
+        qwenClipGguf: '',
         qwenVae: DEFAULT_QWEN_VAE,
     }
     if (!comfy) return out
@@ -241,152 +241,129 @@ function detectModels(dir) {
     const clipDirs = [path.join(comfy, 'models', 'text_encoders'), path.join(comfy, 'models', 'clip')]
     const vaeDirs = [path.join(comfy, 'models', 'vae')]
 
-    const unet = pickModel(unetDirs, (f) => /\.(safetensors|sft|ckpt|gguf)$/i.test(f) && /fill/i.test(f))
-        || pickModel(unetDirs, (f) => /\.(safetensors|sft|ckpt|gguf)$/i.test(f))
+    // 默认（safetensors / sft / ckpt）和 GGUF 分开探测：两者要用的加载节点不同，混在一起会选错
+    const unet = pickModel(unetDirs, (f) => /\.(safetensors|sft|ckpt)$/i.test(f) && /fill/i.test(f))
+        || pickModel(unetDirs, (f) => /\.(safetensors|sft|ckpt)$/i.test(f))
+    const unetGguf = pickModel(unetDirs, (f) => /\.gguf$/i.test(f) && /fill/i.test(f))
+        || pickModel(unetDirs, (f) => /\.gguf$/i.test(f))
     const clipL = pickModel(clipDirs, (f) => /^clip_l\.(safetensors|sft)$/i.test(f))
         || pickModel(clipDirs, (f) => /clip.*l.*\.(safetensors|sft)$/i.test(f))
     const t5 = pickModel(clipDirs, (f) => /t5xxl.*fp8.*\.(safetensors|sft)$/i.test(f))
         || pickModel(clipDirs, (f) => /t5.*\.(safetensors|sft)$/i.test(f))
     const vae = pickModel(vaeDirs, (f) => /^ae\.(safetensors|sft)$/i.test(f))
         || pickModel(vaeDirs, (f) => /\.(safetensors|sft|pt)$/i.test(f))
-    // Qwen-Image 2.1：优先 qwen_image_2.1（排除 turbo），文本编码器优先 qwen3vl（排除提示词增强 pe 模型）
-    const qwenUnet = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*\.(safetensors|sft|gguf)$/i.test(f) && !/turbo/i.test(f))
+    // Qwen-Image 2.1：基础版和 Turbo 版分开探测，方案按自己的流程取对应文件，
+    // 避免「装了 Turbo 就用 Turbo」影响普通 int8 方案。文本编码器优先 qwen3vl，
+    // 并排除提示词增强（pe）模型。
+    const qwenUnet = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*\.(safetensors|sft)$/i.test(f) && !/turbo/i.test(f))
+    const qwenUnetTurbo = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*turbo.*\.(safetensors|sft)$/i.test(f))
+    const qwenUnetGgufTurbo = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*turbo.*\.gguf$/i.test(f))
+    const qwenUnetGgufBase = pickModel(unetDirs, (f) => /qwen.*image.*2\.1.*\.gguf$/i.test(f) && !/turbo/i.test(f))
+    const qwenUnetGguf = qwenUnetGgufTurbo || qwenUnetGgufBase
     const qwenClip = pickModel(clipDirs, (f) => /^qwen3vl.*\.(safetensors|sft)$/i.test(f))
         || pickModel(clipDirs, (f) => /qwen3.*vl.*\.(safetensors|sft)$/i.test(f) && !/_pe_/i.test(f))
+    const qwenClipGguf = pickModel(clipDirs, (f) => /qwen3.*vl.*\.gguf$/i.test(f) && !/_pe_/i.test(f))
     const qwenVae = pickModel(vaeDirs, (f) => /qwen.*image.*vae.*\.(safetensors|sft|pt)$/i.test(f))
         || pickModel(vaeDirs, (f) => /qwen.*vae.*\.(safetensors|sft|pt)$/i.test(f))
     if (unet) out.unet = unet
+    if (unetGguf) out.unetGguf = unetGguf
     if (clipL) out.clipL = clipL
     if (t5) out.t5 = t5
     if (vae) out.vae = vae
     if (qwenUnet) out.qwenUnet = qwenUnet
+    if (qwenUnetTurbo) out.qwenUnetTurbo = qwenUnetTurbo
+    if (qwenUnetGguf) out.qwenUnetGguf = qwenUnetGguf
+    if (qwenUnetGgufBase) out.qwenUnetGgufBase = qwenUnetGgufBase
+    if (qwenUnetGgufTurbo) out.qwenUnetGgufTurbo = qwenUnetGgufTurbo
     if (qwenClip) out.qwenClip = qwenClip
+    if (qwenClipGguf) out.qwenClipGguf = qwenClipGguf
     if (qwenVae) out.qwenVae = qwenVae
     return out
 }
 
-// 推荐参数跟 ComfyUI 官方 Flux.1 Fill 示例（flux_fill_inpaint_example）保持一致：
-// 20 步 / 引导 30 / euler + normal / cfg 1 / denoise 1；最长边 1024 兼顾质量和显存。
-// 步数仍可在前台选 8 / 12，少步数更快，但细节和接缝会比 20 步差。
-const DEFAULT_STEPS = 20
-const DEFAULT_GUIDANCE = 30
-const DEFAULT_MAX_SIDE = 1024
 const CONFIG_VERSION = 4
-
-// 内置配置方案：按「模型 + 显存档位」划分，不再为步数单独加相近方案。
-// 目前只保留 Flux Fill 与 Qwen-Image 2.1 两套；SD / SDXL 的工作流代码仍保留，但不再内置方案，
-// 避免没有对应 checkpoint 的用户误选后运行失败。
-// 每个方案用 stepOptions 给出 3 个推荐步数，前台下拉和设置里的推荐值都从这里来。
-const PRESETS = [
-    {
-        id: 'flux-fill-fp8-12g',
-        arch: 'flux',
-        name: 'Flux Fill fp8 · 12G 以上显存（默认）',
-        note: 'Flux Fill 局部重绘（官方示例参数）：20 步 / 引导 30 / euler + normal / 最长边 1024；步数可选 8 / 12 / 20，越少越快、但接缝和细节会变差',
-        unet: DEFAULT_UNET,
-        clipL: DEFAULT_CLIP_L,
-        t5: DEFAULT_T5,
-        vae: DEFAULT_VAE,
-        weightDtype: 'fp8_e4m3fn',
-        steps: DEFAULT_STEPS,
-        stepOptions: [8, 12, 20],
-        guidance: DEFAULT_GUIDANCE,
-        maxSide: DEFAULT_MAX_SIDE,
-    },
-    {
-        id: 'qwen-image-2.1-int8',
-        arch: 'qwen',
-        name: 'Qwen-Image 2.1 int8 · 12G 以上显存',
-        note: 'Qwen-Image 2.1 编辑模型：25 步 / CFG 4 / 最长边 1024；步数可选 8 / 12 / 25，嫌慢选 12 或 8；需要较新的 ComfyUI',
-        qwenUnet: DEFAULT_QWEN_UNET,
-        qwenClip: DEFAULT_QWEN_CLIP,
-        qwenVae: DEFAULT_QWEN_VAE,
-        steps: 25,
-        stepOptions: [8, 12, 25],
-        guidance: 4,
-        maxSide: 1024,
-    },
-]
-
-// 架构不同，采样器和 CFG 的推荐值也不同（表单里不暴露，跟着方案 / 架构走）
-// Flux Fill 官方示例用 euler + normal；Qwen 编辑蓝图用 euler + simple；SD 用 dpmpp_2m + karras。
-function samplerOf(arch) {
-    return arch === 'sd' ? 'dpmpp_2m' : 'euler'
-}
-function schedulerOf(arch) {
-    return arch === 'sd' ? 'karras' : arch === 'qwen' ? 'simple' : 'normal'
-}
-
-function defaultConfig() {
-    const dir = DEFAULT_DIR
-    const models = detectModels(dir)
-    return {
-        cfgVersion: CONFIG_VERSION,
-        dir,
-        url: DEFAULT_URL,
-        arch: 'flux',
-        unet: models.unet,
-        clipL: models.clipL,
-        t5: models.t5,
-        vae: models.vae,
-        checkpoint: '',
-        qwenUnet: models.qwenUnet,
-        qwenClip: models.qwenClip,
-        qwenVae: models.qwenVae,
-        weightDtype: 'fp8_e4m3fn',
-        steps: DEFAULT_STEPS,
-        guidance: DEFAULT_GUIDANCE,
-        maxSide: DEFAULT_MAX_SIDE,
-        seed: -1,
-        sampler: 'euler',
-        scheduler: schedulerOf('flux'),
-        negative: '',
-        timeoutSec: 900,
-        autoStart: true,
-        startArgs: '',
-    }
-}
 
 function normalizeConfig(raw) {
     const r = raw && typeof raw === 'object' ? raw : {}
     const cfgVersion = clampInt(r.cfgVersion, 1, CONFIG_VERSION, 1)
-    let steps = clampInt(r.steps, 1, 100, DEFAULT_STEPS)
     const dir = String(r.dir == null ? DEFAULT_DIR : r.dir).trim()
-    // SD / SDXL 已不再作为内置方案暴露；旧配置如果还是 sd，回落到 Flux（SD 工作流代码保留）
-    const arch = r.arch === 'qwen' ? 'qwen' : 'flux'
-    // v4 起 Flux 跟 ComfyUI 官方 Fill 示例：20 步、euler + normal。v3 的 12 步 / simple 是软件
-    // 旧默认值（采样器表单里不暴露），旧配置跟随新默认；用户自己改过其它步数则保持不动。
-    if (cfgVersion < CONFIG_VERSION && arch === 'flux' && Number(r.steps) === 12) steps = DEFAULT_STEPS
-    let scheduler = str(r.scheduler, schedulerOf(arch), 60)
-    if (cfgVersion < CONFIG_VERSION && arch === 'flux' && scheduler === 'simple') scheduler = 'normal'
     const models = detectModels(dir)
-    const unet = str(r.unet, models.unet, 300)
-    const defaultDtype = /fp8/i.test(unet) ? 'fp8_e4m3fn' : 'default'
-    // v2 的 Qwen 默认 CFG 1：编辑模型的提示词在 CFG 1 下几乎不生效（表现为「基本没效果」），
-    // 没改过这个值的旧配置跟到 4；用户自己填过别的值就保留。
+
+    // 1) 先确定流程：新配置直接读 workflow；旧配置（没有这个字段）按 arch / loader / turbo 推断一次，
+    //    之后保存时会把 workflow 写进配置，不再依赖推断。流程一旦确定，arch / loader / turbo 都跟着它走，
+    //    不会出现「切到 Flux 还残留 Qwen 的 turbo 标记」这类互相影响。
+    const hasWorkflow = !!(r.workflow && WORKFLOWS[r.workflow])
+    const rawArch = r.arch === 'qwen' ? 'qwen' : 'flux'
+    let rawLoader = r.loader === 'gguf' ? 'gguf' : 'safetensors'
+    if (r.loader !== 'gguf' && r.loader !== 'safetensors') {
+        const mainModel = rawArch === 'qwen' ? r.qwenUnet : r.unet
+        const ggufInDir = rawArch === 'qwen' ? models.qwenUnetGguf : models.unetGguf
+        if (/\.gguf$/i.test(String(mainModel || '')) || (!mainModel && ggufInDir)) rawLoader = 'gguf'
+    }
+    const rawTurbo = rawArch === 'qwen' &&
+        (r.turbo === true || (r.turbo === undefined && /turbo/i.test(String(r.qwenUnet || ''))))
+    const wf = hasWorkflow ? WORKFLOWS[r.workflow] : workflowFor(rawArch, rawLoader, rawTurbo)
+    const arch = wf.arch
+    const loader = wf.loader
+    const turbo = wf.turbo
+    const isGguf = loader === 'gguf'
+
+    // 2) 每个流程自己的默认参数。旧配置的一次性迁移只对没有 workflow 的配置生效
+    //    （v4 的 Flux 20 步 / normal、Qwen 的 CFG 1 → 4），新配置不会被别的模型带偏。
+    let steps = clampInt(r.steps, 1, 100, wf.defaultSteps)
     let guidanceRaw = r.guidance
-    if (cfgVersion < CONFIG_VERSION && arch === 'qwen' && Number(r.guidance) === 1) guidanceRaw = 4
+    let scheduler = str(r.scheduler, wf.defaultScheduler, 60)
+    if (!hasWorkflow && cfgVersion < CONFIG_VERSION) {
+        if (wf.arch === 'flux' && Number(r.steps) === 12) steps = wf.defaultSteps
+        if (wf.arch === 'flux' && scheduler === 'simple') scheduler = wf.defaultScheduler
+        if (wf.arch === 'qwen' && Number(r.guidance) === 1) guidanceRaw = wf.defaultGuidance
+    }
+    // Turbo 的 8 步 / CFG 1 由 checkpoint 的固定 sigma 表决定，配置里手改也不生效
+    if (wf.lockedSteps) steps = wf.lockedSteps
+    if (wf.lockedGuidance != null) guidanceRaw = wf.lockedGuidance
+
+    // 3) 模型名：用户填的 > 目录扫描 / 流程默认 > 内置兜底
+    const unet = str(r.unet,
+        isGguf ? (models.unetGguf || wf.defaults.unet || '') : (models.unet || wf.defaults.unet || DEFAULT_UNET), 300)
+    let qwenUnetScan = models.qwenUnet
+    if (arch === 'qwen') {
+        if (isGguf) {
+            qwenUnetScan = turbo ? (models.qwenUnetGgufTurbo || models.qwenUnetGgufBase) : (models.qwenUnetGgufBase || models.qwenUnetGgufTurbo)
+        } else {
+            qwenUnetScan = turbo ? (models.qwenUnetTurbo || models.qwenUnet) : models.qwenUnet
+        }
+    }
+    const qwenUnetDefault = qwenUnetScan || wf.defaults.qwenUnet || DEFAULT_QWEN_UNET
+    const qwenClipDefault = (isGguf ? (models.qwenClipGguf || wf.defaults.qwenClip) : (models.qwenClip || wf.defaults.qwenClip)) || DEFAULT_QWEN_CLIP
+    const defaultDtype = /fp8/i.test(unet) ? 'fp8_e4m3fn' : 'default'
     let url = String(r.url == null ? DEFAULT_URL : r.url).trim()
     url = url.replace(/\/+$/, '') || DEFAULT_URL
     return {
         cfgVersion: CONFIG_VERSION,
+        workflow: wf.id,
         dir,
         url,
         arch,
+        loader,
+        turbo,
+        // GGUF 方案把 8B 文本编码器放 CPU，给扩散模型腾显存
+        textDevice: r.textDevice === 'cpu' ? 'cpu' : 'default',
+        lowvram: r.lowvram === true,
         unet,
-        clipL: str(r.clipL, models.clipL, 300),
-        t5: str(r.t5, models.t5, 300),
-        vae: str(r.vae, models.vae, 300),
+        clipL: str(r.clipL, models.clipL || wf.defaults.clipL || DEFAULT_CLIP_L, 300),
+        t5: str(r.t5, models.t5 || wf.defaults.t5 || DEFAULT_T5, 300),
+        vae: str(r.vae, models.vae || wf.defaults.vae || DEFAULT_VAE, 300),
+        // 兼容旧配置字段；当前没有流程使用
         checkpoint: String(r.checkpoint == null ? '' : r.checkpoint).trim().slice(0, 300),
-        qwenUnet: str(r.qwenUnet, models.qwenUnet, 300),
-        qwenClip: str(r.qwenClip, models.qwenClip, 300),
-        qwenVae: str(r.qwenVae, models.qwenVae, 300),
+        qwenUnet: str(r.qwenUnet, qwenUnetDefault, 300),
+        qwenClip: str(r.qwenClip, qwenClipDefault, 300),
+        qwenVae: str(r.qwenVae, models.qwenVae || wf.defaults.qwenVae || DEFAULT_QWEN_VAE, 300),
         weightDtype: WEIGHT_DTYPES.includes(r.weightDtype) ? r.weightDtype : defaultDtype,
         steps,
-        guidance: clampNum(guidanceRaw, 0, 100, arch === 'sd' ? 7 : arch === 'qwen' ? 4 : DEFAULT_GUIDANCE),
-        maxSide: clampInt(r.maxSide, 512, 2048, DEFAULT_MAX_SIDE),
+        guidance: clampNum(guidanceRaw, 0, 100, wf.defaultGuidance),
+        maxSide: clampInt(r.maxSide, 512, 2048, wf.defaultMaxSide),
         seed: clampInt(r.seed, -1, 0x7fffffff, -1),
-        sampler: str(r.sampler, samplerOf(arch), 60),
+        sampler: str(r.sampler, wf.defaultSampler, 60),
         scheduler,
         negative: String(r.negative == null ? '' : r.negative).slice(0, MAX_PROMPT_LEN),
         timeoutSec: clampInt(r.timeoutSec, 30, 3600, 900),
@@ -401,7 +378,7 @@ function readConfig() {
 
 function GetConfig() {
     return {
-        ok: true, ...readConfig(), presets: PRESETS, promptSpecs: PROMPT_SPECS,
+        ok: true, ...readConfig(), presets: decoratePresets(), workflows: listWorkflows(), promptSpecs: PROMPT_SPECS,
         defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT,
     }
 }
@@ -418,16 +395,11 @@ function SaveConfig(msg) {
     if (!/^https?:\/\/\S+$/i.test(next.url)) {
         return { ok: false, err: '服务地址必须以 http:// 或 https:// 开头' }
     }
-    if (next.arch === 'sd') {
-        if (!next.checkpoint) {
-            return { ok: false, err: '请选择 SD / SDXL Inpainting 主模型（models/checkpoints 里的文件）' }
-        }
-    } else if (next.arch === 'qwen') {
-        if (!next.qwenUnet || !next.qwenClip || !next.qwenVae) {
-            return { ok: false, err: '请填写 Qwen-Image 2.1 的扩散模型、文本编码器和 VAE 模型名' }
-        }
-    } else if (!next.unet || !next.clipL || !next.t5 || !next.vae) {
-        return { ok: false, err: '请填写扩散模型、CLIP-L、T5 和 VAE 模型名' }
+    // 按当前流程声明的模型逐项校验，新增流程时不用再改这里
+    const flow = WORKFLOWS[next.workflow]
+    const missingModels = flow ? flow.requirements(next).models.filter((m) => !m.name) : []
+    if (missingModels.length) {
+        return { ok: false, err: '请填写' + missingModels.map((m) => m.label).join('、') + '模型名' }
     }
     try {
         writeRaw(next)
@@ -437,7 +409,7 @@ function SaveConfig(msg) {
     // 目录 / 地址变了，之前接管的进程不再对应当前配置，重新判断
     if (next.dir !== prev.dir || next.url !== prev.url) adoptCache = { at: 0, pid: 0, startedAt: 0 }
     return {
-        ok: true, ...next, presets: PRESETS, promptSpecs: PROMPT_SPECS,
+        ok: true, ...next, presets: decoratePresets(), workflows: listWorkflows(), promptSpecs: PROMPT_SPECS,
         defaultDir: DEFAULT_DIR, defaultUrl: DEFAULT_URL, defaultPrompt: DEFAULT_PROMPT,
     }
 }
@@ -890,6 +862,8 @@ async function Start() {
         if (process.platform === 'win32') args.splice(2, 0, '--windows-standalone-build')
         const extra = splitArgs(cfg.startArgs)
         for (const a of extra) args.push(a)
+        // 低显存方案自动加 --lowvram；启动参数里已经显式指定显存模式时不再重复
+        if (cfg.lowvram && !extra.some((a) => /^--(lowvram|normalvram|highvram|novram)$/i.test(a))) args.push('--lowvram')
         // Windows 下由引导脚本先隐藏控制台，避免插件调用 pip / git 时弹出多个黑框
         const launch = buildSpawnCommand(python, args)
 
@@ -1008,7 +982,7 @@ function ListModels(dir) {
         unets: scan([path.join(comfy, 'models', 'diffusion_models'), path.join(comfy, 'models', 'unet')],
             (f) => /\.(safetensors|sft|ckpt|gguf)$/i.test(f)),
         clips: scan([path.join(comfy, 'models', 'text_encoders'), path.join(comfy, 'models', 'clip')],
-            (f) => /\.(safetensors|sft|ckpt)$/i.test(f)),
+            (f) => /\.(safetensors|sft|ckpt|gguf)$/i.test(f)),
         vaes: scan([path.join(comfy, 'models', 'vae')], (f) => /\.(safetensors|sft|pt)$/i.test(f)),
         checkpoints: scanCheckpoints(comfy),
     }
@@ -1157,139 +1131,10 @@ async function uploadImage(cfg, data, filename, mime) {
     return json.subfolder ? (json.subfolder + '/' + json.name) : json.name
 }
 
-function workflowOf(cfg, baseName, maskName, prompt, seed) {
-    const neg = String(cfg.negative || '').slice(0, MAX_PROMPT_LEN)
-    if (cfg.arch === 'qwen') {
-        // Qwen-Image 2.1 是图像编辑模型，没有遮罩输入：TextEncodeQwenImage21 把参考图（ROI）编码进
-        // 提示词序列，同时输出一张「与参考图同尺寸的空 latent」，采样必须用这张 latent——这是官方
-        // Image Edit blueprint 的连法。模型会重绘整块 ROI，遮罩只参与渲染端合成（只贴回遮罩内）。
-        // 之前接 VAEEncode + SetLatentNoiseMask 是错的：编辑模型训练时从整图噪声开始去噪，
-        // 看到「未加噪的原图 latent + 局部噪声」会保留原图结构（水印原样留下）或把结构画乱；
-        // 再加上 CFG 1 让提示词几乎不生效，就成了「基本没有效果 / 效果诡异」。
-        // CFG 用方案里的 4（官方 blueprint 值）；1 时负面提示词和指令都不起作用。
-        return {
-            1: { class_type: 'UNETLoader', inputs: { unet_name: cfg.qwenUnet, weight_dtype: 'default' } },
-            2: { class_type: 'CLIPLoader', inputs: { clip_name: cfg.qwenClip, type: 'qwen_image', device: 'default' } },
-            3: { class_type: 'VAELoader', inputs: { vae_name: cfg.qwenVae } },
-            4: { class_type: 'LoadImage', inputs: { image: baseName } },
-            5: {
-                class_type: 'TextEncodeQwenImage21',
-                inputs: {
-                    clip: ['2', 0],
-                    prompt: qwenPromptText(prompt),
-                    negative_prompt: neg,
-                    vae: ['3', 0],
-                    // 0：参考图保持自身尺寸（对齐到 32），输出 latent 与 ROI 同尺寸，贴回时不用缩放
-                    resolution: 0,
-                    'images.image_1': ['4', 0],
-                },
-            },
-            6: {
-                class_type: 'KSampler',
-                inputs: {
-                    model: ['1', 0],
-                    seed,
-                    steps: cfg.steps,
-                    cfg: cfg.guidance,
-                    sampler_name: cfg.sampler,
-                    scheduler: cfg.scheduler,
-                    positive: ['5', 0],
-                    negative: ['5', 1],
-                    // 节点输出的空 latent（尺寸跟着第一张参考图）
-                    latent_image: ['5', 2],
-                    denoise: 1.0,
-                },
-            },
-            7: { class_type: 'VAEDecode', inputs: { samples: ['6', 0], vae: ['3', 0] } },
-            8: { class_type: 'PreviewImage', inputs: { images: ['7', 0] } },
-        }
-    }
-    if (cfg.arch === 'sd') {
-        // SD / SDXL Inpainting：单个 checkpoint 自带 CLIP + VAE，用 VAEEncodeForInpaint 生成 9 通道输入
-        return {
-            1: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: cfg.checkpoint } },
-            2: { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['1', 1] } },
-            3: { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: ['1', 1] } },
-            4: { class_type: 'LoadImage', inputs: { image: baseName } },
-            5: { class_type: 'LoadImageMask', inputs: { image: maskName, channel: 'red' } },
-            6: {
-                class_type: 'VAEEncodeForInpaint',
-                inputs: {
-                    pixels: ['4', 0],
-                    vae: ['1', 2],
-                    mask: ['5', 0],
-                    // 遮罩外扩统一在渲染端按原图分辨率完成（3px），这里不再二次外扩，
-                    // 保证云端 / 本地各架构看到的遮罩几何一致
-                    grow_mask_by: 0,
-                },
-            },
-            7: {
-                class_type: 'KSampler',
-                inputs: {
-                    model: ['1', 0],
-                    seed,
-                    steps: cfg.steps,
-                    // SD 的 CFG 直接用「引导」字段（Flux 才走 FluxGuidance）
-                    cfg: cfg.guidance,
-                    sampler_name: cfg.sampler,
-                    scheduler: cfg.scheduler,
-                    positive: ['2', 0],
-                    negative: ['3', 0],
-                    latent_image: ['6', 0],
-                    denoise: 1.0,
-                },
-            },
-            8: { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['1', 2] } },
-            9: { class_type: 'PreviewImage', inputs: { images: ['8', 0] } },
-        }
-    }
-    // Flux Fill 局部重绘，节点连法与 ComfyUI 官方 flux_fill_inpaint_example 一致：
-    //   UNET -> DifferentialDiffusion -> KSampler
-    //   正向提示词 -> FluxGuidance(30) -> InpaintModelConditioning(noise_mask=true)
-    //   负向条件 = 正向条件 ConditioningZeroOut（cfg 固定 1，负面不参与计算，但结构与官方相同）
-    //   euler + normal，20 步，denoise 1
-    // DifferentialDiffusion 用来按采样进度逐步扩大重绘区域，明显减少遮罩边缘的接缝 / 光晕；
-    // 节点缺失时由 hasNode() 探测并跳过，不影响生成。
-    return {
-        1: { class_type: 'UNETLoader', inputs: { unet_name: cfg.unet, weight_dtype: cfg.weightDtype } },
-        2: { class_type: 'DualCLIPLoader', inputs: { clip_name1: cfg.clipL, clip_name2: cfg.t5, type: 'flux' } },
-        3: { class_type: 'VAELoader', inputs: { vae_name: cfg.vae } },
-        4: { class_type: 'LoadImage', inputs: { image: baseName } },
-        5: { class_type: 'LoadImageMask', inputs: { image: maskName, channel: 'red' } },
-        6: { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['2', 0] } },
-        7: neg
-            ? { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: ['2', 0] } }
-            : { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['6', 0] } },
-        8: { class_type: 'FluxGuidance', inputs: { conditioning: ['6', 0], guidance: cfg.guidance } },
-        9: {
-            class_type: 'InpaintModelConditioning',
-            inputs: {
-                positive: ['8', 0],
-                negative: ['7', 0],
-                vae: ['3', 0],
-                pixels: ['4', 0],
-                mask: ['5', 0],
-                noise_mask: true,
-            },
-        },
-        10: {
-            class_type: 'KSampler',
-            inputs: {
-                model: ['1', 0],
-                seed,
-                steps: cfg.steps,
-                cfg: 1.0,
-                sampler_name: cfg.sampler,
-                scheduler: cfg.scheduler,
-                positive: ['9', 0],
-                negative: ['9', 1],
-                latent_image: ['9', 2],
-                denoise: 1.0,
-            },
-        },
-        11: { class_type: 'VAEDecode', inputs: { samples: ['10', 0], vae: ['3', 0] } },
-        12: { class_type: 'PreviewImage', inputs: { images: ['11', 0] } },
-    }
+// 按配置里记录的 workflow 精确取流程；每个流程在自己的 build 里连节点，这里不做 arch 分支。
+function workflowOf(cfg, ctx) {
+    const wf = WORKFLOWS[cfg.workflow] || WORKFLOWS['flux-fill-fp8']
+    return wf.build(cfg, ctx)
 }
 
 // 判断 ComfyUI 是否有某个节点（用于提示版本过旧）。只缓存成功结果：
@@ -1313,11 +1158,129 @@ async function hasNode(cfg, name) {
     return false
 }
 
-function addDifferentialDiffusion(wf) {
-    const sampler = Object.values(wf).find((n) => n && n.class_type === 'KSampler')
-    if (!sampler || !sampler.inputs || !sampler.inputs.model) return
-    wf['90'] = { class_type: 'DifferentialDiffusion', inputs: { model: sampler.inputs.model, strength: 1 } }
-    sampler.inputs.model = ['90', 0]
+// ===== 就绪检查：节点 + 模型 =====
+// 逐个节点取 /object_info/{node}（全量 /object_info 在插件多时可能几 MB），
+// 返回里同时带着该 loader 实际扫描到的模型列表，比在本地拼路径判断更准，远程 ComfyUI 同样适用。
+async function fetchNodeInfo(cfg, names) {
+    const info = {}
+    let okCount = 0
+    await Promise.all(names.map(async (name) => {
+        try {
+            const res = await request(baseUrl(cfg) + '/object_info/' + encodeURIComponent(name), { timeout: 10000 })
+            if (res.statusCode < 200 || res.statusCode >= 300) return
+            okCount++
+            const json = parseJson(res.body)
+            if (json && json[name]) info[name] = json[name]
+        } catch (e) { /* 单个节点失败不影响其它节点 */ }
+    }))
+    return { info, okCount }
+}
+
+// 取某个 loader 的模型候选列表（required / optional 都看，插件版本不同放的位置不一样）
+function loaderChoices(info, node, input) {
+    const n = info && info[node]
+    if (!n || !n.input) return null
+    for (const group of ['required', 'optional']) {
+        const v = n.input[group] && n.input[group][input]
+        if (Array.isArray(v) && Array.isArray(v[0])) return v[0]
+    }
+    return null
+}
+
+// 检查当前配置（可传入未保存的表单值）在 ComfyUI 里是否就绪：
+// 服务是否在跑、方案需要的节点是否存在、模型名是否在 ComfyUI 扫描到的列表里。
+async function CheckReady(msg) {
+    const patch = msg && typeof msg === 'object' ? Object.assign({}, msg) : {}
+    // 表单里目录 / 地址为空时不覆盖已保存的配置（否则会变成默认路径）
+    if (!String(patch.dir || '').trim()) delete patch.dir
+    if (!String(patch.url || '').trim()) delete patch.url
+    delete patch.type
+    const cfg = normalizeConfig(Object.assign({}, readConfig(), patch))
+    const p = await probe(cfg)
+    if (!p.ok) {
+        return {
+            ok: false,
+            running: false,
+            err: '本地 AI 未运行' + (p.err ? '（' + p.err + '）' : '') + '，请先点「启动本地 AI」，再点「检测连接」',
+        }
+    }
+    const sys = (p.stats && p.stats.system) || {}
+    const version = sys.comfyui_version || sys.comfyui_version_full || ''
+    // 流程是精确取的：Turbo 流程（固定 sigma 表 + CFG 1）和普通流程不通用，
+    // 流程和模型文件对不上时先拦住，避免用错参数跑出一张过曝 / 糊掉的图还要等几分钟。
+    const flow = WORKFLOWS[cfg.workflow]
+    if (flow && flow.arch === 'qwen') {
+        const isTurboModel = /turbo/i.test(String(cfg.qwenUnet || ''))
+        if (!flow.turbo && isTurboModel) {
+            return {
+                ok: false, running: true, version,
+                err: '扩散模型「' + cfg.qwenUnet + '」是 Turbo 版本，请选择「Qwen-Image 2.1 Turbo」方案（固定 8 步 / CFG 1）；按普通流程采样会更慢且过曝',
+            }
+        }
+        if (flow.turbo && !isTurboModel) {
+            return {
+                ok: false, running: true, version,
+                err: '当前流程是「' + flow.name + '」，但扩散模型「' + cfg.qwenUnet + '」不是 Turbo 版本；请换成 qwen_image_2.1_turbo_* 文件，或改选普通 Qwen 方案',
+            }
+        }
+    }
+    const req = flow ? flow.requirements(cfg) : { nodes: [], models: [], plugin: '' }
+    const nodes = Array.from(new Set(req.nodes))
+    const { info, okCount } = await fetchNodeInfo(cfg, nodes)
+    if (!okCount) {
+        return { ok: false, running: true, version, err: '已连接 ComfyUI，但读取节点信息失败，请点「重启」后再检测' }
+    }
+    const missingNodes = nodes.filter((name) => !info[name])
+    const missingModels = []
+    const formatIssues = []
+    for (const m of req.models) {
+        const choices = loaderChoices(info, m.node, m.input)
+        if (!choices) continue // 节点缺失或没有这个输入，交给节点检查
+        if (!m.name) {
+            missingModels.push(Object.assign({}, m, { empty: true, choices: choices.slice(0, 12) }))
+            continue
+        }
+        // 扩散模型的加载节点和文件格式必须匹配（GGUF 节点只能读 .gguf）；
+        // 文本编码器 / VAE 的 GGUF loader 视版本也支持 safetensors，不强制后缀。
+        const isUnet = /UnetLoader|UNETLoader/i.test(m.node)
+        const wantGguf = /GGUF/i.test(m.node)
+        if (isUnet && wantGguf !== /\.gguf$/i.test(m.name)) {
+            formatIssues.push(Object.assign({}, m, { wantGguf }))
+            continue
+        }
+        if (!choices.includes(m.name)) {
+            missingModels.push(Object.assign({}, m, { choices: choices.slice(0, 12) }))
+        }
+    }
+    const lines = []
+    if (missingNodes.length) {
+        lines.push('缺少节点：' + missingNodes.join('、') + '（ComfyUI 版本过旧，或没有安装对应插件）')
+        if (req.plugin && missingNodes.some((n) => /GGUF/i.test(n))) {
+            lines.push('这是 GGUF 方案，需要先安装 ' + req.plugin + ' 插件：在 ComfyUI/custom_nodes 目录执行 git clone https://github.com/city96/ComfyUI-GGUF，然后重启本地 AI')
+        }
+    }
+    if (formatIssues.length) {
+        const items = formatIssues.map((m) => m.label + '「' + m.name + '」' + (m.wantGguf ? ' 需要 .gguf 文件，可以把「加载方式」改成 safetensors' : ' 需要 safetensors 文件，可以把「加载方式」改成 GGUF'))
+        lines.push('加载方式和文件名不一致：' + items.join('；'))
+    }
+    if (missingModels.length) {
+        const items = missingModels.map((m) => m.label + '「' + (m.name || '未填写') + '」' + (m.folder ? '，应放在 ' + m.folder : ''))
+        lines.push('ComfyUI 没有找到这些模型：' + items.join('；'))
+        const hint = missingModels
+            .filter((m) => m.choices && m.choices.length)
+            .map((m) => m.label + '可用：' + m.choices.join('、'))
+        if (hint.length) lines.push('ComfyUI 在对应目录里实际找到：' + hint.join('；'))
+    }
+    const ok = !missingNodes.length && !missingModels.length && !formatIssues.length
+    return {
+        ok,
+        running: true,
+        version,
+        missingNodes,
+        missingModels,
+        formatIssues,
+        err: ok ? '' : lines.join('\n'),
+    }
 }
 
 function promptError(json, statusCode) {
@@ -1485,25 +1448,31 @@ async function Run(msg, onProgress) {
             const s = await Start()
             if (!s.ok) return { ok: false, err: s.err || '启动本地 AI 失败' }
         }
-        // Qwen-Image 2.1 需要较新的 ComfyUI：缺节点时直接给出可操作的提示，避免上传后才报错
-        if (cfg.arch === 'qwen' && !(await hasNode(cfg, 'TextEncodeQwenImage21'))) {
+        // 节点 / 模型没准备好就提前返回可读提示，避免上传后才收到 ComfyUI 的原始 node_errors
+        const ready = await CheckReady(cfg)
+        if (!ready.ok) {
             return {
                 ok: false,
-                err: '当前 ComfyUI 不支持 Qwen-Image 2.1（缺少 TextEncodeQwenImage21 节点）。' +
-                    '请先把 ComfyUI 更新到 0.37.0 或更新版本，重启本地 AI 后再试。',
+                err: '本地 AI 还没准备好：' + String(ready.err || '未知原因').replace(/\s*\n+\s*/g, '；'),
             }
         }
 
+        const flow = WORKFLOWS[cfg.workflow] || WORKFLOWS['flux-fill-fp8']
         emit({ stage: 'uploading' })
         const stamp = Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex')
         baseName = await uploadImage(cfg, image, UPLOAD_PREFIX + 'base_' + stamp + '.jpg', mimeOf(image))
-        maskName = await uploadImage(cfg, mask, UPLOAD_PREFIX + 'mask_' + stamp + '.png', 'image/png')
+        // Qwen 是编辑模型，工作流没有遮罩输入：不上传遮罩，遮罩只在渲染端用于裁剪和贴回
+        if (flow.usesMask) {
+            maskName = await uploadImage(cfg, mask, UPLOAD_PREFIX + 'mask_' + stamp + '.png', 'image/png')
+        }
         emit({ stage: 'preparing', message: '已上传图块，正在排队…' })
 
         const seed = cfg.seed >= 0 ? cfg.seed : randomSeed()
-        const wf = workflowOf(cfg, baseName, maskName, prompt, seed)
-        // DifferentialDiffusion 只对 Flux Fill 有意义；旧版 ComfyUI 缺节点时跳过
-        if (cfg.arch === 'flux' && await hasNode(cfg, 'DifferentialDiffusion')) addDifferentialDiffusion(wf)
+        // DifferentialDiffusion 只对 Flux Fill 流程有意义；旧版 ComfyUI 缺节点时跳过
+        const differentialDiffusion = flow.useDifferentialDiffusion
+            ? await hasNode(cfg, 'DifferentialDiffusion')
+            : false
+        const wf = workflowOf(cfg, { baseName, maskName, prompt, seed, differentialDiffusion })
         // 采样进度从日志读：只有本软件启动 / 接管的 ComfyUI 才写 comfyui.log
         const logWatch = !!managedPid()
         let logPos = logSize()
@@ -1641,6 +1610,7 @@ module.exports = {
     ReadLog,
     OpenLog,
     OpenDir,
+    CheckReady,
     CleanupTempOutputs: pruneTempOutputs,
     setStatusListener,
     DEFAULT_URL,

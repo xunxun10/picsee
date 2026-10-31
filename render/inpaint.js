@@ -98,15 +98,15 @@
     const LOCAL_PROMPT_FALLBACK = {
         default: '',
         placeholder: '正向提示词：这里应该是什么，例如 red brick wall with mortar lines',
-        title: 'ComfyUI 用正向提示词：描述该位置应有的内容，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background——模型不会自己推断背景，容易生成人物、图案或色块。中英文都可以填，英文效果通常更稳',
+        title: '写这里应该是什么，例如 red brick wall / green grass / blue sky。不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background，否则模型会自由发挥。',
         check: 'content',
         note: '',
     }
     // Qwen 是编辑模型，配置还没读回时也按「允许动作指令、只拦空提示词」处理
     const QWEN_PROMPT_FALLBACK = {
         default: '',
-        placeholder: '可以写动作：remove the watermark / 去掉水印；也可以写这里应该是什么：red brick wall',
-        title: 'Qwen-Image 2.1 是编辑模型：直接写要做的修改，例如 remove the watermark / 去掉水印 / 去掉红色小球，也可以写这里应该是什么，例如 red brick wall / green grass。模型会重绘整块 ROI，软件只把遮罩内的像素贴回，遮罩外保持不变',
+        placeholder: '写要做的修改（remove the watermark / 去掉水印），或这里应该是什么（red brick wall）',
+        title: 'Qwen 没有遮罩输入，会把整块 ROI 一起重画：提示词要按整块区域写，例如 remove the watermark and fill the area with the surrounding texture，不能只描述要涂掉的东西；软件最后只贴回遮罩内的像素。',
         check: 'none',
         note: '',
     }
@@ -290,6 +290,12 @@
     let aiLocalPresetResetEl = null
     let aiLocalArchEl = null
     let aiLocalCheckpointEl = null
+    let aiLocalLoaderEl = null
+    let aiLocalTurboEl = null
+    let aiLocalTurboRowEl = null
+    let aiLocalTextCpuEl = null
+    let aiLocalLowvramEl = null
+    let aiLocalReadyEl = null
     let aiLocalFluxModelsEl = null
     let aiLocalQwenModelsEl = null
     let aiLocalQwenUnetEl = null
@@ -306,6 +312,7 @@
     let aiLocalLogTimer = 0
     let localCfg = null
     let localCfgLoaded = false
+    let localFormReady = false // 设置弹窗的表单是否已按配置回填（没打开过时按已保存配置检查）
     let localCfgSeq = 0
     // 最近一次套用的内置方案：改模型 / 引导 / 最长边后下拉会变成「自定义」，重置仍能找回它
     let lastLocalPresetId = ''
@@ -573,18 +580,17 @@
     }
     // 本地 AI 在「查看」窗口里显示的名称（跟着当前模型类型）
     function localModelLabel() {
-        const a = (localCfg && localCfg.arch) || 'flux'
-        if (a === 'qwen') return 'Qwen-Image 2.1'
-        if (a === 'sd') return 'SD / SDXL Inpainting'
-        return 'Flux Fill'
+        const id = (localCfg && localCfg.workflow) || 'flux-fill-fp8'
+        return localWorkflowName(id) || 'Flux Fill'
     }
     // ===== 本地 AI 步数：推荐值来自「配置方案」的 stepOptions =====
     // 每个模型方案只带 3 个推荐步数（Qwen 8/12/25、Flux 8/12/20、SD 15/25/35），
     // 不再为步数单独建相近方案；配置里是其它值时在下拉里临时补一项「自定义」。
-    function stepOptionsFor(arch) {
-        const a = arch || (localCfg && localCfg.arch) || 'flux'
+    function stepOptionsFor(workflowId) {
+        const id = workflowId || (localCfg && localCfg.workflow) || 'flux-fill-fp8'
+        // 每个流程一套推荐步数：Turbo 只有固定的 8 步
         for (const p of localPresets()) {
-            if (!p || p.arch !== a) continue
+            if (!p || p.workflow !== id) continue
             if (Array.isArray(p.stepOptions) && p.stepOptions.length) {
                 return p.stepOptions
                     .map((v) => Math.round(Number(v)))
@@ -592,10 +598,12 @@
                     .sort((x, y) => x - y)
             }
         }
-        // 兼容旧配置 / 配置还没读回：退回到该架构方案的 steps
+        // 兼容旧配置 / 自定义流程：退回到同架构方案的步数
+        const meta = localWorkflowList().find((w) => w && w.id === id) || {}
+        const a = meta.arch || 'flux'
         const list = []
         for (const p of localPresets()) {
-            if (!p || p.arch !== a) continue
+            if (!p || (p.arch || 'flux') !== a) continue
             const v = Math.round(Number(p.steps))
             if (Number.isFinite(v) && v > 0 && !list.includes(v)) list.push(v)
         }
@@ -615,9 +623,10 @@
     let aiStepOptionsKey = ''
     function syncLocalStepsUi() {
         if (!aiStepEl) return
-        const arch = (localCfg && localCfg.arch) || 'flux'
-        const list = stepOptionsFor(arch)
-        const key = arch + ':' + list.join(',')
+        const id = (localCfg && localCfg.workflow) || 'flux-fill-fp8'
+        const turbo = !!(localCfg && localCfg.turbo)
+        const list = stepOptionsFor(id)
+        const key = id + ':' + list.join(',')
         if (key !== aiStepOptionsKey) {
             aiStepOptionsKey = key
             aiStepEl.innerHTML = ''
@@ -640,15 +649,17 @@
             aiStepEl.appendChild(o)
         }
         aiStepEl.value = String(steps)
-        aiStepEl.title = '本地 AI 采样步数（' + localModelLabel() + '）：' + list.join(' / ') +
-            '，越少越快。修改后立即保存，下次应用生效（不用重启 ComfyUI）'
+        aiStepEl.disabled = busy || aiStepSaving || turbo
+        aiStepEl.title = turbo
+            ? 'Turbo 固定 8 步（sigma 表来自 checkpoint），不能修改'
+            : '本地 AI 采样步数（' + localModelLabel() + '）：' + list.join(' / ') +
+                '，越少越快。修改后立即保存，下次应用生效（不用重启 ComfyUI）'
     }
-    // 设置里的步数输入：datalist 跟着模型类型切换，只给 3 个推荐值
+    // 设置里的步数输入：datalist 跟着模型类型切换，只给推荐值（Turbo 只有 8）
     function updateStepDatalist() {
         if (!aiLocalStepListEl) return
-        const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
         aiLocalStepListEl.innerHTML = ''
-        for (const v of stepOptionsFor(arch)) {
+        for (const v of stepOptionsFor(localWorkflowId())) {
             const o = document.createElement('option')
             o.value = String(v)
             o.label = stepLabel(v)
@@ -657,6 +668,8 @@
     }
     async function saveLocalSteps(value) {
         if (!aiStepEl || aiStepSaving) return
+        // Turbo 的 8 步来自 checkpoint 的固定 sigma 表，改步数没有意义
+        if (localCfg && localCfg.turbo) { syncLocalStepsUi(); return }
         const steps = Math.max(1, Math.min(100, Math.round(Number(value) || 0)))
         if (!steps) { syncLocalStepsUi(); return }
         if (localCfg && Number(localCfg.steps) === steps) return
@@ -680,7 +693,7 @@
             info('步数保存失败：' + ((e && e.message) || e))
         } finally {
             aiStepSaving = false
-            if (aiStepEl) aiStepEl.disabled = busy
+            if (aiStepEl) aiStepEl.disabled = busy || !!(localCfg && localCfg.turbo)
         }
     }
     // 当前模型架构对应的提示词配置（由主进程 comfyui.js 的 PROMPT_SPECS 下发，界面只读展示）
@@ -1514,6 +1527,63 @@
         } catch (e) { /* 保持上一次配置 */ }
         return localCfg
     }
+    // ===== 就绪检查（节点 + 模型）=====
+    // 把当前表单（可能还没保存）交给主进程，用 ComfyUI 的 /object_info 比对：
+    // 缺哪个节点、缺哪个模型都直接列出来，不用等提交后看原始报错。
+    let localReadySeq = 0
+    function setLocalReady(text, kind) {
+        if (!aiLocalReadyEl) return
+        aiLocalReadyEl.textContent = text || ''
+        aiLocalReadyEl.className = 'ai-note' + (kind ? ' ' + kind : '')
+    }
+    function localFormPayload() {
+        // 设置弹窗没打开过时表单还是默认值，按已保存的配置检查，避免用空表单覆盖
+        if (!localFormReady) return {}
+        return {
+            dir: String(aiLocalDirEl ? aiLocalDirEl.value : '').trim(),
+            url: String(aiLocalUrlEl ? aiLocalUrlEl.value : '').trim(),
+            arch: aiLocalArchEl ? aiLocalArchEl.value : 'flux',
+            loader: aiLocalLoaderEl ? aiLocalLoaderEl.value : 'safetensors',
+            workflow: localWorkflowId(),
+            turbo: !!(aiLocalTurboEl && aiLocalTurboEl.checked),
+            textDevice: aiLocalTextCpuEl && aiLocalTextCpuEl.checked ? 'cpu' : 'default',
+            lowvram: !!(aiLocalLowvramEl && aiLocalLowvramEl.checked),
+            unet: String(aiLocalUnetEl ? aiLocalUnetEl.value : '').trim(),
+            clipL: String(aiLocalClipEl ? aiLocalClipEl.value : '').trim(),
+            t5: String(aiLocalT5El ? aiLocalT5El.value : '').trim(),
+            vae: String(aiLocalVaeEl ? aiLocalVaeEl.value : '').trim(),
+            checkpoint: String(aiLocalCheckpointEl ? aiLocalCheckpointEl.value : '').trim(),
+            qwenUnet: String(aiLocalQwenUnetEl ? aiLocalQwenUnetEl.value : '').trim(),
+            qwenClip: String(aiLocalQwenClipEl ? aiLocalQwenClipEl.value : '').trim(),
+            qwenVae: String(aiLocalQwenVaeEl ? aiLocalQwenVaeEl.value : '').trim(),
+        }
+    }
+    async function checkLocalReady(quiet) {
+        if (!localStatus.running) {
+            setLocalReady('')
+            return null
+        }
+        const seq = ++localReadySeq
+        if (!quiet) setLocalReady('正在检查节点和模型…')
+        try {
+            const r = await hook.invoke(Object.assign({ type: 'comfyui-check-ready' }, localFormPayload()))
+            if (seq !== localReadySeq) return null
+            if (!r) {
+                setLocalReady('就绪检查没有返回结果，请点「重启」后再试', 'err')
+                return null
+            }
+            if (r.ok) {
+                setLocalReady('已就绪：' + (r.version ? 'ComfyUI ' + r.version + '，' : '') + '节点和模型都齐全', 'ok')
+            } else {
+                setLocalReady(r.err || '节点或模型没有准备好', 'err')
+            }
+            return r
+        } catch (e) {
+            setLocalReady('就绪检查失败：' + ((e && e.message) || e), 'err')
+            return null
+        }
+    }
+
     // 启动中的共享 Promise：切换本地 AI 自动启动和点「应用」同时触发时只启动一次
     let localStartTask = null
     function startLocalAi() {
@@ -1562,6 +1632,9 @@
             if (aiLocalDlg && !aiLocalDlg.classList.contains('hidden')) {
                 setLocalDlgStatus(r.already ? '本地 AI 已在运行' : '本地 AI 已启动', 'ok')
             }
+            // 启动完成顺手检查节点和模型：缺东西时设置弹窗里能直接看到
+            const ready = await checkLocalReady(true)
+            if (ready && !ready.ok && active && !busy) setStatus('本地 AI 已启动，但节点或模型不全，请到「本地 AI 设置」查看')
             if (active && !busy) updateAiStatus()
             return true
         } catch (e) {
@@ -1692,8 +1765,26 @@
     function findLocalPreset(id) {
         return localPresets().find((p) => p && p.id === id) || null
     }
+    // 主进程下发的流程清单：每个模型方案一套 workflow，界面只按 id 精确匹配
+    function localWorkflowList() {
+        return (localCfg && Array.isArray(localCfg.workflows)) ? localCfg.workflows : []
+    }
+    function localWorkflowName(id) {
+        const hit = localWorkflowList().find((w) => w && w.id === id)
+        return hit ? (hit.name || hit.id) : ''
+    }
+    // 当前表单（模型类型 + 加载方式 + Turbo）对应的流程 id；配置里也会保存这个值，
+    // 主进程不再自己用 arch 猜流程。
+    function localWorkflowId(arch, loader, turbo) {
+        const a = arch || (aiLocalArchEl ? aiLocalArchEl.value : 'flux')
+        const l = loader || (aiLocalLoaderEl ? aiLocalLoaderEl.value : 'safetensors')
+        const t = turbo == null ? !!(aiLocalTurboEl && aiLocalTurboEl.checked) : !!turbo
+        const hit = localWorkflowList().find((w) => w && w.arch === a && w.loader === l && !!w.turbo === t)
+        return hit ? hit.id : ''
+    }
     // 当前表单和哪个内置方案一致（步数不参与匹配，改步数仍算同一方案）；不一致就是自定义
     function matchLocalPreset() {
+        const workflow = localWorkflowId()
         const arch = aiLocalArchEl ? aiLocalArchEl.value : 'flux'
         const checkpoint = aiLocalCheckpointEl ? aiLocalCheckpointEl.value.trim() : ''
         const unet = aiLocalUnetEl ? aiLocalUnetEl.value.trim() : ''
@@ -1706,7 +1797,7 @@
         const guidance = aiLocalGuidanceEl ? Number(aiLocalGuidanceEl.value) : NaN
         const maxSide = aiLocalMaxSideEl ? Number(aiLocalMaxSideEl.value) : NaN
         for (const p of localPresets()) {
-            if ((p.arch || 'flux') !== arch) continue
+            if (!p || !p.workflow || p.workflow !== workflow) continue
             // 步数不再参与方案匹配：前台随时改步数（如 Qwen 25 → 12）仍然属于同一个方案，
             // 避免改个步数就掉到「自定义」；点「重置」仍会恢复方案推荐的步数。
             if (Number(p.guidance) !== guidance || Number(p.maxSide) !== maxSide) continue
@@ -1727,7 +1818,32 @@
         if (aiLocalFluxModelsEl) aiLocalFluxModelsEl.classList.toggle('hidden', arch !== 'flux')
         if (aiLocalQwenModelsEl) aiLocalQwenModelsEl.classList.toggle('hidden', arch !== 'qwen')
         if (aiLocalSdModelEl) aiLocalSdModelEl.classList.toggle('hidden', arch !== 'sd')
+        // Turbo 只对 Qwen-Image 2.1 有意义：其它架构隐藏勾选框并取消勾选
+        if (aiLocalTurboRowEl) aiLocalTurboRowEl.classList.toggle('hidden', arch !== 'qwen')
+        if (arch !== 'qwen' && aiLocalTurboEl) aiLocalTurboEl.checked = false
+        syncTurboFields()
         updateLocalPromptNote()
+        updateStepDatalist()
+    }
+    // Turbo 用 checkpoint 自带的固定 8 步 sigma 表、CFG 必须为 1：
+    // 勾选后把这两个输入锁住，避免用户改了却没生效，或用 CFG > 1 跑出过曝 / 伪影。
+    function syncTurboFields() {
+        const on = !!(aiLocalTurboEl && aiLocalTurboEl.checked)
+        if (on) {
+            if (aiLocalStepsEl) aiLocalStepsEl.value = 8
+            if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = 1
+        }
+        if (aiLocalStepsEl) {
+            aiLocalStepsEl.disabled = on
+            aiLocalStepsEl.title = on ? 'Turbo 固定 8 步（sigma 表来自 checkpoint），不能修改' : ''
+        }
+        if (aiLocalGuidanceEl) {
+            aiLocalGuidanceEl.disabled = on
+            aiLocalGuidanceEl.title = on ? 'Turbo 必须用 CFG 1（官方要求），不能修改' : ''
+        }
+        if (aiLocalNegativeEl) {
+            aiLocalNegativeEl.title = on ? 'Turbo 使用 CFG 1，负面提示词不参与计算' : ''
+        }
         updateStepDatalist()
     }
     // 设置里只读显示当前模型对提示词的要求（提示词写法来自主进程的模型配置）
@@ -1805,9 +1921,9 @@
         aiLocalPresetEl.value = p ? p.id : 'custom'
         if (p) {
             lastLocalPresetId = p.id
-            setPresetNote('当前：' + p.name + '（' + (p.note || '') + '）', 'ok')
+            setPresetNote('当前：' + p.name + '（流程：' + (p.workflowName || p.workflow || '未命名') + '；' + (p.note || '') + '）', 'ok')
         } else {
-            setPresetNote('当前为自定义配置：可以手动调参，或从上面的方案里选一个推荐值。')
+            setPresetNote('当前为自定义配置（流程：' + (localWorkflowName(localWorkflowId()) || '未识别') + '）：可以手动调参，或从上面的方案里选一个推荐值。')
         }
         updatePresetResetState()
     }
@@ -1818,9 +1934,9 @@
             if (cur) {
                 if (aiLocalPresetEl) aiLocalPresetEl.value = cur.id
                 lastLocalPresetId = cur.id
-                setPresetNote('当前：' + cur.name + '（' + (cur.note || '') + '）', 'ok')
+                setPresetNote('当前：' + cur.name + '（流程：' + (cur.workflowName || cur.workflow || '未命名') + '；' + (cur.note || '') + '）', 'ok')
             } else {
-                setPresetNote('自定义配置：手动填写模型名和参数。')
+                setPresetNote('自定义配置（流程：' + (localWorkflowName(localWorkflowId()) || '未识别') + '）：手动填写模型名和参数。')
             }
             updatePresetResetState()
             return
@@ -1828,6 +1944,10 @@
         if (aiLocalPresetEl) aiLocalPresetEl.value = p.id
         lastLocalPresetId = p.id
         if (aiLocalArchEl) aiLocalArchEl.value = p.arch === 'sd' || p.arch === 'qwen' ? p.arch : 'flux'
+        if (aiLocalLoaderEl) aiLocalLoaderEl.value = p.loader === 'gguf' ? 'gguf' : 'safetensors'
+        if (aiLocalTurboEl) aiLocalTurboEl.checked = !!p.turbo
+        if (aiLocalTextCpuEl) aiLocalTextCpuEl.checked = p.textDevice === 'cpu'
+        if (aiLocalLowvramEl) aiLocalLowvramEl.checked = !!p.lowvram
         updateArchFields()
         if (aiLocalUnetEl) aiLocalUnetEl.value = p.unet || ''
         if (aiLocalClipEl) aiLocalClipEl.value = p.clipL || ''
@@ -1840,6 +1960,7 @@
         if (aiLocalStepsEl) aiLocalStepsEl.value = p.steps
         if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = p.guidance
         if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = p.maxSide
+        syncTurboFields()
         setPresetNote('已套用「' + (p.name || p.id) + '」：' + (p.note || '') + '。点「保存」后生效。', 'ok')
         setLocalDlgStatus('已套用配置方案，点「保存」后生效', 'ok')
         updatePresetResetState()
@@ -1857,6 +1978,10 @@
         aiLocalDirEl.value = c.dir || ''
         aiLocalUrlEl.value = c.url || 'http://127.0.0.1:8188'
         if (aiLocalArchEl) aiLocalArchEl.value = c.arch === 'sd' || c.arch === 'qwen' ? c.arch : 'flux'
+        if (aiLocalLoaderEl) aiLocalLoaderEl.value = c.loader === 'gguf' ? 'gguf' : 'safetensors'
+        if (aiLocalTurboEl) aiLocalTurboEl.checked = c.turbo === true
+        if (aiLocalTextCpuEl) aiLocalTextCpuEl.checked = c.textDevice === 'cpu'
+        if (aiLocalLowvramEl) aiLocalLowvramEl.checked = c.lowvram === true
         if (aiLocalCheckpointEl) aiLocalCheckpointEl.value = c.checkpoint || ''
         updateArchFields()
         aiLocalUnetEl.value = c.unet || ''
@@ -1869,6 +1994,7 @@
         aiLocalStepsEl.value = c.steps || 20
         aiLocalGuidanceEl.value = c.guidance == null ? 30 : c.guidance
         aiLocalMaxSideEl.value = c.maxSide || 1024
+        syncTurboFields()
         if (aiLocalSeedEl) aiLocalSeedEl.value = c.seed == null ? -1 : c.seed
         if (aiLocalNegativeEl) aiLocalNegativeEl.value = c.negative || ''
         aiLocalAutoStartEl.checked = c.autoStart !== false
@@ -1877,7 +2003,10 @@
         setLocalDlgStatus(c.dir ? '' : '请先选择 ComfyUI 目录，再点「启动本地 AI」')
         updateLocalStatusUi()
         syncTranslateModeSelects()
+        localFormReady = true
         aiLocalDlg.classList.remove('hidden')
+        // 打开设置不自动检查：这里没有重新探测，上一次的结果可能已经过期，统一由「检测连接」触发
+        setLocalReady('')
     }
     async function saveLocalSettings(keepOpen) {
         if (!aiLocalDirEl) return false
@@ -1886,6 +2015,11 @@
             dir: String(aiLocalDirEl.value || '').trim(),
             url: String(aiLocalUrlEl.value || '').trim(),
             arch: aiLocalArchEl ? aiLocalArchEl.value : 'flux',
+            loader: aiLocalLoaderEl ? aiLocalLoaderEl.value : 'safetensors',
+            workflow: localWorkflowId(),
+            turbo: !!(aiLocalTurboEl && aiLocalTurboEl.checked),
+            textDevice: aiLocalTextCpuEl && aiLocalTextCpuEl.checked ? 'cpu' : 'default',
+            lowvram: !!(aiLocalLowvramEl && aiLocalLowvramEl.checked),
             unet: String(aiLocalUnetEl.value || '').trim(),
             clipL: String(aiLocalClipEl.value || '').trim(),
             t5: String(aiLocalT5El.value || '').trim(),
@@ -2795,7 +2929,7 @@
         if (aiLocalSetEl) aiLocalSetEl.disabled = busy
         if (aiLocalStartEl) aiLocalStartEl.disabled = busy || localStartPending || (localStatus.starting && !localStatus.adopted)
         if (aiPromptEl) aiPromptEl.disabled = busy
-        if (aiStepEl) aiStepEl.disabled = busy || aiStepSaving
+        if (aiStepEl) aiStepEl.disabled = busy || aiStepSaving || !!(localCfg && localCfg.turbo)
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
         // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边）
@@ -3448,10 +3582,10 @@
         const v = aiViewFor
         if (!v) return ''
         if (aiViewMode === 'base') {
-            return '这是实际发送给 AI 的 ROI 图（JPEG 压缩，不含遮罩）。遮罩作为单独的 PNG 一起上传：Flux / SD / 云端按它在遮罩内重绘，Qwen 是整块 ROI 编辑、遮罩只用于贴回。'
+            return '这是实际发送给 AI 的 ROI 图（JPEG 压缩，不含遮罩）。Flux / SD / 云端会再上传一张遮罩，按它在遮罩内重绘；Qwen 没有遮罩输入，只按整块 ROI 编辑，遮罩只用于贴回。'
         }
         if (aiViewMode === 'mask') {
-            return '贴回用的黑白遮罩：白色是要替换的区域（红色涂抹范围按原图分辨率向外扩约 3px 后缩放到上传尺寸）。所有引擎用的是同一份二值遮罩；Flux / SD / 云端还把它作为重绘条件，Qwen 只按它裁剪返回图。'
+            return '贴回用的黑白遮罩：白色是要替换的区域（红色涂抹范围按原图分辨率向外扩约 3px 后缩放到上传尺寸）。所有引擎都用同一份二值遮罩贴回；Flux / SD / 云端还把它作为重绘条件，Qwen 只按它裁剪返回图。'
         }
         return '这是' + (v.engine === 'local' ? '本地 AI（ComfyUI）' : '云端 AI') +
             '直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
@@ -3669,7 +3803,7 @@
                 if (problem === 'empty') {
                     const qwen = localCfg && localCfg.arch === 'qwen'
                     info(qwen
-                        ? '本地 AI 需要一句编辑指令：可以写「去掉水印 / remove the watermark」，也可以写这里应该是什么，例如 red brick wall / green grass'
+                        ? '本地 AI 需要一句编辑指令：Qwen 看不到遮罩，会重画整块 ROI，请说明整块区域应该变成什么样，例如 remove the watermark and fill with the surrounding texture'
                         : '本地 AI 需要正向提示词：请描述这里应该是什么，例如 red brick wall / green grass / blue sky')
                     setStatus(qwen ? '本地 AI：请先填写编辑指令' : '本地 AI：请先填写要生成的内容')
                 } else if (problem === 'action') {
@@ -3803,7 +3937,7 @@
             }
 
             // 2) 遮罩：只按原图分辨率生成一次（外扩 + 二值化）。
-            //    上传遮罩和贴回遮罩都由这一份几何按比例缩放得到，云端 / 本地 / SD 行为一致；
+            //    上传遮罩（Flux / SD）和贴回遮罩都由这一份几何按比例缩放得到，行为一致；
             //    外扩量也固定按原图像素计算，不随上传分辨率放大或缩小。
             const GROW_FULL = 3   // 原图像素：盖住抗锯齿、暗边和 1~2px 投影
             const mbx0 = Math.max(0, maskBox.x0 - GROW_FULL - 2 - box.x0)
@@ -4470,6 +4604,12 @@
         aiLocalPresetResetEl = el('ai-local-preset-reset')
         aiLocalArchEl = el('ai-local-arch')
         aiLocalCheckpointEl = el('ai-local-checkpoint')
+        aiLocalLoaderEl = el('ai-local-loader')
+        aiLocalTurboEl = el('ai-local-turbo')
+        aiLocalTurboRowEl = el('ai-local-turbo-row')
+        aiLocalTextCpuEl = el('ai-local-text-cpu')
+        aiLocalLowvramEl = el('ai-local-lowvram')
+        aiLocalReadyEl = el('ai-local-ready')
         aiLocalFluxModelsEl = el('ai-local-flux-models')
         aiLocalQwenModelsEl = el('ai-local-qwen-models')
         aiLocalQwenUnetEl = el('ai-local-qwen-unet')
@@ -4736,8 +4876,46 @@
                 aiLocalArchEl.addEventListener('change', () => {
                     updateArchFields()
                     applyArchDefaults(aiLocalArchEl.value)
+                    syncTurboFields()
                     syncPresetFromFields()
                     setLocalDlgStatus('已切换模型类型并填入常用参数，点「保存」后生效', 'ok')
+                })
+            }
+            if (aiLocalLoaderEl) {
+                aiLocalLoaderEl.addEventListener('change', () => {
+                    syncPresetFromFields()
+                    setLocalReady('')
+                    setLocalDlgStatus('已切换加载方式，点「保存」后生效', 'ok')
+                })
+            }
+            if (aiLocalTurboEl) {
+                aiLocalTurboEl.addEventListener('change', () => {
+                    syncTurboFields()
+                    syncPresetFromFields()
+                    setLocalReady('')
+                    setLocalDlgStatus(aiLocalTurboEl.checked
+                        ? 'Turbo 模式：固定 8 步 / CFG 1，负面提示词不生效；请确认扩散模型是 qwen_image_2.1_turbo_*，点「保存」后生效'
+                        : '已取消 Turbo，按普通模型采样；点「保存」后生效', 'ok')
+                })
+            }
+            // 选中文件名带 turbo 的模型时自动勾上 Turbo，避免漏勾后用普通步数跑蒸馏模型
+            if (aiLocalQwenUnetEl) {
+                aiLocalQwenUnetEl.addEventListener('change', () => {
+                    if (/turbo/i.test(aiLocalQwenUnetEl.value) && aiLocalTurboEl && !aiLocalTurboEl.checked) {
+                        aiLocalTurboEl.checked = true
+                        syncTurboFields()
+                        setLocalDlgStatus('检测到 Turbo 模型，已自动勾选 Turbo 模式（8 步 / CFG 1）', 'ok')
+                    }
+                    syncPresetFromFields()
+                })
+            }
+            for (const node of [aiLocalTextCpuEl, aiLocalLowvramEl]) {
+                if (!node) continue
+                node.addEventListener('change', () => {
+                    setLocalReady('')
+                    setLocalDlgStatus(node === aiLocalLowvramEl
+                        ? '修改后点「保存」生效；--lowvram 是启动参数，需要重启本地 AI'
+                        : '修改后点「保存」生效，下次生成时使用', 'ok')
                 })
             }
             const presetFields = [
@@ -4766,12 +4944,20 @@
             const testBtn = el('ai-local-test')
             if (testBtn) {
                 testBtn.addEventListener('click', async () => {
-                    setLocalDlgStatus('正在检测…')
+                    setLocalDlgStatus('正在检测连接、节点和模型…')
                     const st = await refreshLocalStatus()
-                    setLocalDlgStatus(st.running
-                        ? '连接成功：' + (st.version ? 'ComfyUI ' + st.version : 'ComfyUI 已运行')
-                        : '未连接：' + (st.err || '请先启动本地 AI'),
-                    st.running ? 'ok' : 'err')
+                    if (!st.running) {
+                        setLocalReady('')
+                        setLocalDlgStatus('未连接：' + (st.err || '请先启动本地 AI'), 'err')
+                        return
+                    }
+                    const r = await checkLocalReady()
+                    if (!r) return
+                    if (r.ok) {
+                        setLocalDlgStatus('连接成功：' + (r.version ? 'ComfyUI ' + r.version + '，' : '') + '节点和模型都齐全', 'ok')
+                    } else {
+                        setLocalDlgStatus('已连接，但节点或模型没准备好，详情见上方', 'err')
+                    }
                 })
             }
             aiLocalDlg.addEventListener('keydown', (e) => {

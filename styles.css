@@ -1200,6 +1200,8 @@ body.fullscreen #viewport { bottom: 0; }
     display: block;
     white-space: nowrap;
 }
+/* 加载方式 / 省显存选项这一行允许换行，窗口窄时不会溢出 */
+#dlg-ai-local .ai-param-row-wrap { white-space: normal; }
 #dlg-ai-local .ai-row.ai-row-inline {
     display: inline-block;
     margin-right: 22px;
@@ -1370,6 +1372,8 @@ body.fullscreen #viewport { bottom: 0; }
 }
 .ai-note.err { color: #d33; }
 .ai-note.ok { color: #3a8a3a; }
+/* 就绪检查的错误是多行文本（缺节点 / 缺模型各占一行），保留换行 */
+#ai-local-ready { white-space: pre-line; }
 
 /* AI 填充帮助：步骤 / 收费 / 注意事项；不用 flex，列表自然排版 */
 #dlg-ai-help { z-index: 90; }

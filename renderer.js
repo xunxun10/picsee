@@ -2417,6 +2417,23 @@
     }
     function hideCtxMenu() { ctxmenu.classList.add('hidden') }
 
+    // 二级菜单默认贴着父项顶部向下展开；下方放不下时整体上移，
+    // 让子菜单底部与视口底部对齐，避免最后几项被窗口下边缘裁掉
+    document.querySelectorAll('#ctxmenu .cm-parent').forEach((parent) => {
+        const sub = parent.querySelector('.cm-sub')
+        if (!sub) return
+        parent.addEventListener('mouseenter', () => {
+            sub.style.top = ''   // 先复位到 CSS 的默认位置，再按实际尺寸测量
+            const pr = parent.getBoundingClientRect()
+            const sr = sub.getBoundingClientRect()
+            const vh = window.innerHeight
+            if (sr.bottom <= vh - 4) return
+            // 上移后顶部仍要留在视口内；子菜单比视口还高时以顶部可见为准
+            const top = Math.max(4, vh - 4 - sr.height)
+            sub.style.top = (top - pr.top) + 'px'
+        })
+    })
+
     // 浏览模式切换菜单（点击状态栏模式信息弹出，复用右键菜单的模式项逻辑）
     const modemenu = document.getElementById('modemenu')
     function showModeMenu(x, y) {
@@ -2683,9 +2700,10 @@
     // 命令快捷键：对齐原 MFC 工程 IDR_MAINFRAME ACCELERATORS 的加速键表
     //   Ctrl+O 打开图片   Ctrl+C 复制到 _copied   Ctrl+X 移动到 _moved   Ctrl+P 标记当前图片
     //   Ctrl+A 格式转换   Ctrl+S 旋转后保存       Ctrl+F 全屏               Ctrl+D 删除到回收站
-    //   Ctrl+Shift+D 截屏  Ctrl+← 左旋            Ctrl+→ 右旋              空格 GIF 播放/暂停
+    //   Ctrl+Shift+A 截屏  Ctrl+← 左旋            Ctrl+→ 右旋              空格 GIF 播放/暂停
+    //   Ctrl+Alt+A 截屏（额外加的，兼容 QQ / 微信截图的习惯键位）
     //   Alt+B 相框  Alt+N 原图  Alt+M 漫画  Alt+X 筛选
-    // 注意：原工程菜单文字把 Ctrl+P 写成“打印”，实际加速键绑的是标记位置；Ctrl+Shift+D 亦为原表先后顺序。
+    // 注意：原工程菜单文字把 Ctrl+P 写成“打印”，实际加速键绑的是标记位置；截屏键位由原表的 Ctrl+Shift+D 改为 Ctrl+Shift+A。
     // 这里用 e.code 判定（不受大小写与输入法影响），命中即 preventDefault，避免触发
     // 浏览器默认行为（Ctrl+S 保存网页、Ctrl+O 打开文件、Ctrl+P 打印、空格滚动等）。
     function shortcutAction(e) {
@@ -2699,12 +2717,15 @@
             const m = modes[e.code]
             return m ? () => requestSetMode(m) : null
         }
+        // Ctrl+Alt+A 截屏（与 Ctrl+Shift+A 等效，兼容习惯用 QQ 截图键位的用户）
+        // 必须放在下面的 Ctrl+A「格式转换」之前，否则会先被它截走
+        if (e.ctrlKey && e.altKey && !e.shiftKey && e.code === 'KeyA') return () => runCmd('screenshot')
         if (!e.ctrlKey && !e.altKey && e.code === 'Space') return () => runCmd('gifswitch')
         if (!e.ctrlKey) return null
         if (e.code === 'ArrowLeft') return turnLeft
         if (e.code === 'ArrowRight') return turnRight
-        // Ctrl+Shift+D 截屏需先于 Ctrl+D 删除判定
-        if (e.shiftKey) return e.code === 'KeyD' ? () => runCmd('screenshot') : null
+        // Ctrl+Shift+A 截屏需先于 Ctrl+A 格式转换判定（原键位是 Ctrl+Shift+D，改用 A 与 Ctrl+Alt+A 统一）
+        if (e.shiftKey) return e.code === 'KeyA' ? () => runCmd('screenshot') : null
         const cmds = {
             KeyO: 'open', KeyC: 'copyfile', KeyX: 'movefile', KeyP: 'mark',
             KeyA: 'changetype', KeyS: 'saverot', KeyF: 'fullscreen', KeyD: 'del',

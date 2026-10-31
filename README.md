@@ -38,7 +38,7 @@
 - **样式**：颜色、线条粗细、文字字号可调，面板收起后自动记住
 - **编辑**：回退逐笔撤销，清除清空全部
 - **保存**：按原图分辨率导出，可选 PNG 无损或 JPG 压缩，不受窗口大小影响；保存后直接在当前窗口重新打开保存结果，不另开窗口
-- **操作条**：按住左侧标题（或空白处）可拖动到任意位置，三个模式共用这个位置并会记住；窗口缩小时自动收回可见区域
+- **操作条**：默认在视口顶部水平居中；按住左侧标题（或空白处）可拖动到任意位置，三个模式共用这个位置（只在本次运行内记住，重新打开软件回到居中；记的是相对居中的偏移，窗口或操作条宽度变化后仍保持相对位置）；双击标题 / 空白处回到居中；窗口缩小时自动收回可见区域
 
 右键菜单「数据」可直接打开应用数据目录和默认截图目录（`图片/picsee截图`）。
 
@@ -81,17 +81,18 @@
 - 默认只上传遮罩附近的 ROI，背景复杂时可在设置勾选「上传整张图片」（更慢且会完整上传原图）；原图和遮罩一起上传，由服务端按遮罩局部重绘（不在本机预填）。启用后操作条下方展开「AI 提示词」，修改后保存在应用数据目录（多开实例共用），点「默认」恢复；中文可点「EN」翻成英文（默认内置词库 + MyMemory，无需 Key；可改为仅词库或百炼 AI），翻译结果会弹窗对照确认后再应用。每次用过的提示词都会记入「历史」，点一条即可填回输入框、可逐条删除；默认只显示当前模型用过的，点「只看当前模型」可切换为全部。调用中显示上传 / 排队 / 生成 / 下载阶段和耗时，本地 AI 还会显示采样步数（如 4/12 步），调用次数只统计本次运行
 - API Key 只保存在应用数据目录的 `ai-inpaint.json`（优先系统加密，Linux 无密钥环时明文 0600），不进入渲染进程或 localStorage，可在设置勾选「清除已保存的 Key」删除。提示词 / 整图上传 / 翻译方式保存在 `inpaint-prefs.json`，多开实例共用（另一个窗口下次进入内容填充时读取新值）；笔刷大小、质量、操作条位置等不重要参数仍按实例保存在 localStorage。图片会上传至服务商，敏感图片请勿使用；DeepSeek 没有图像编辑接口，不能用于填充
 - **本地 AI 填充（可选）**：每次进入内容填充都默认关闭，点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（目前提供 Flux Fill 和 Qwen-Image 2.1 两套方案），图片和提示词默认只在本机处理，不联网、不计费（提示词旁的「EN」默认优先用内置词库，词库覆盖不了的长句才发到 MyMemory 免费网页翻译，只发送文字、不上传图片）。启用时会自动检查服务：没运行就自动启动，已运行直接沿用，ComfyUI 目录为空则提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮：云端齿轮（AI 设置）或本地齿轮（本地 AI 设置）、日志、重启。本地齿轮打开「本地 AI 设置」，可填写 ComfyUI 目录 / 服务地址 / 模型名，并用「启动本地 AI」「重启」「停止」「检测连接」管理服务；重启按钮（环形箭头）在未运行时等同启动，运行时先停止再拉起，换模型或服务卡住时点它（外部启动器开的进程无法从这里重启），运行时只显示浅绿底避免抢眼。配置保存在应用数据目录的 `comfyui.json`，日志在 `comfyui.log`；点日志按钮可在软件内实时查看尾部，终端颜色码会转成颜色、控制符号会去掉，也可复制纯文本或用编辑器打开完整日志
-- 本地 AI 默认适配绘世整合包：ComfyUI 目录默认留空，首次使用需在「本地 AI 设置」点「浏览…」选择整合包根目录（下面有 `ComfyUI\main.py`）并保存，下次自动读取。目录和服务地址是通用的，「配置方案」只负责模型与参数，内置两套：
+- 本地 AI 默认适配绘世整合包：ComfyUI 目录默认留空，首次使用需在「本地 AI 设置」点「浏览…」选择整合包根目录（下面有 `ComfyUI\main.py`）并保存，下次自动读取。目录和服务地址是通用的，「配置方案」只负责模型与参数，内置三套：
   - `Flux Fill fp8 · 12G 以上显存（默认）`：`flux1-fill-dev-fp8.safetensors` + `clip_l.safetensors` + `t5xxl_fp8_e4m3fn.safetensors` + `ae.safetensors`，20 步 / 引导 30 / euler + normal（与 ComfyUI 官方 Fill 示例一致），步数可选 8 / 12 / 20；
-  - `Qwen-Image 2.1 int8 · 12G 以上显存`：`qwen_image_2.1_int8_convrot.safetensors`（`models\diffusion_models`）+ `qwen3vl_8b_int8_convrot.safetensors`（`models\text_encoders`）+ `qwen_image_2.1_vae_bf16.safetensors`（`models\vae`），25 步 / CFG 4 / 最长边 1024，步数可选 8 / 12 / 25，需要 ComfyUI 0.37.0 以上。
+  - `Qwen-Image 2.1 int8 · 12G 以上显存`：`qwen_image_2.1_int8_convrot.safetensors`（`models\diffusion_models`）+ `qwen3vl_8b_int8_convrot.safetensors`（`models\text_encoders`）+ `qwen_image_2.1_vae_bf16.safetensors`（`models\vae`），25 步 / CFG 4 / 最长边 1024，步数可选 8 / 12 / 25，需要 ComfyUI 0.37.0 以上；
+  - `Qwen-Image 2.1 Turbo GGUF · 8G 显存`：扩散模型用官方 8 步 Turbo 的 GGUF 量化（如 `qwen_image_2.1_turbo_Q4_K_M.gguf`，放 `models\diffusion_models`）+ Q4 GGUF 文本编码器（如 `Qwen3-VL-8B-Instruct-Q4_K_M.gguf`，放 `models\text_encoders`）+ 原 VAE，固定 8 步 / CFG 1 / 最长边 768，自动把文本编码器放 CPU 并加 `--lowvram`；Turbo 不减小模型体积（与基础模型同为 7B），省的是采样步数。需要先装 ComfyUI-GGUF 插件（`ComfyUI\custom_nodes` 下 `git clone https://github.com/city96/ComfyUI-GGUF`），8G 卡上一张通常 1~3 分钟。
 
-  选中方案会一起填入模型名和参数，手动改动模型 / 引导 / 最长边后显示为「自定义」（只改步数仍算同一方案）；方案右侧的「重置」可随时恢复当前方案的推荐值（改乱了也能找回）。工作流会按模型类型自动切换：Flux 用 UNET + DualCLIP + FluxGuidance + InpaintModelConditioning + DifferentialDiffusion（与 ComfyUI 官方 flux_fill_inpaint_example 连法一致：20 步 / 引导 30 / euler + normal / cfg 1 / denoise 1，负面条件用 ConditioningZeroOut），Qwen-Image 2.1 用 UNET + CLIPLoader（type `qwen_image`）+ TextEncodeQwenImage21（参考图 + 空 latent，按官方编辑 blueprint 连法；模型重绘整块 ROI，遮罩只在渲染端贴回时使用）。遮罩几何和贴回逻辑在所有引擎上完全一致（原图分辨率外扩 3px、贴回 1px 羽化），不再为某个模型额外加处理。高级项可填随机种子（-1 每次随机，固定值可复现结果）和负面提示词（一般留空；Qwen 的 CFG 默认 4，低于 3 时提示词几乎不生效）。旧配置里 Flux 的 12 步 / `simple` 会自动跟到 20 步 / `normal`，自己改过其它步数的保持不变；插件较多时首次启动和首次生成可能要 1~5 分钟
-- 本地模式下操作条第二行新增「步数」下拉：推荐值来自各配置方案内置的常用步数（Flux 8 / 12 / 20，Qwen 8 / 12 / 25）；选中后立即保存，下一次点「应用」生效，不用重启 ComfyUI。设置里的步数输入也带同一组推荐值，仍可手动填其它数值；不在方案里的值会在下拉里显示为「自定义」
-- 本地提示词的写法跟着模型类型走（设置里会显示当前模型的要求）：Flux 要写「正向提示词」，直接描述这里应该是什么，例如 `red brick wall` / `green grass` / `blue sky`；Qwen-Image 2.1 是编辑模型，可以直接写动作（`去掉水印` / `remove the watermark`），也可以写这里应该是什么；提示词按原文交给模型、不再套固定句式，模型重绘整块 ROI，软件只把遮罩内的像素贴回。Flux 只写 `clean background`，或者写成 `remove the ball` / `去掉球` 这类动作，模型会自行发挥，容易生成人物、图案或色块；应用前会检查并提示修改，Qwen-Image 2.1 只要求提示词不为空。满屏平铺的重复水印建议一次把所有水印都涂进遮罩再应用：只涂其中一处时，Flux 会把周围的重复水印当成纹理延续进洞里。中英文都能填，但英文通常更稳；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译后弹窗对照确认再应用。
+  选中方案会一起填入模型名、加载方式、省显存选项和参数，手动改动模型 / 引导 / 最长边后显示为「自定义」（只改步数仍算同一方案）；方案右侧的「重置」可随时恢复当前方案的推荐值（改乱了也能找回）。每个方案在 `main/comfyui-workflows.js` 里对应一套独立流程（`flux-fill-fp8` / `qwen-image-2.1-int8` / `qwen-image-2.1-turbo-gguf` 等），配置里保存流程 id，主进程按 id 精确分发，不再用 `arch === 'qwen'` 之类的方式现场组合，所以换成 Turbo 或 Flux 时不会残留上一个模型的采样参数：Flux 流程用 UNET + DualCLIP + FluxGuidance + InpaintModelConditioning + DifferentialDiffusion（与 ComfyUI 官方 flux_fill_inpaint_example 连法一致：20 步 / 引导 30 / euler + normal / cfg 1 / denoise 1，负面条件用 ConditioningZeroOut），Qwen 普通流程用 UNET + CLIPLoader（type `qwen_image`）+ TextEncodeQwenImage21 + KSampler（参考图 + 空 latent，按官方编辑 blueprint 连法），Qwen Turbo 流程改用 RandomNoise + CFGGuider + KSamplerSelect + ManualSigmas + SamplerCustomAdvanced（固定 8 步 sigma 表、CFG 1）；加载方式选 GGUF 时整套加载节点都换成 ComfyUI-GGUF 的 `UnetLoaderGGUF` / `CLIPLoaderGGUF`（Flux 为 `DualCLIPLoaderGGUF`），缺少插件会在检测时直接提示。点「检测连接」或「启动本地 AI」后会通过 ComfyUI 的 `/object_info` 检查当前流程需要的节点和模型：缺哪个节点、缺哪个模型、应该放到哪个目录都会列出来，并显示 ComfyUI 在该目录实际找到的文件；点「应用」前也会再查一次，不通过就直接返回可读提示，不会等到跑一半才报原始错误。遮罩几何和贴回逻辑在所有流程上完全一致（原图分辨率外扩 3px、贴回 1px 羽化）。高级项可填随机种子（-1 每次随机，固定值可复现结果）和负面提示词（一般留空；Qwen 普通流程的 CFG 默认 4，低于 3 时提示词几乎不生效；Turbo 固定 CFG 1，负面提示词不参与计算）。旧配置里 Flux 的 12 步 / `simple` 会自动跟到 20 步 / `normal`，自己改过其它步数的保持不变；旧配置没有流程 id 时会按模型名和加载方式推断一次，保存后写回配置。插件较多时首次启动和首次生成可能要 1~5 分钟
+- 本地模式下操作条第二行新增「步数」下拉：推荐值来自各配置方案内置的常用步数（Flux 8 / 12 / 20，Qwen int8 8 / 12 / 25，Qwen Turbo 固定 8）；选中后立即保存，下一次点「应用」生效，不用重启 ComfyUI。设置里的步数输入也带同一组推荐值，仍可手动填其它数值；不在方案里的值会在下拉里显示为「自定义」，Turbo 流程会锁定 8 步
+- 本地提示词的写法跟着模型类型走（设置里会显示当前模型的要求）：Flux 要写「正向提示词」，直接描述这里应该是什么，例如 `red brick wall` / `green grass` / `blue sky`；不要写 `remove the ball` / `去掉球` 这类动作，也不要只写 `clean background`，满屏平铺的重复水印要一次全部涂进遮罩，否则模型会把周围水印当成纹理延续进洞里。Qwen-Image 2.1 没有遮罩输入，模型会重画整块 ROI，所以提示词要按整块区域描述（例如 `remove the watermark and fill the area with the surrounding texture`），不能只写「去掉水印」；软件只把遮罩内的结果贴回，遮罩外保持原图。中英文都能填，但英文通常更稳；中文可点提示词旁的「EN」翻译成英文，默认用内置词库 + MyMemory（无需 Key，长句才联网），也可在翻译确认框里切换成仅词库（完全离线）或百炼 AI；翻译后弹窗对照确认再应用。
 - 本地 AI 生成时显示采样步数：由本软件启动或接管的 ComfyUI 会把 tqdm 进度写进 `comfyui.log`，界面显示「生成中 4/12 步（33%）」；用外部启动器开的 ComfyUI 没有这份日志，退回显示已耗时，不影响生成。
 - 未运行时点「应用」会按设置自动启动本地 AI（可在设置关闭自动启动；开启本地 AI 开关时始终会自动检查并启动服务），也可先手动启动或使用整合包自带的启动器，再点「检测连接」。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开软件可直接复用；重新打开时如果它还在启动，会显示「启动中」并等待，不会重复拉起第二个实例。需要释放显存时到「本地 AI 设置」点「停止」。Windows 下启动时会隐藏 ComfyUI 控制台，插件安装依赖也不会弹出 Python 黑框。本地提示词单独记忆，建议使用英文
-- 本地 AI 同样只把遮罩附近的 ROI 和遮罩发送给 ComfyUI；遮罩在所有引擎上都按原图分辨率统一外扩 3px，保持黑白二值，结果按同一遮罩在原图分辨率上贴回（边缘只留 1px 羽化），并自动对齐返回图和原图的明暗、颜色；质量档位与蓝色「参考」笔刷不生效。显存不足时降低「最长边」、关闭其他占用显卡的程序
-- 上传给 ComfyUI 的 ROI 原图和遮罩在生成结束后删除；结果图保留在 ComfyUI 的 `temp` 目录，所以 ComfyUI 网页端右侧 history 里还能点开预览这次结果；只保留最近 2 天，每次启动软件时清理一次（记录在应用数据目录的 `comfyui-temp.json`，只删本软件生成的文件）。history 只存在内存，重启 ComfyUI 后就清空。工作流以 API 格式提交，不会出现在 ComfyUI 的画布或工作流列表里
+- 本地 AI 同样只把遮罩附近的 ROI 发送给 ComfyUI（Flux 还会上传遮罩；Qwen 没有遮罩输入，只按 ROI 编辑）；遮罩在所有引擎上都按原图分辨率统一外扩 3px，保持黑白二值，结果按同一遮罩在原图分辨率上贴回（边缘只留 1px 羽化），并自动对齐返回图和原图的明暗、颜色；质量档位与蓝色「参考」笔刷不生效。显存不足时降低「最长边」、关闭其他占用显卡的程序；8G 显卡用 Qwen-Image 2.1 Turbo GGUF 方案（文本编码器放 CPU + `--lowvram`，最长边 768、固定 8 步）
+- 上传给 ComfyUI 的 ROI 原图（以及 Flux 流程的遮罩）在生成结束后删除；结果图保留在 ComfyUI 的 `temp` 目录，所以 ComfyUI 网页端右侧 history 里还能点开预览这次结果；只保留最近 2 天，每次启动软件时清理一次（记录在应用数据目录的 `comfyui-temp.json`，只删本软件生成的文件）。history 只存在内存，重启 ComfyUI 后就清空。工作流以 API 格式提交，不会出现在 ComfyUI 的画布或工作流列表里
 - 结束按 `Esc`、右键「退出内容填充」或点操作条退出按钮退出
 - 已知限制：强结构（人脸、长直线）的大面积移除效果有限；多个相距很远的孔洞会合并处理；超过 4000 万像素的图片暂不支持；AI 模式下质量档位与蓝色「参考」笔刷不生效
 
@@ -110,7 +111,7 @@
 | `Ctrl+X`       | 移动到 `_moved` | `Ctrl+P`            | 标记当前图片               |
 | `Ctrl+A`       | 格式转换         | `Ctrl+S`            | 旋转后保存                |
 | `Ctrl+F`       | 全屏           | `Ctrl+D` / `Delete` | 删除                   |
-| `Ctrl+Shift+D` | 截屏           | `Ctrl+←` / `Ctrl+→` | 左旋 / 右旋              |
+| `Ctrl+Shift+A` / `Ctrl+Alt+A` | 截屏           | `Ctrl+←` / `Ctrl+→` | 左旋 / 右旋              |
 | `空格`           | GIF 播放/暂停    | `Alt+B`             | 相框模式                 |
 | `Alt+N`        | 原图模式         | `Alt+M`             | 漫画模式                 |
 | `Alt+X`        | 筛选模式         | `←` / `→`           | 上一张 / 下一张            |
@@ -161,7 +162,8 @@ picsee/
 ├── styles.css                 # 样式
 ├── main/                      # 主进程功能模块：云端 / 本地 AI 填充、内容填充配置与记录
 │   ├── ai-inpaint.js          # 云端 AI 填充：通义万相局部重绘
-│   ├── comfyui.js             # 本地 AI 填充：ComfyUI 启停、Flux Fill / Qwen-Image 2.1 / SD 工作流与结果下载
+│   ├── comfyui.js             # 本地 AI 填充：ComfyUI 启停、配置读写、就绪检查、结果下载
+│   ├── comfyui-workflows.js   # 本地 AI 的模型方案与工作流：一个方案一套流程（Flux / Qwen int8 / Qwen Turbo GGUF）
 │   ├── inpaint.js             # 内容填充原生插件加载入口
 │   ├── inpaint-prefs.js       # 内容填充共享配置：AI 提示词 / 提示词历史 / 整图上传 / 翻译方式（多开共用）
 │   ├── inpaint-mask.js        # 最近一次遮罩记录：同一张图再次进入时自动恢复

@@ -1042,6 +1042,8 @@ async function HandleInvoke(msg) {
                 return Comfyui.SaveConfig(msg)
             case 'comfyui-status':
                 return await Comfyui.Status()
+            case 'comfyui-check-ready':
+                return await Comfyui.CheckReady(msg)
             case 'comfyui-start':
                 return await Comfyui.Start()
             case 'comfyui-stop':
