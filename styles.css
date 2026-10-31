@@ -454,6 +454,13 @@ body.cursor-none * { cursor: none !important; }
     stroke-linejoin: round;
 }
 
+/* 涂鸦 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
+   避免遮挡画笔区域或误点前进 / 删除。状态栏不参与，模式快捷按钮与信息都保持原样。 */
+body:has(#draw-bar:not(.hidden)) #toolbar,
+body:has(#wm-bar:not(.hidden)) #toolbar,
+body:has(#inpaint-bar:not(.hidden)) #toolbar,
+body:has(#icon-mask-layer:not(.hidden)) #toolbar { display: none !important; }
+
 /* 全屏时隐藏底部状态栏，视口占满整屏 */
 body.fullscreen #statusbar { display: none; }
 body.fullscreen #viewport { bottom: 0; }

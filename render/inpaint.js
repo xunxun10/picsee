@@ -144,9 +144,9 @@
     let brushMode = 'mask'       // 当前笔刷：mask = 移除（红），source = 参考（蓝）
     // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹只擦掉当前笔刷对应的笔迹
     let eraseOn = false
-    // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发）。
-    // autoApplyLock 在 apply() 真正占用 busy 之前挡住新的落笔：AI 路径要先读配置 / 启动服务，
-    // 中间有 await 间隙，不挡的话会并发跑两次填充。
+    // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发），
+    // 只在普通填充下生效，AI 填充仍要手动点「应用」。状态只放内存，不写入配置。
+    // autoApplyLock 在 apply() 真正占用 busy 之前挡住新的落笔，避免两次填充并发。
     let repeatOn = false
     let autoApplyLock = false
     // 颜色范围：复用同一套笔迹结构，只在落笔时按原图颜色逐像素裁剪（移除 / 参考都适用）
@@ -407,7 +407,6 @@
                 aiPrompts: aiPromptValues,
                 aiFull: !!(aiFullEl && aiFullEl.checked),
                 translateMode: aiTranslateMode,
-                repeat: repeatOn,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
         // AI 提示词 / 整图上传 / 翻译方式同步到共享配置（防抖，避免每敲一个字都写文件）
@@ -555,7 +554,6 @@
                 aiPromptStored.cloud = true
             }
             if (o.aiFull === true && aiFullEl) aiFullEl.checked = true
-            if (o.repeat === true) setRepeatOn(true, false)
             if (['auto', 'offline', 'ai'].includes(o.translateMode)) aiTranslateMode = o.translateMode
             // AI 调用次数是「本次打开软件后」的统计，只放内存，不写入 localStorage，
             // 避免多实例各自缓存导致次数不一致。
@@ -2953,7 +2951,11 @@
         }
         if (saveEl) saveEl.disabled = locked || !resultPatches.length
         if (brushEl) brushEl.disabled = locked
-        if (repeatEl) repeatEl.disabled = locked
+        if (repeatEl) {
+            // 多次应用只在普通填充下生效：AI 模式要手动点「应用」，避免连续调用模型
+            repeatEl.disabled = locked || aiAnyOn()
+            repeatEl.title = repeatTitle()
+        }
         // AI 模式由模型处理，质量档位和蓝色参考笔刷都不参与，直接置灰避免误解
         if (qualityEl) {
             qualityEl.disabled = busy || aiAnyOn()
@@ -3209,9 +3211,10 @@
         }
     }
     // 多次应用：在松开鼠标后自动跑一次 apply()。先置 autoApplyLock 再调用，
-    // 因为 AI 路径在 busy = true 之前还有读配置 / 启动服务的 await，期间不能继续落笔。
+    // apply() 还没真正占用 busy 的间隙里不能继续落笔，否则可能并发跑两次填充。
     function autoApplyAfterStroke() {
-        if (!repeatOn || autoApplyLock || busy) return
+        // 只在普通填充（本机 PatchMatch）下自动应用：AI 填充按次调用，必须手动确认
+        if (!repeatOn || aiAnyOn() || autoApplyLock || busy) return
         if (!maskStrokes.length || !maskBox) return
         autoApplyLock = true
         updateButtons()
@@ -4723,17 +4726,22 @@
         scheduleSync()
     }
     // 多次应用开关：开启后每次松开鼠标自动应用本次涂的移除区域（参考 / 擦除笔迹不触发）。
-    // 状态记在 localStorage，下次进入内容填充仍保持；persist = false 用于加载配置时回填。
-    function setRepeatOn(on, persist) {
+    // 只在普通填充下生效（AI 填充需要手动确认、按次调用），状态只放内存不写 localStorage。
+    function repeatTitle() {
+        if (aiAnyOn()) {
+            return '多次应用只在普通填充下生效；AI 填充会按次调用模型，请手动点「应用」确认'
+        }
+        return repeatOn
+            ? '多次应用已开启：每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不触发。再点一次关闭'
+            : '多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发'
+    }
+    function setRepeatOn(on) {
         repeatOn = !!on
         if (repeatEl) {
             repeatEl.classList.toggle('on', repeatOn)
             repeatEl.setAttribute('aria-pressed', repeatOn ? 'true' : 'false')
-            repeatEl.title = repeatOn
-                ? '多次应用已开启：每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不触发。再点一次关闭'
-                : '多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发。AI 填充会按次调用，确认计费后再用'
+            repeatEl.title = repeatTitle()
         }
-        if (persist !== false) saveCfg()
         if (active && !busy) {
             setStatus(repeatOn ? '多次应用已开启：松开鼠标即应用移除区域' : '多次应用已关闭')
         }
@@ -4773,6 +4781,8 @@
         colorRange = null
         updateColorRangeUi()
         setEraseOn(false)
+        // 多次应用不持久化：每次进入内容填充都默认关闭，避免下一次误触发自动应用
+        setRepeatOn(false)
         // 多开时另一个实例可能刚改过提示词 / AI 选项，进入填充前再读一次共享配置
         loadSharedPrefs()
         curStroke = null

@@ -2106,6 +2106,8 @@
             invoke: (msg) => API.Invoke(msg),
             getView: iconViewInfo,
         })
+        // 取景遮罩有自己的「生成 / 取消」按钮，底部工具栏让位
+        toolbar.classList.remove('show')
     }
 
     // 图标取景遮罩用的布局：显示尺寸、显示中心（视口坐标）与旋转步数。
@@ -2995,6 +2997,13 @@
         b.addEventListener('click', () => runAction(b.dataset.act))
         b.addEventListener('mousedown', (e) => e.preventDefault())
     })
+    // 涂鸦 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
+    // 否则鼠标移到画面下方涂抹时会挡住画笔区域，还容易误点前进 / 删除等按钮。
+    function isModeWithOwnBar() {
+        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive()) return true
+        const iconLayer = document.getElementById('icon-mask-layer')
+        return !!(iconLayer && !iconLayer.classList.contains('hidden'))
+    }
     function runAction(act) {
         switch (act) {
             case 'pre': toPre(); break
@@ -3009,6 +3018,10 @@
             case 'drawline':
             case 'watermark':
             case 'inpaint': runCmd(act); break
+        }
+        // 从工具栏 / 状态栏按钮进入模式后立刻收起工具栏，避免它停在画面底部
+        if (act === 'drawline' || act === 'watermark' || act === 'inpaint') {
+            if (isModeWithOwnBar()) toolbar.classList.remove('show')
         }
     }
     // 菜单项：父项（cm-parent）仅悬停展开子菜单；子项按 data-mode 切模式、按 data-cmd 执行命令
@@ -3294,12 +3307,39 @@
     })
 
     // ============ 工具栏自动显示 ============
+    // 触发区域只覆盖工具栏按钮本身的横向范围（居中），不再整个窗口底部一条都能弹出：
+    // 从底部左侧 / 右侧划过不会打扰。工具栏是 display:none 时 offsetWidth 为 0，
+    // 首次需要时临时以不可见方式布局一次量出宽度，之后缓存；窗口尺寸变化时重新量。
+    let toolbarW = 0
+    function toolbarWidth() {
+        if (toolbarW) return toolbarW
+        if (toolbar.classList.contains('show')) {
+            toolbarW = toolbar.offsetWidth || 0
+            return toolbarW
+        }
+        const prevDisplay = toolbar.style.display
+        const prevVisibility = toolbar.style.visibility
+        toolbar.style.visibility = 'hidden'
+        toolbar.style.display = 'inline-block'
+        toolbarW = toolbar.offsetWidth || 0
+        toolbar.style.display = prevDisplay
+        toolbar.style.visibility = prevVisibility
+        return toolbarW
+    }
     VIEWPORT.addEventListener('mousemove', (e) => {
         // 截屏选择中不显示工具栏，避免遮挡选区与误点
         if (!selMask.classList.contains('hidden')) { toolbar.classList.remove('show'); return }
-        // 底部区域显示工具栏
-        const h = VIEWPORT.clientHeight
-        if (e.clientY > h - 70) toolbar.classList.add('show')
+        // 涂鸦 / 水印 / 内容填充 / 图标取景有自己的操作条，底部工具栏不再自动弹出
+        if (isModeWithOwnBar()) { toolbar.classList.remove('show'); return }
+        const vr = VIEWPORT.getBoundingClientRect()
+        const x = e.clientX - vr.left
+        const y = e.clientY - vr.top
+        // 底部 70px 内、且横向落在工具栏按钮所在的一条带里才弹出。
+        // 工具栏固定居中，这里用它的实际宽度（略放宽 24px 方便鼠标贴边）判断；
+        // 量不出来时按 640px 兜底，窗口更窄时就取整个视口宽度。
+        const band = Math.min(vr.width, Math.max(160, (toolbarWidth() || 640) + 24))
+        const inBand = Math.abs(x - vr.width / 2) <= band / 2
+        if (y > vr.height - 70 && inBand) toolbar.classList.add('show')
         else toolbar.classList.remove('show')
     })
 
@@ -3319,7 +3359,10 @@
         showIndexPic()
         updateModeIndicator()
     }
-    window.addEventListener('resize', resizeAnnot)
+    window.addEventListener('resize', () => {
+        toolbarW = 0   // 尺寸 / 缩放变化后重新量工具栏宽度（触发区域跟着它走）
+        resizeAnnot()
+    })
     init()
 
     let zoom_dummy = false
