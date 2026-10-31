@@ -7,9 +7,9 @@
  *     mask   Uint8Array，长度 >= width*height，非 0 表示需要填充的孔洞
  *     options.patch       补丁边长（奇数，默认 9）
  *     options.iterations  每层 EM 迭代次数（默认 8）
- *     options.maxLevels   金字塔最大层数（默认 5）
+ *     options.maxLevels   金字塔层数上限（默认 3，普通流程实际最多 4 层）
  *     options.feather     边界羽化像素（默认 2）
- *     options.sigma       投票锐度，越小越信任最相似补丁（默认 10）
+ *     options.sigma       投票锐度，越小越信任最相似补丁（默认 11）
  *     options.colorAdapt  是否按目标补丁已知区域做颜色校正（默认 true；关闭可保留源补丁原色）
  *     options.source      可选，长度 width*height 的 Uint8Array；非 0 表示“参考区域”，
  *                         提供后源补丁必须完全落在参考区域内（严格取样），ROI 也会扩展到参考区域
@@ -74,17 +74,21 @@ namespace {
 constexpr float kInf = std::numeric_limits<float>::max();
 
 struct Params {
+  // 默认值即界面上不再暴露的唯一档位：补丁 9、每层迭代 8、sigma 11、
+  // 金字塔最多 4 层（maxLevels=3 再 +1）。实测再加层会在粗层产生色偏 / 接缝，
+  // 而 patch / iterations 继续增大收益已接近 0。
   int patch = 9;
   int iterations = 8;
-  int maxLevels = 5;
+  int maxLevels = 3;
   int feather = 2;
-  float sigma = 10.0f;
+  float sigma = 11.0f;
   bool colorAdapt = true;
   bool enhanced = false;
   // 加强方案的结构初始化：按 Criminisi 优先级铺补丁。structureLevels 表示从最粗层
-  // 往下铺几层（1 = 只铺最粗层；2 会再铺一层，结构能延伸到更多细节）。
+  // 往下铺几层（1 = 只铺最粗层；3 会再铺两层，结构能延伸到更细的尺度）。
+  // 实测 3 层比 2 层更能把弯曲边界接顺，凸起 / 凹陷更少。
   bool structureInit = true;
-  int structureLevels = 2;
+  int structureLevels = 3;
   // 加强方案的粗层补丁增长速度：0 = 所有层同尺寸，1 = 每粗两层 +1，2 = 每粗一层 +1，
   // 3 = 只在最粗两层放大（默认；兼顾结构连续性和大面积纹理细节）
   int patchGrowth = 3;
@@ -427,11 +431,36 @@ inline float PatchDist(const Layer &layer, int x, int y, int sx, int sy, float b
   return sum;
 }
 
+// 只比较目标补丁里“真正已知”的像素。结构初始化阶段孔洞内还是最近邻猜出来的
+// 颜色，把它一起算进 SSD 会惩罚那些真正延续边界的补丁，导致边界被压平、出现
+// 台阶状的凸起 / 凹陷；这里只信孔洞外的像素，让结构先沿边界接进来。
+inline float PatchDistKnown(const Layer &layer, const std::vector<uint8_t> &known,
+                            int x, int y, int sx, int sy, float best, int r) {
+  float sum = 0.0f;
+  for (int dy = -r; dy <= r; ++dy) {
+    const int py = y + dy;
+    const uint8_t *a = layer.Px(x, py);
+    const uint8_t *b = layer.Px(sx, sy + dy);
+    const int span = r * 3;
+    for (int dx = -span; dx <= span; dx += 3) {
+      const int pxi = x + dx / 3;
+      if (!known[static_cast<size_t>(py) * layer.w + pxi]) continue;
+      const int d0 = static_cast<int>(a[dx]) - b[dx];
+      const int d1 = static_cast<int>(a[dx + 1]) - b[dx + 1];
+      const int d2 = static_cast<int>(a[dx + 2]) - b[dx + 2];
+      sum += static_cast<float>(d0 * d0 + d1 * d1 + d2 * d2);
+      if (sum >= best) return sum;
+    }
+  }
+  return sum;
+}
+
 // 加强方案的结构初始化：在“最近已知像素”底图上，按 Criminisi 的优先级顺序逐块拷贝
 // 源补丁。优先级 = 置信度 × 等照度项，等照度项让强边缘 / 长直线先被补上，
 // 结构会从孔洞边界向里延伸，而不是被最近邻初始化抹平。
-// 只在最粗层（孔洞像素很少）运行，代价可控；剩余未覆盖的像素沿用最近邻结果。
-// 源补丁先用平均色筛出一批接近的候选，再做 SSD；不随机抽样，相同输入结果可复现。
+// 只在较粗的几层（孔洞像素很少）运行，代价可控；剩余未覆盖的像素沿用最近邻结果。
+// 源补丁先用平均色筛出一批接近的候选，再只对目标补丁的已知像素做 SSD；
+// 不随机抽样，相同输入结果可复现。
 void StructureFill(Layer &layer, int r) {
   const int w = layer.w;
   const int h = layer.h;
@@ -606,7 +635,7 @@ void StructureFill(Layer &layer, int r) {
     float bestDist = kInf;
     auto trySource = [&](int sx, int sy) {
       if (!layer.SourceValid(sx, sy, r)) return;
-      const float d = PatchDist(layer, px, py, sx, sy, bestDist, r);
+      const float d = PatchDistKnown(layer, known, px, py, sx, sy, bestDist, r);
       if (d < bestDist) {
         bestDist = d;
         bx = sx;
@@ -1257,7 +1286,7 @@ InpaintResult RunInpaintOnce(const std::vector<uint8_t> &rgba, int width, int he
       coarse = Layer();  // 上一层用完即释放，降低峰值内存
     }
     // 加强方案：按结构优先级铺补丁，强边缘 / 长直线先从边界接上。
-    // structureLevels 控制从最粗层往下铺几层，默认两层，结构能延伸得更远。
+    // structureLevels 控制从最粗层往下铺几层，默认三层，结构能延伸得更远。
     if (strong && params.structureInit && (top - level) < params.structureLevels) {
       StructureFill(layer, levelRadius);
     }
@@ -1576,7 +1605,7 @@ Napi::Value Inpaint(const Napi::CallbackInfo &info) {
 }
 
 Napi::Value Version(const Napi::CallbackInfo &info) {
-  return Napi::String::New(info.Env(), "1.2.0-patchmatch-strong");
+  return Napi::String::New(info.Env(), "1.3.1-edge-continuity");
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {

@@ -845,17 +845,6 @@ body.fullscreen #viewport { bottom: 0; }
     margin: 0;
     -webkit-appearance: none;
 }
-#inpaint-quality {
-    height: 24px;
-    margin-left: 4px;
-    padding: 0 2px;
-    border: 1px solid #b9b9b9;
-    border-radius: 3px;
-    background: #fff;
-    color: #333;
-    font-size: 12px;
-    vertical-align: middle;
-}
 /* 状态文字可能较长（错误信息），固定宽度避免切换「移除 / 参考」时整条操作条跳动；完整内容走 toast */
 #inpaint-status {
     display: inline-block;

@@ -2,9 +2,10 @@
 //
 // 交互：右键「内容填充」进入，直接用笔刷在画面上涂抹要移除的区域（红色半透明），
 // 顶部操作条可切换「移除 / 参考」笔刷：参考区域用蓝色涂抹，涂了以后原生只从蓝色区域找纹理；
-// 「擦除」是叠加在两个笔刷上的开关：开启后涂抹只擦掉当前笔刷对应的笔迹（移除擦红、参考擦蓝）；
+// 普通填充下（未开擦除）按住 Alt 涂抹会自动按参考笔刷处理，并先清掉上一次的蓝色参考区域；
+// 「擦除」是叠加在两个笔刷上的开关：开启后涂抹会同时擦掉经过的移除（红）与参考（蓝）笔迹；
 // 勾选「颜色范围」后只涂抹取色范围内（画笔圆圈里出现的颜色）的像素，移除 / 参考都适用；
-// 选择笔刷大小 / 质量后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
+// 选择笔刷大小后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
 // 开启「加强」（闪电图标）后插件在普通流程上再加结构优先初始化（Criminisi 优先级）、
 // 粗层更大补丁、独立迭代表和更宽羽化，结构和接缝更连贯但更慢；
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
@@ -15,7 +16,7 @@
 // 坐标与几何：
 //   - 三种笔迹保存在**原图自然方向**的同一张离屏 canvas（不随视图旋转），尺寸 = 全尺寸图片像素；
 //     用纯红 / 纯蓝区分，应用时按颜色拆成孔洞遮罩与参考遮罩，避免大图额外占一份 RGBA 内存；
-//     擦除笔迹不写颜色，重建时按目标颜色逐像素下调 alpha
+//     擦除笔迹不写颜色，重建时逐像素下调 alpha（红色和蓝色一起擦）
 //     屏幕坐标通过宿主注入的 normFromClient（含 90° 旋转换算）换算成归一化坐标后再乘原图尺寸，
 //     因此缩放 / 平移 / 旋转都不会让遮罩错位
 //   - 覆盖层 #inpaint-canvas 与视口等大，用与 #img-single 相同的中心 + 旋转把遮罩缩放贴上去
@@ -69,12 +70,8 @@
     // 画笔圈：深色外圈 + 白色内圈叠画，在明暗背景上都看得清（与编码质量无关）
     const CURSOR_RING_DARK = 'rgba(0, 0, 0, 0.85)'
     const CURSOR_RING_LIGHT = 'rgba(255, 255, 255, 0.95)'
-    // 质量档位直接映射到原生插件的参数；高质量在大图上明显更慢
-    const QUALITY = {
-        fast: { patch: 7, iterations: 5, sigma: 14, maxLevels: 5, feather: 2 },
-        normal: { patch: 9, iterations: 8, sigma: 10, maxLevels: 5, feather: 2 },
-        high: { patch: 11, iterations: 12, sigma: 8, maxLevels: 5, feather: 2 },
-    }
+    // 本机填充固定使用原生插件调好的单套参数（补丁 9 / 每层迭代 8 / sigma 11 /
+    // 最多 4 层金字塔），不再在界面上暴露档位；加强只切换 enhanced 流程。
     // 与 renderer / exif.js 的 RAW 列表保持一致：RAW 保存时输出 JPG
     const RAW_EXT = ['crw', 'cr2', 'nef', 'orf', 'raf', 'rw2', 'arw', 'dng']
     // AI 填充：万相局部重绘要求宽高在 512~4096 之间；上传前通常把长边压到 2048
@@ -133,18 +130,20 @@
     let maskW = 0, maskH = 0
     // 同一张全尺寸画布存三种笔迹：纯红 = 移除，纯蓝 = 参考，擦除不写颜色。
     // 单画布而非两张，避免 4000 万像素图多占一份 RGBA 内存；应用时按颜色拆成两个掩码。
-    // 擦除笔迹按落笔顺序在重建时用 destination-out 擦掉遮罩，不写进画布颜色。
+    // 擦除笔迹按落笔顺序在重建时用 destination-out 擦掉遮罩（红蓝一起擦），不写进画布颜色。
     let maskCanvas = null
     let maskBox = null           // 移除笔迹的外接框（原图像素），用于裁剪 ROI
     let sourceBox = null         // 参考笔迹的外接框，ROI 需要把它也包含进来
     let maskStrokes = []         // { points, width, kind: 'mask', seq }，坐标为原图像素
     let sourceStrokes = []       // { points, width, kind: 'source', seq }
-    let eraseStrokes = []        // { points, width, kind: 'erase', target: 'mask'|'source', seq }
+    let eraseStrokes = []        // { points, width, kind: 'erase', seq }，同时擦掉红色和蓝色笔迹
     let curStroke = null
     let strokeSeq = 0            // 三种笔迹共用的绘制顺序，撤销时按最后落笔回退
     let strokePointer = null     // 当前笔迹对应的指针 id，多指 / 多笔时不会互相打断
     let brushMode = 'mask'       // 当前笔刷：mask = 移除（红），source = 参考（蓝）
-    // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹只擦掉当前笔刷对应的笔迹
+    // 普通填充下按住 Alt 涂抹：本次临时按参考笔刷处理，并替换之前的蓝色参考区域（擦除开关开启时不生效，AI 模式不生效）
+    let altDown = false
+    // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹同时擦掉经过的红色和蓝色笔迹
     let eraseOn = false
     // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发），
     // 只在普通填充下生效，AI 填充仍要手动点「应用」。状态只放内存，不写入配置。
@@ -152,7 +151,7 @@
     let repeatOn = false
     let autoApplyLock = false
     // 加强：开启后把 options.enhanced 传给原生插件，走更慢但纹理 / 结构更连贯的算法。
-    // 与质量档位一样按实例记忆（localStorage），不随每次进入重置。
+    // 按实例记忆（localStorage），不随每次进入重置。
     let boostOn = false
     // 颜色范围：复用同一套笔迹结构，只在落笔时按原图颜色逐像素裁剪（移除 / 参考都适用）
     let colorRangeOn = false
@@ -175,7 +174,6 @@
     let bar = null
     let menuItem = null
     let brushEl = null
-    let qualityEl = null
     let statusEl = null
     let undoEl = null
     let clearEl = null
@@ -408,7 +406,6 @@
             capturePromptInput()
             localStorage.setItem(CFG_KEY, JSON.stringify({
                 brush: brushPx(),
-                quality: qualityEl.value,
                 boost: boostOn,
                 aiPrompt: aiPromptValues.cloud,
                 aiPrompts: aiPromptValues,
@@ -419,7 +416,7 @@
         // AI 提示词 / 整图上传 / 翻译方式同步到共享配置（防抖，避免每敲一个字都写文件）
         queueSharedPrefsSave()
     }
-    // 共享配置：只包含需要跨实例一致的 AI 相关项；笔刷大小、质量等仍按实例保存在 localStorage
+    // 共享配置：只包含需要跨实例一致的 AI 相关项；笔刷大小等仍按实例保存在 localStorage
     function sharedPrefsPayload() {
         capturePromptInput()
         return {
@@ -539,7 +536,6 @@
             const o = JSON.parse(localStorage.getItem(CFG_KEY) || 'null')
             if (!o) return
             if (isFinite(o.brush)) brushEl.value = clampNum(o.brush, BRUSH_MIN, BRUSH_MAX, BRUSH_DEF)
-            if (QUALITY[o.quality]) qualityEl.value = o.quality
             boostOn = o.boost === true
             const aps = o.aiPrompts && typeof o.aiPrompts === 'object' ? o.aiPrompts : null
             if (aps) {
@@ -1345,7 +1341,7 @@
             return
         }
         if (eraseOn) {
-            setStatus(brushMode === 'source' ? '擦除参考笔迹（蓝色）' : '擦除移除笔迹（红色）')
+            setStatus('擦除笔迹：参考（蓝）和移除（红）都会被擦掉')
             return
         }
         if (localAiOn()) {
@@ -1356,10 +1352,31 @@
         } else if (aiOn()) {
             setStatus(aiReady ? 'AI 填充：涂抹后点应用' : 'AI 填充：请先在「AI 设置」填写 API Key')
         } else if (colorRangeOn) {
-            setStatus(brushMode === 'source' ? '涂抹相近颜色（参考）' : '涂抹相近颜色（移除）')
+            setStatus(brushMode === 'source' || altDown
+                ? '涂抹相近颜色（参考，Alt 会替换旧参考）'
+                : '涂抹相近颜色（移除）；按住 Alt 涂抹参考区域')
         } else {
-            setStatus(brushMode === 'source' ? '涂抹参考区域（仅从这里取样）' : '涂抹要移除的区域')
+            setStatus(brushMode === 'source'
+                ? '涂抹参考区域（仅从这里取样）'
+                : '涂抹要移除的区域；按住 Alt 涂抹参考区域（替换旧参考）')
         }
+    }
+    function setAltDown(down) {
+        down = !!down
+        if (altDown === down) return
+        altDown = down
+        if (!active) return
+        if (!busy) {
+            // 按下时给一处提示；松开恢复当前模式的状态文字
+            if (down && !eraseOn && !aiAnyOn()) {
+                setStatus(brushMode === 'source'
+                    ? '按住 Alt 涂抹参考区域（会替换之前的参考）'
+                    : '按住 Alt：这一笔临时涂抹参考区域（会替换之前的参考）')
+            } else {
+                updateAiStatus()
+            }
+        }
+        scheduleSync()
     }
     function fitBarSoon() {
         if (!active) return
@@ -2657,9 +2674,9 @@
         }
         ctx.putImageData(out, x0, y0)
     }
-    // 擦除：只擦掉当前笔刷对应颜色的笔迹（target = 'mask' 擦红，'source' 擦蓝）。
-    // 用笔迹形状的 alpha 逐像素下调目标颜色的不透明度，另一种颜色的笔迹完全不受影响。
-    function eraseRanged(a, b, width, target) {
+    // 擦除：同时擦掉红色移除笔迹和蓝色参考笔迹。
+    // 用笔迹形状的 alpha 逐像素下调不透明度，经过的地方两种颜色一起变淡（略过透明像素）。
+    function eraseRanged(a, b, width) {
         if (!maskCanvas) return
         const ctx = maskCtx()
         if (!ctx) return
@@ -2693,30 +2710,28 @@
         }
         const shapeData = sctx.getImageData(0, 0, w, h).data
 
-        // 2) 只下调目标颜色的 alpha，另一种笔迹保持原样
+        // 2) 红色和蓝色笔迹一起下调 alpha
         const out = ctx.getImageData(x0, y0, w, h)
         const data = out.data
         for (let i = 0; i < data.length; i += 4) {
             const sa = shapeData[i + 3]
             if (!sa || data[i + 3] === 0) continue
-            const isMask = data[i] >= data[i + 2]
-            if (target === 'mask' ? !isMask : isMask) continue
             data[i + 3] = Math.round(data[i + 3] * (1 - sa / 255))
         }
         ctx.putImageData(out, x0, y0)
     }
     function paintStrokeDot(st, p) {
-        if (st.kind === 'erase') eraseRanged(p, p, st.width, st.target)
+        if (st.kind === 'erase') eraseRanged(p, p, st.width)
         else if (st.range) paintRanged(p, p, st.width, st.kind, st.range)
         else paintDot(maskCtx(), p, st.width, st.kind)
     }
     function paintStrokeSegment(st, a, b) {
-        if (st.kind === 'erase') eraseRanged(a, b, st.width, st.target)
+        if (st.kind === 'erase') eraseRanged(a, b, st.width)
         else if (st.range) paintRanged(a, b, st.width, st.kind, st.range)
         else paintSegment(maskCtx(), a, b, st.width, st.kind)
     }
     // 重画顺序：严格按落笔顺序重放三种笔迹。参考（蓝）用 destination-over 画在红色下面，
-    // 因此红色始终优先；擦除按落笔顺序、只擦掉自己对应的那种颜色。
+    // 因此红色始终优先；擦除按落笔顺序、红色和蓝色一起擦掉。
     // ===== 遮罩记录（只保留最近一次） =====
     // 笔迹存原图像素整数，点距本来就被过滤过；g 记录哪些点是“断笔”后的起点，
     // 恢复时才能保持多段笔迹不连成直线。格式与 main/inpaint-mask.js 对应。
@@ -2734,19 +2749,19 @@
         const out = []
         for (const st of maskStrokes) out.push(encodeStroke(st, 'm'))
         for (const st of sourceStrokes) out.push(encodeStroke(st, 's'))
-        for (const st of eraseStrokes) out.push(encodeStroke(st, st.target === 'source' ? 'es' : 'em'))
+        // 新旧记录都用 'em'：擦除现在不区分颜色，'es' 只作为旧记录的兼容读入
+        for (const st of eraseStrokes) out.push(encodeStroke(st, 'em'))
         return out
     }
     function decodeStroke(raw) {
         const kind = raw.k === 's' ? 'source' : (raw.k === 'em' || raw.k === 'es' ? 'erase' : 'mask')
-        const target = kind === 'erase' ? (raw.k === 'es' ? 'source' : 'mask') : null
         const gaps = {}
         if (Array.isArray(raw.g)) for (const i of raw.g) gaps[i] = true
         const points = []
         for (let i = 0; i + 1 < raw.p.length; i += 2) {
             points.push({ x: raw.p[i], y: raw.p[i + 1], gap: !!gaps[i / 2] })
         }
-        return { points: points, width: raw.w, kind: kind, target: target, seq: Number(raw.q) || 0 }
+        return { points: points, width: raw.w, kind: kind, seq: Number(raw.q) || 0 }
     }
     // 写入 / 清除最近一次遮罩；没有笔迹时删除记录，避免下次恢复出一张空遮罩
     function saveMaskNow() {
@@ -2925,12 +2940,14 @@
             ctx.lineWidth = 3
             ctx.stroke()
             // 启用颜色范围后内圈用取到的颜色，随时能看出当前按什么颜色涂抹；
-            // 擦除模式下内圈显示将被擦掉的颜色（红 = 移除，蓝 = 参考）
+            // 擦除模式下红蓝都会擦掉，内圈改用默认亮色，不再提示单一颜色；
+            // 普通模式下按住 Alt 时内圈变蓝，提示这一笔会作为参考区域。
+            const ringSource = !eraseOn && !aiAnyOn() && (altDown || brushMode === 'source')
             ctx.strokeStyle = eraseOn
-                ? (brushMode === 'source' ? SOURCE_COLOR : MASK_COLOR)
+                ? CURSOR_RING_LIGHT
                 : (colorRangeOn && colorRange && !colorRangeArmed
                     ? 'rgb(' + colorRange.r + ', ' + colorRange.g + ', ' + colorRange.b + ')'
-                    : CURSOR_RING_LIGHT)
+                    : (ringSource ? SOURCE_COLOR : CURSOR_RING_LIGHT))
             ctx.lineWidth = 1
             ctx.stroke()
             ctx.restore()
@@ -2964,13 +2981,6 @@
             repeatEl.disabled = locked || aiAnyOn()
             repeatEl.title = repeatTitle()
         }
-        // AI 模式由模型处理，质量档位和蓝色参考笔刷都不参与，直接置灰避免误解
-        if (qualityEl) {
-            qualityEl.disabled = busy || aiAnyOn()
-            qualityEl.title = aiAnyOn()
-                ? (localAiOn() ? '本地 AI 由 ComfyUI 模型处理，质量档位不生效' : 'AI 填充由服务端模型处理，质量档位不生效')
-                : '快速适合小瑕疵；标准适合大多数场景；高质量更慢'
-        }
         // 加强只作用于本机 PatchMatch；AI 模式下由模型处理，置灰避免误解
         if (boostEl) {
             boostEl.disabled = locked || aiAnyOn()
@@ -2983,7 +2993,7 @@
                 ? (localAiOn()
                     ? '本地 AI 填充只使用红色移除区域，不支持蓝色参考笔刷'
                     : 'AI 填充只使用红色移除区域，不支持蓝色参考笔刷')
-                : '涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样'
+                : '涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样。普通填充下按住 Alt 涂抹也会按参考笔刷处理，并直接替换之前的参考区域（擦除开关开启时不生效；多次应用下同样有效）'
         }
         if (aiEl) aiEl.disabled = busy
         if (aiSetEl) aiSetEl.disabled = busy
@@ -2994,7 +3004,7 @@
         if (aiStepEl) aiStepEl.disabled = busy || aiStepSaving || !!(localCfg && localCfg.turbo)
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
-        // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边）
+        // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边，开启后红蓝笔迹都会擦）
         if (eraseEl) eraseEl.disabled = busy
         // 颜色范围对移除 / 参考（以及 AI 模式的红色遮罩）都生效，处理中只置灰
         if (colorRangeEl) colorRangeEl.disabled = busy
@@ -3118,6 +3128,17 @@
         scheduleSync()
     }
 
+    // Alt 涂抹参考：每次重新指定取样范围。先清掉旧的蓝色参考笔迹，红色移除笔迹原样保留；
+    // 擦除笔迹会同时擦掉两种颜色，不再按参考 / 移除区分，因此保留它们即可（重建后仍会擦掉红蓝）。
+    // 返回是否真的清掉了内容，用于决定要不要刷新状态。
+    function clearReferenceStrokes() {
+        if (!sourceStrokes.length) return false
+        sourceStrokes = []
+        sourceBox = null
+        rebuildMask()
+        return true
+    }
+
     // ===== 指针交互 =====
     function onPointerDown(e) {
         if (!active || busy || autoApplyLock || e.button !== 0 || !maskCanvas) return
@@ -3132,17 +3153,22 @@
             e.preventDefault()
             return
         }
-        // 已有填充结果时继续涂抹：结果保持显示，笔迹从空白开始，只叠新笔迹
-        const isSource = brushMode === 'source'
+        // 普通填充下按住 Alt：临时改用参考笔刷，并清掉旧参考（多次应用下同样生效）。
+        // 擦除 / AI 模式保持原行为，避免把擦除动作或 AI 调用误当成重新选参考。
         const isErase = eraseOn
+        const altSource = !isErase && !aiAnyOn() && !!(e.altKey || altDown)
+        if (altSource) altDown = true
+        const replaced = altSource ? clearReferenceStrokes() : false
+        // 已有填充结果时继续涂抹：结果保持显示，笔迹从空白开始，只叠新笔迹
+        const isSource = !isErase && (altSource || brushMode === 'source')
         const width = brushFullPx()
         // 颜色范围只作用于移除 / 参考；擦除直接擦掉经过的笔迹
         const range = colorRangeOn && !isErase ? colorRange : null
         const start = { x: p.x, y: p.y, gap: false }
         curStroke = {
             points: [start], width, gap: false,
-            kind: isErase ? 'erase' : brushMode,
-            target: isErase ? brushMode : null,
+            kind: isErase ? 'erase' : (isSource ? 'source' : 'mask'),
+            altRef: altSource,
             seq: ++strokeSeq,
             range: range ? Object.assign({}, range) : null,
         }
@@ -3153,6 +3179,9 @@
         if (!isErase) {
             if (isSource) sourceBox = expandBox(sourceBox, start, width)
             else maskBox = expandBox(maskBox, start, width)
+        }
+        if (altSource) {
+            setStatus(replaced ? 'Alt：正在重新选择参考区域（已清除旧参考）' : 'Alt：正在选择参考区域')
         }
         try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         cursor = canvasPoint(e)
@@ -3184,6 +3213,8 @@
     }
     function onPointerMove(e) {
         if (!active) return
+        // 有些环境在按住 Alt 移动时不一定先给 keydown，以指针事件的 altKey 为准同步一次
+        if (!!e.altKey !== altDown) setAltDown(!!e.altKey)
         cursor = canvasPoint(e)
         if (!curStroke) {
             scheduleSync()
@@ -3218,6 +3249,9 @@
         updateButtons()
         saveMaskNow()
         scheduleSync()
+        if (ended.kind === 'source' && ended.altRef) {
+            setStatus('参考区域已更新（Alt 涂抹）；涂红色区域后再应用，松开时不会自动应用')
+        }
         // 多次应用：松开鼠标就应用本次新增的移除区域。参考 / 擦除笔迹、指针被系统取消都不触发
         if (repeatOn && ended.kind === 'mask' && !(e && e.type === 'pointercancel')) {
             autoApplyAfterStroke()
@@ -3323,7 +3357,8 @@
                 else if (source) source[i] = 1
             }
 
-            const options = Object.assign({}, QUALITY[qualityEl.value] || QUALITY.normal)
+            // 参数全部使用原生插件的默认值，界面不再提供质量档位
+            const options = {}
             // 加强：交给原生插件走增强流程（结构初始化 / 补丁尺寸 / 迭代 / 羽化都不同）
             if (boostOn) options.enhanced = true
             if (source) options.source = source
@@ -3373,13 +3408,13 @@
             refreshUnsaved()
             saveMaskNow()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
-            // 加强会跑多轮取平均，把轮数带出来，方便确认加强确实生效
+            // 加强会跑多轮并按接缝择优，把轮数带出来，方便确认加强确实生效
             const passes = boostOn && res.stats && res.stats.passes > 1 ? res.stats.passes : 0
             const boostNote = boostOn ? (passes ? '，加强 ' + passes + ' 轮' : '，加强') : ''
             setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') + boostNote +
-                (hadSource ? '，参考区域保留，可继续涂抹' : '，可保存或继续涂抹其他区域'))
+                (hadSource ? '，参考区域保留（按住 Alt 可重选）' : '，可保存或继续涂抹其他区域'))
             info('内容填充完成' + (boostOn ? '（加强' + (passes ? ' ' + passes + ' 轮' : '') + '）' : '') +
-                (ms ? '，用时 ' + ms + ' ms' : '') + (hadSource ? '；参考区域已保留' : ''))
+                (ms ? '，用时 ' + ms + ' ms' : '') + (hadSource ? '；参考区域已保留，按住 Alt 涂抹可替换' : ''))
         } catch (e) {
             info('填充失败：' + ((e && e.message) || e))
             setStatus('填充失败')
@@ -4728,7 +4763,7 @@
     }
 
     // 切换笔刷：mask = 移除（红），source = 参考（蓝）；AI 模式下只禁止参考笔刷。
-    // 擦除是独立开关，切换笔刷不会关掉它，擦除时按当前笔刷决定擦哪种颜色的笔迹。
+    // 擦除是独立开关，切换笔刷不会关掉它；擦除时红色和蓝色笔迹都会擦掉，与当前笔刷无关。
     function setBrushMode(mode) {
         brushMode = (mode === 'source' && !aiAnyOn()) ? 'source' : 'mask'
         if (modeMaskEl) {
@@ -4750,8 +4785,8 @@
             return '多次应用只在普通填充下生效；AI 填充会按次调用模型，请手动点「应用」确认'
         }
         return repeatOn
-            ? '多次应用已开启：每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不触发。再点一次关闭'
-            : '多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发'
+            ? '多次应用已开启：每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不触发（按住 Alt 涂抹可随时替换参考区域）。再点一次关闭'
+            : '多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发（按住 Alt 涂抹可随时替换参考区域）'
     }
     function setRepeatOn(on) {
         repeatOn = !!on
@@ -4771,8 +4806,8 @@
             return '加强只作用于本机填充；AI 填充由模型处理，不需要也无法使用加强'
         }
         return boostOn
-            ? '加强已开启：结构优先初始化 + 粗层更大补丁 + 更多迭代 + 两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，耗时约为普通的 3~4 倍；再点一次关闭'
-            : '加强（开关）：开启后在普通流程上增加结构优先初始化（强边缘 / 长直线先从边界接上）、粗层更大补丁、更多迭代，并用两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，耗时约为普通的 3~4 倍；只在普通填充下生效'
+            ? '加强已开启：结构优先初始化 + 粗层更大补丁 + 更多迭代 + 两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，弯曲边界更顺、凸起 / 凹陷更少，耗时约为普通的 3~4 倍；再点一次关闭'
+            : '加强（开关）：开启后在普通流程上增加结构优先初始化（强边缘 / 长直线先从边界接上）、粗层更大补丁、更多迭代，并用两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，弯曲边界更顺、凸起 / 凹陷更少，耗时约为普通的 3~4 倍；只在普通填充下生效'
     }
     function setBoostOn(on, quiet) {
         boostOn = !!on
@@ -4788,7 +4823,7 @@
                 : '已关闭加强：使用普通本机算法')
         }
     }
-    // 擦除开关：与「移除 / 参考」可任意组合，开启后涂抹擦掉当前笔刷对应的笔迹
+    // 擦除开关：与「移除 / 参考」可任意组合，开启后涂抹同时擦掉红色和蓝色笔迹
     function setEraseOn(on) {
         eraseOn = !!on
         if (eraseEl) {
@@ -4817,6 +4852,7 @@
         setLocalAiButton(false)
         updatePromptRow()
         setBrushMode('mask')
+        altDown = false
         // 颜色范围也每次进入重置：启用后必须先重新取色，避免沿用上一张图的颜色
         colorRangeOn = false
         colorRangeArmed = false
@@ -4907,6 +4943,7 @@
         eraseStrokes = []
         strokeSeq = 0
         setBrushMode('mask')
+        altDown = false
         setEraseOn(false)
         colorRangeOn = false
         colorRangeArmed = false
@@ -4965,7 +5002,6 @@
         bar = el('inpaint-bar')
         menuItem = document.querySelector('#ctxmenu .cm-item[data-cmd="inpaint"]')
         brushEl = el('inpaint-brush')
-        qualityEl = el('inpaint-quality')
         statusEl = el('inpaint-status')
         undoEl = el('inpaint-undo')
         clearEl = el('inpaint-clear')
@@ -5099,7 +5135,6 @@
             scheduleSync()
         })
         brushEl.addEventListener('input', scheduleSync)
-        qualityEl.addEventListener('change', saveCfg)
         undoEl.addEventListener('click', undo)
         clearEl.addEventListener('click', clear)
         applyEl.addEventListener('click', apply)
@@ -5505,6 +5540,16 @@
                 apply()
             }
         })
+        // Alt 状态只用于提示和画笔圈颜色，不拦截按键：真正落笔时还会读 pointerdown 的 altKey
+        window.addEventListener('keydown', (e) => {
+            if (!active || e.key !== 'Alt') return
+            if (document.querySelector('.modal:not(.hidden)')) return
+            setAltDown(true)
+        })
+        window.addEventListener('keyup', (e) => {
+            if (e.key === 'Alt') setAltDown(false)
+        })
+        window.addEventListener('blur', () => setAltDown(false))
 
         setBrushMode('mask')
         updateButtons()
