@@ -245,6 +245,7 @@
     let aiResultNoteEl = null
     let aiResultBgEl = null
     let aiResultMaskEl = null
+    let aiResultSplitEl = null
     let aiResultBaseTabEl = null
     let aiResultMaskTabEl = null
     let aiResultResultTabEl = null
@@ -258,6 +259,9 @@
     let aiViewSeq = 0            // 关闭 / 重开竞态保护
     let aiViewZoom = 0           // 0 = 适应窗口；否则是相对原图的放大倍数（1 = 100%）
     let aiViewPan = null         // 放大后拖动平移的起点
+    let aiViewSplit = 0.5        // 「对比原图」分隔线位置（0~1，左半边是原图）
+    let aiViewSplitDrag = false  // 正在拖动分隔线
+    let aiViewDrawRaf = 0        // 拖动时分隔线重绘合并到下一帧
 
     // 本地 AI（ComfyUI：Flux Fill / Qwen-Image 2.1 / SD Inpainting）
     let aiLocalEl = null
@@ -316,6 +320,9 @@
     let localCfgSeq = 0
     // 最近一次套用的内置方案：改模型 / 引导 / 最长边后下拉会变成「自定义」，重置仍能找回它
     let lastLocalPresetId = ''
+    // 用户主动选了「自定义（手动填写）」：保持自定义，不再自动回弹到匹配的内置方案，
+    // 同时解锁「模型类型 / 加载方式 / Turbo」三项（方案选中时它们是锁住的）
+    let localCustomPreset = false
     let localStatus = { state: 'stopped', running: false, starting: false, managed: false, pid: 0 }
     let localStartPending = false
     let localWatchTimer = 0
@@ -1796,11 +1803,16 @@
         const qwenVae = aiLocalQwenVaeEl ? aiLocalQwenVaeEl.value.trim() : ''
         const guidance = aiLocalGuidanceEl ? Number(aiLocalGuidanceEl.value) : NaN
         const maxSide = aiLocalMaxSideEl ? Number(aiLocalMaxSideEl.value) : NaN
+        // 省显存选项也算方案的一部分：12G 的 Turbo 方案（编码器留显卡、不加 --lowvram）
+        // 和 8G 方案（编码器放 CPU、加 --lowvram）模型与分辨率可能相同，靠这两项区分。
+        const textCpu = !!(aiLocalTextCpuEl && aiLocalTextCpuEl.checked)
+        const lowvram = !!(aiLocalLowvramEl && aiLocalLowvramEl.checked)
         for (const p of localPresets()) {
             if (!p || !p.workflow || p.workflow !== workflow) continue
             // 步数不再参与方案匹配：前台随时改步数（如 Qwen 25 → 12）仍然属于同一个方案，
             // 避免改个步数就掉到「自定义」；点「重置」仍会恢复方案推荐的步数。
             if (Number(p.guidance) !== guidance || Number(p.maxSide) !== maxSide) continue
+            if ((p.textDevice === 'cpu') !== textCpu || (!!p.lowvram) !== lowvram) continue
             if (arch === 'sd') {
                 if ((p.checkpoint || '') !== checkpoint) continue
             } else if (arch === 'qwen') {
@@ -1845,6 +1857,18 @@
             aiLocalNegativeEl.title = on ? 'Turbo 使用 CFG 1，负面提示词不参与计算' : ''
         }
         updateStepDatalist()
+    }
+    // 内置方案已经决定了流程（模型类型 + 加载方式 + Turbo 三者的组合）：选中方案时把这三项锁住，
+    // 避免让人以为能在方案上「叠加」修改；要手动组合先切到「自定义（手动填写）」。
+    function setFlowLocked(locked) {
+        for (const node of [aiLocalArchEl, aiLocalLoaderEl, aiLocalTurboEl]) {
+            if (!node) continue
+            if (node.dataset.flowTip == null) node.dataset.flowTip = node.title || ''
+            node.disabled = !!locked
+            node.title = locked
+                ? '由「配置方案」决定；要手动选择模型类型 / 加载方式 / Turbo，请先把方案切到「自定义（手动填写）」'
+                : node.dataset.flowTip
+        }
     }
     // 设置里只读显示当前模型对提示词的要求（提示词写法来自主进程的模型配置）
     function updateLocalPromptNote() {
@@ -1917,8 +1941,18 @@
     // 手动改了模型名 / 引导 / 最长边后同步下拉：匹配到内置方案就显示方案名，否则显示自定义
     function syncPresetFromFields() {
         if (!aiLocalPresetEl) return
+        // 用户主动选了「自定义」：保持自定义，不再因为字段刚好匹配就回弹到某个内置方案
+        if (localCustomPreset) {
+            aiLocalPresetEl.value = 'custom'
+            setFlowLocked(false)
+            setPresetNote('当前为自定义配置（流程：' + (localWorkflowName(localWorkflowId()) || '未识别') + '）：可以手动选择模型类型 / 加载方式 / Turbo，并填写模型名和参数。')
+            updatePresetResetState()
+            return
+        }
         const p = matchLocalPreset()
         aiLocalPresetEl.value = p ? p.id : 'custom'
+        // 匹配到方案说明流程由方案决定，锁住三项；变成自定义就解锁
+        setFlowLocked(!!p)
         if (p) {
             lastLocalPresetId = p.id
             setPresetNote('当前：' + p.name + '（流程：' + (p.workflowName || p.workflow || '未命名') + '；' + (p.note || '') + '）', 'ok')
@@ -1930,17 +1964,15 @@
     function applyLocalPreset(id) {
         const p = findLocalPreset(id)
         if (!p) {
-            const cur = matchLocalPreset()
-            if (cur) {
-                if (aiLocalPresetEl) aiLocalPresetEl.value = cur.id
-                lastLocalPresetId = cur.id
-                setPresetNote('当前：' + cur.name + '（流程：' + (cur.workflowName || cur.workflow || '未命名') + '；' + (cur.note || '') + '）', 'ok')
-            } else {
-                setPresetNote('自定义配置（流程：' + (localWorkflowName(localWorkflowId()) || '未识别') + '）：手动填写模型名和参数。')
-            }
+            // 「自定义（手动填写）」：保留当前字段，解锁流程三项，之后不再自动回弹到内置方案
+            localCustomPreset = true
+            if (aiLocalPresetEl) aiLocalPresetEl.value = 'custom'
+            setFlowLocked(false)
+            setPresetNote('自定义配置（流程：' + (localWorkflowName(localWorkflowId()) || '未识别') + '）：手动选择模型类型 / 加载方式 / Turbo，并填写模型名和参数。')
             updatePresetResetState()
             return
         }
+        localCustomPreset = false
         if (aiLocalPresetEl) aiLocalPresetEl.value = p.id
         lastLocalPresetId = p.id
         if (aiLocalArchEl) aiLocalArchEl.value = p.arch === 'sd' || p.arch === 'qwen' ? p.arch : 'flux'
@@ -1961,7 +1993,9 @@
         if (aiLocalGuidanceEl) aiLocalGuidanceEl.value = p.guidance
         if (aiLocalMaxSideEl) aiLocalMaxSideEl.value = p.maxSide
         syncTurboFields()
-        setPresetNote('已套用「' + (p.name || p.id) + '」：' + (p.note || '') + '。点「保存」后生效。', 'ok')
+        // 套用方案后锁住流程三项：它们已经由方案决定
+        setFlowLocked(true)
+        setPresetNote('已套用「' + (p.name || p.id) + '」：' + (p.note || '') + '。模型类型 / 加载方式 / Turbo 已由方案锁定，点「保存」后生效。', 'ok')
         setLocalDlgStatus('已套用配置方案，点「保存」后生效', 'ok')
         updatePresetResetState()
     }
@@ -1998,6 +2032,8 @@
         if (aiLocalSeedEl) aiLocalSeedEl.value = c.seed == null ? -1 : c.seed
         if (aiLocalNegativeEl) aiLocalNegativeEl.value = c.negative || ''
         aiLocalAutoStartEl.checked = c.autoStart !== false
+        // 每次打开都按已保存的配置重新判断：能对上内置方案就锁流程三项，自定义则解锁
+        localCustomPreset = false
         fillPresetOptions()
         syncPresetFromFields()
         setLocalDlgStatus(c.dir ? '' : '请先选择 ComfyUI 目录，再点「启动本地 AI」')
@@ -3572,6 +3608,192 @@
         }
         actx.putImageData(ai, 0, 0)
     }
+    // ===== 贴回前的几何对齐 =====
+    // Qwen-Image 这类编辑模型重绘整块 ROI 时，返回图的内容偶尔会比输入整体大 / 小 1% 左右
+    // （实测 1024×704 的砖墙 ROI 大约大 0.9%），直接按比例贴回，砖缝、窗框、瓷砖这类
+    // 直线会和原图错开几个像素。这里只用遮罩外的像素（模型应保留原内容）估一个很小的
+    // 「缩放 + 平移」，贴回前把返回图反向变换回来；估不出来、得分太低或偏移过大时按原样贴回。
+    function aiAlignGray(src, ww, wh, scale) {
+        const c = document.createElement('canvas')
+        c.width = ww
+        c.height = wh
+        const g = c.getContext('2d', { willReadFrequently: true })
+        g.imageSmoothingEnabled = true
+        if (scale && Math.abs(scale - 1) > 1e-6) {
+            // 工作坐标 x 对应返回图坐标 scale * x：放大时内容在画布上缩小，采样坐标变大
+            const kx = ww / src.width
+            const ky = wh / src.height
+            g.setTransform(kx / scale, 0, 0, ky / scale, 0, 0)
+            g.drawImage(src, 0, 0)
+        } else {
+            g.drawImage(src, 0, 0, ww, wh)
+        }
+        const d = g.getImageData(0, 0, ww, wh).data
+        const out = new Float32Array(ww * wh)
+        for (let i = 0; i < ww * wh; i++) {
+            // 透明处没有可对的内容，标记成 -1 跳过
+            if (d[i * 4 + 3] < 8) { out[i] = -1; continue }
+            out[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114
+        }
+        return out
+    }
+    // 遮罩外的采样点：缩到工作尺寸后，把紧贴遮罩的一圈排除（模型常会改到边缘）
+    function aiAlignPoints(mask, ww, wh, sub) {
+        const c = document.createElement('canvas')
+        c.width = ww
+        c.height = wh
+        const g = c.getContext('2d', { willReadFrequently: true })
+        g.imageSmoothingEnabled = true
+        g.drawImage(mask, 0, 0, ww, wh)
+        const d = g.getImageData(0, 0, ww, wh).data
+        const bad = new Uint8Array(ww * wh)
+        for (let i = 0; i < ww * wh; i++) bad[i] = d[i * 4] > 8 ? 1 : 0
+        const xs = []
+        const ys = []
+        for (let y = 1; y < wh - 1; y++) {
+            for (let x = 1; x < ww - 1; x++) {
+                const i = y * ww + x
+                if (bad[i] || bad[i - 1] || bad[i + 1] || bad[i - ww] || bad[i + ww]) continue
+                if ((x + y) % sub) continue
+                xs.push(x)
+                ys.push(y)
+            }
+        }
+        return { xs: Int32Array.from(xs), ys: Int32Array.from(ys) }
+    }
+    // 归一化互相关：只比结构，不受整体明暗 / 偏色影响
+    function aiAlignScore(bg, ag, ww, wh, pts, tx, ty) {
+        const xs = pts.xs
+        const ys = pts.ys
+        let sa = 0
+        let sb = 0
+        let saa = 0
+        let sbb = 0
+        let sab = 0
+        let n = 0
+        for (let i = 0; i < xs.length; i++) {
+            const y = ys[i] + ty
+            const x = xs[i] + tx
+            if (x < 0 || x >= ww || y < 0 || y >= wh) continue
+            const b = ag[y * ww + x]
+            if (b < 0) continue
+            const a = bg[ys[i] * ww + xs[i]]
+            sa += a
+            sb += b
+            saa += a * a
+            sbb += b * b
+            sab += a * b
+            n++
+        }
+        if (n < 64) return -1
+        const cov = sab - sa * sb / n
+        const va = saa - sa * sa / n
+        const vb = sbb - sb * sb / n
+        if (va <= 1e-6 || vb <= 1e-6) return -1
+        return cov / Math.sqrt(va * vb)
+    }
+    // 返回 { s, tx, ty }：base(x) ≈ ai(s * x + tx)；估不出可信结果时返回 null
+    function estimateAiAlign(aiCanvas, baseCanvas, mask, w, h) {
+        if (!aiCanvas || !baseCanvas || !mask || !w || !h) return null
+        const MIN_SCORE = 0.35
+        // 按长边缩到 scaleSide 附近，返回这一档的工作尺寸与采样点
+        function pass(longSide, scales, tRange, sub) {
+            const f = Math.max(1, Math.ceil(Math.max(w, h) / longSide))
+            const ww = Math.max(8, Math.round(w / f))
+            const wh = Math.max(8, Math.round(h / f))
+            const bg = aiAlignGray(baseCanvas, ww, wh, 1)
+            const pts = aiAlignPoints(mask, ww, wh, sub)
+            if (pts.xs.length < 200) return null
+            let best = null
+            for (let i = 0; i < scales.length; i++) {
+                const s = scales[i]
+                const ag = aiAlignGray(aiCanvas, ww, wh, s)
+                for (let ty = -tRange; ty <= tRange; ty++) {
+                    for (let tx = -tRange; tx <= tRange; tx++) {
+                        const sc = aiAlignScore(bg, ag, ww, wh, pts, tx, ty)
+                        if (!best || sc > best.score) {
+                            best = {
+                                score: sc,
+                                s,
+                                tx: tx * (w / ww) * s,
+                                ty: ty * (h / wh) * s,
+                            }
+                        }
+                    }
+                }
+            }
+            return best
+        }
+        // 1) 粗搜缩放（±3%）；2) 在粗结果附近细搜（±0.6%）
+        const scales1 = []
+        for (let s = 0.97; s <= 1.0301; s += 0.005) scales1.push(Math.round(s * 1e6) / 1e6)
+        const c1 = pass(256, scales1, 1, 2)
+        if (!c1) return null
+        const scales2 = []
+        for (let d = -0.006; d <= 0.0061; d += 0.0015) scales2.push(Math.round((c1.s + d) * 1e6) / 1e6)
+        const c2 = pass(512, scales2, 2, 2)
+        if (!c2) return null
+        // 3) 全分辨率整数平移微调（缩放保持不变；超大 ROI 仍按长边 2048 工作）
+        const f3 = Math.max(1, Math.ceil(Math.max(w, h) / 2048))
+        const ww3 = Math.max(8, Math.round(w / f3))
+        const wh3 = Math.max(8, Math.round(h / f3))
+        const step = Math.max(2, Math.round(Math.max(w, h) / 512))
+        const d = mask.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data
+        const xs = []
+        const ys = []
+        const rad = 2 * step
+        const lo = Math.max(f3 * 2, rad)
+        for (let y = lo; y < h - lo; y += step) {
+            for (let x = lo; x < w - lo; x += step) {
+                const i = (y * w + x) * 4
+                let bad = d[i] >= 128
+                if (!bad) {
+                    for (let k = -1; k <= 1 && !bad; k++) {
+                        for (let j = -1; j <= 1; j++) {
+                            if (d[((y + k * rad) * w + x + j * rad) * 4] >= 128) { bad = true; break }
+                        }
+                    }
+                }
+                if (bad) continue
+                xs.push(Math.round(x / f3))
+                ys.push(Math.round(y / f3))
+            }
+        }
+        if (xs.length >= 200) {
+            const pts = { xs: Int32Array.from(xs), ys: Int32Array.from(ys) }
+            const bg = aiAlignGray(baseCanvas, ww3, wh3, 1)
+            const ag = aiAlignGray(aiCanvas, ww3, wh3, c2.s)
+            const fx = Math.round(c2.tx / f3)
+            const fy = Math.round(c2.ty / f3)
+            let best = null
+            for (let ty = fy - 3; ty <= fy + 3; ty++) {
+                for (let tx = fx - 3; tx <= fx + 3; tx++) {
+                    const sc = aiAlignScore(bg, ag, ww3, wh3, pts, tx, ty)
+                    if (!best || sc > best.score) best = { score: sc, tx: tx * f3, ty: ty * f3 }
+                }
+            }
+            if (best) {
+                c2.score = best.score
+                c2.tx = best.tx
+                c2.ty = best.ty
+            }
+        }
+        if (c2.score < MIN_SCORE) return null
+        if (Math.abs(c2.s - 1) > 0.03 || Math.abs(c2.tx) > 8 * f3 || Math.abs(c2.ty) > 8 * f3) return null
+        return { s: c2.s, tx: c2.tx, ty: c2.ty }
+    }
+    // aligned(x) = ai(s * x + tx)：用 fillCanvas（基准 ROI）垫底，缩放后边缘缺的几像素不会变成透明
+    function warpAiAlign(aiCanvas, align, w, h, fillCanvas) {
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const g = c.getContext('2d')
+        if (fillCanvas) g.drawImage(fillCanvas, 0, 0)
+        g.imageSmoothingEnabled = true
+        g.setTransform(1 / align.s, 0, 0, 1 / align.s, -align.tx / align.s, -align.ty / align.s)
+        g.drawImage(aiCanvas, 0, 0)
+        return c
+    }
     function applyAiResultBg() {
         if (!aiResultViewEl) return
         const bg = (aiResultBgEl && aiResultBgEl.value) || 'checker'
@@ -3589,9 +3811,10 @@
         }
         return '这是' + (v.engine === 'local' ? '本地 AI（ComfyUI）' : '云端 AI') +
             '直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
-            '软件只把红色遮罩内的像素贴回原图（按原图分辨率合成，边缘 1px 羽化），并在贴回前自动对齐这张返回图和原图的明暗、颜色，' +
+            '软件只把红色遮罩内的像素贴回原图（按原图分辨率合成，边缘 1px 羽化），并在贴回前自动对齐这张返回图和原图的位置、明暗、颜色，' +
             '所以贴回结果会比这张图暗或亮一些；' +
             '遮罩外的原图以及返回图里的透明像素都会保留，阴影若落在遮罩外，把物体投影一起涂进红色区域再应用。' +
+            '勾选「对比原图」后左半边显示发送给 AI 的原图（ROI），拖动中间的竖线调整分界，可直接对照重绘前后。' +
             'Ctrl + 滚轮或下方「＋ / －」可放大到 100% 检查细节，双击图片在 100% 与适应窗口之间切换。'
     }
     function syncAiViewTabs() {
@@ -3610,6 +3833,13 @@
         }
         // 红色遮罩叠加只对返回图有意义：发送图本身没有遮罩，遮罩视图已经是遮罩本身
         if (aiResultMaskEl) aiResultMaskEl.disabled = aiViewMode !== 'result' || !(aiViewState && aiViewState.mask)
+        // 「对比原图」只在返回图视图、且确实有发送图时可用；切到发送图 / 遮罩时先停用，
+        // 勾选状态保留，切回返回图就恢复
+        if (aiResultSplitEl) {
+            const hasBase = !!(aiViewState && aiViewState.base)
+            aiResultSplitEl.disabled = aiViewMode !== 'result' || !hasBase
+            if (!hasBase) aiResultSplitEl.checked = false
+        }
         if (aiResultNoteEl) aiResultNoteEl.textContent = aiViewNoteText()
     }
     function setAiViewMode(mode) {
@@ -3683,6 +3913,75 @@
         const vr = aiResultViewEl.getBoundingClientRect()
         setAiViewZoom(cur * f, vr.left + vr.width / 2, vr.top + vr.height / 2)
     }
+    // ===== 对比原图：左半边显示发送给 AI 的 ROI 原图，右半边是返回图，中间竖线可拖动 =====
+    function aiViewCompareOn() {
+        return aiViewMode === 'result' && !!(aiResultSplitEl && aiResultSplitEl.checked && aiViewState && aiViewState.base)
+    }
+    // 指针在画布内的横向比例（0~1）
+    function aiViewFracX(clientX) {
+        if (!aiResultCanvasEl) return 0.5
+        const cr = aiResultCanvasEl.getBoundingClientRect()
+        if (!cr.width) return 0.5
+        return (clientX - cr.left) / cr.width
+    }
+    // 指针是否落在分隔线附近：按屏幕像素判断，放大 / 缩小时都容易抓到
+    function aiViewNearSplit(clientX) {
+        if (!aiViewCompareOn() || !aiResultCanvasEl) return false
+        const cr = aiResultCanvasEl.getBoundingClientRect()
+        if (!cr.width) return false
+        const dx = Math.abs(clientX - (cr.left + cr.width * aiViewSplit))
+        return dx <= Math.max(10, Math.min(18, cr.width * 0.02))
+    }
+    // 拖动分隔线时每个指针事件都重绘大图会很卡，合并到下一帧
+    function scheduleAiViewDraw() {
+        if (aiViewDrawRaf) return
+        aiViewDrawRaf = requestAnimationFrame(() => {
+            aiViewDrawRaf = 0
+            drawAiView()
+        })
+    }
+    // 分隔线 + 两侧标签 + 中间把手：白底深边，深浅画面上都看得清
+    function drawAiViewSplit(ctx, x, w, h) {
+        const lineW = Math.max(1, Math.round(w / 900))
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+        ctx.fillRect(x - lineW * 2, 0, lineW * 5, h)
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+        ctx.fillRect(x - lineW, 0, lineW * 2, h)
+        const fs = Math.max(12, Math.round(w * 0.018))
+        const pad = Math.round(fs * 0.4)
+        const gap = Math.round(fs * 0.7)
+        const left = '原图'
+        const right = 'AI 返回图'
+        ctx.font = '600 ' + fs + 'px sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'top'
+        const lw = ctx.measureText(left).width
+        const rw = ctx.measureText(right).width
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+        ctx.fillRect(gap, gap, lw + pad * 2, fs + pad * 2)
+        ctx.fillRect(w - gap - rw - pad * 2, gap, rw + pad * 2, fs + pad * 2)
+        ctx.fillStyle = '#fff'
+        ctx.fillText(left, gap + pad, gap + pad)
+        ctx.fillText(right, w - gap - rw - pad, gap + pad)
+        // 中间圆形把手 + 三条竖纹，提示这里可以拖动
+        const r = Math.max(12, Math.round(w * 0.018))
+        const cy = Math.round(h / 2)
+        ctx.beginPath()
+        ctx.arc(x, cy, r, 0, Math.PI * 2)
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+        ctx.fill()
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)'
+        ctx.lineWidth = Math.max(1, Math.round(r / 6))
+        ctx.stroke()
+        const step = Math.max(3, Math.round(r * 0.34))
+        ctx.beginPath()
+        for (let i = -1; i <= 1; i++) {
+            ctx.moveTo(x + i * step, cy - r * 0.42)
+            ctx.lineTo(x + i * step, cy + r * 0.42)
+        }
+        ctx.lineWidth = Math.max(1, Math.round(r / 7))
+        ctx.stroke()
+    }
     function drawAiView() {
         const st = aiViewState
         if (!st || !aiResultCanvasEl) return
@@ -3696,12 +3995,26 @@
         const ctx = aiResultCanvasEl.getContext('2d')
         ctx.clearRect(0, 0, w, h)
         ctx.drawImage(img, 0, 0, w, h)
+        // 对比原图：左半边换成发送给 AI 的 ROI 原图。两者尺寸偶尔差 1~2px，
+        // 统一铺到画布尺寸，分界线才对得齐
+        const compare = aiViewCompareOn()
+        const splitX = Math.round(w * Math.min(0.98, Math.max(0.02, aiViewSplit)))
+        if (compare) {
+            ctx.save()
+            ctx.beginPath()
+            ctx.rect(0, 0, splitX, h)
+            ctx.clip()
+            ctx.drawImage(st.base, 0, 0, w, h)
+            ctx.restore()
+        }
         if (aiViewMode === 'result' && aiResultMaskEl && aiResultMaskEl.checked && st.mask) {
             if (!st.overlay || st.overlay.width !== w || st.overlay.height !== h) {
                 st.overlay = buildAiMaskOverlay(st.mask, w, h)
             }
             if (st.overlay) ctx.drawImage(st.overlay, 0, 0)
         }
+        // 分界线最后画：红色遮罩叠上来也能看清
+        if (compare) drawAiViewSplit(ctx, splitX, w, h)
         applyAiViewZoom()
     }
     function closeAiResultView() {
@@ -3724,6 +4037,11 @@
         }
         if (aiResultViewEl) aiResultViewEl.classList.remove('zoomed')
         if (aiResultZoomValEl) aiResultZoomValEl.textContent = ''
+        if (aiViewDrawRaf) {
+            cancelAnimationFrame(aiViewDrawRaf)
+            aiViewDrawRaf = 0
+        }
+        aiViewSplitDrag = false
         aiViewZoom = 0
         aiViewPan = null
         if (aiResultDlg) aiResultDlg.classList.add('hidden')
@@ -3741,6 +4059,13 @@
         if (aiResultMaskEl) {
             aiResultMaskEl.checked = false
             aiResultMaskEl.disabled = !v.maskBytes
+        }
+        // 每次打开都从 50% 开始；没有发送图就禁用对比
+        aiViewSplit = 0.5
+        aiViewSplitDrag = false
+        if (aiResultSplitEl) {
+            aiResultSplitEl.disabled = !v.baseBytes
+            if (!v.baseBytes) aiResultSplitEl.checked = false
         }
         if (aiResultBgEl) aiResultBgEl.value = 'checker'
         applyAiResultBg()
@@ -4100,7 +4425,13 @@
             } catch (e) { /* 读像素失败时保留原透明通道 */ }
             // 贴回前先对齐返回图和原图的影调：云端只改遮罩内，通常估出来就是 0；
             // 本地模型（Flux 的 VAE 往返约 −7.5% 对比度、Qwen 按区域重绘）不修正会在平滑区域留下补丁状色块。
-            try { matchAiTone(aiResult, aiBase, mud.data, aw, ah) } catch (e) { /* 失败就按原样贴回 */ }
+            // 几何也先对齐：返回图偶尔整体大 / 小 1% 左右，直接按比例贴回会让砖缝等直线错开几像素。
+            let pasteAi = aiResult
+            try {
+                const align = estimateAiAlign(aiResult, aiBase, maskUpload, aw, ah)
+                if (align) pasteAi = warpAiAlign(aiResult, align, aw, ah, aiBase)
+            } catch (e) { /* 估计失败就按原样贴回 */ }
+            try { matchAiTone(pasteAi, aiBase, mud.data, aw, ah) } catch (e) { /* 失败就按原样贴回 */ }
 
             const patch = document.createElement('canvas')
             patch.width = rw
@@ -4117,7 +4448,7 @@
             crop.height = mbh
             const cctx = crop.getContext('2d')
             cctx.imageSmoothingEnabled = true
-            cctx.drawImage(aiResult,
+            cctx.drawImage(pasteAi,
                 mbx0 * aw / rw, mby0 * ah / rh, mbw * aw / rw, mbh * ah / rh,
                 0, 0, mbw, mbh)
             cctx.globalCompositeOperation = 'destination-in'
@@ -4564,6 +4895,7 @@
         aiResultNoteEl = el('ai-result-note')
         aiResultBgEl = el('ai-result-bg')
         aiResultMaskEl = el('ai-result-mask')
+        aiResultSplitEl = el('ai-result-split')
         aiResultBaseTabEl = el('ai-result-tab-base')
         aiResultMaskTabEl = el('ai-result-tab-mask')
         aiResultResultTabEl = el('ai-result-tab-result')
@@ -4658,6 +4990,7 @@
             el('ai-result-close').addEventListener('click', closeAiResultView)
             if (aiResultBgEl) aiResultBgEl.addEventListener('change', applyAiResultBg)
             if (aiResultMaskEl) aiResultMaskEl.addEventListener('change', drawAiView)
+            if (aiResultSplitEl) aiResultSplitEl.addEventListener('change', drawAiView)
             if (aiResultBaseTabEl) aiResultBaseTabEl.addEventListener('click', () => setAiViewMode('base'))
             if (aiResultMaskTabEl) aiResultMaskTabEl.addEventListener('click', () => setAiViewMode('mask'))
             if (aiResultResultTabEl) aiResultResultTabEl.addEventListener('click', () => setAiViewMode('result'))
@@ -4673,7 +5006,8 @@
                     const cur = aiViewZoom || aiViewFitScale()
                     setAiViewZoom(cur * (e.deltaY < 0 ? 1.25 : 1 / 1.25), e.clientX, e.clientY)
                 }, { passive: false })
-                aiResultViewEl.addEventListener('dblclick', () => {
+                aiResultViewEl.addEventListener('dblclick', (e) => {
+                    if (aiViewNearSplit(e.clientX)) return   // 分隔线上的双击留给拖动，不触发缩放
                     const size = aiViewImageSize()
                     if (!size) return
                     if (aiViewZoom) {
@@ -4683,9 +5017,19 @@
                         setAiViewZoom(1, vr.left + vr.width / 2, vr.top + vr.height / 2)
                     }
                 })
-                // 放大后按住拖动平移（适应窗口时不需要，交给默认行为）
+                // 分隔线可拖：先判断是不是在抓分隔线，再决定是否平移
                 aiResultViewEl.addEventListener('pointerdown', (e) => {
-                    if (!aiViewZoom || e.button !== 0) return
+                    if (e.button !== 0 || !aiViewState) return
+                    if (aiViewNearSplit(e.clientX)) {
+                        aiViewSplitDrag = true
+                        aiViewPan = null
+                        try { aiResultViewEl.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+                        aiResultViewEl.style.cursor = 'ew-resize'
+                        e.preventDefault()
+                        return
+                    }
+                    // 放大后按住拖动平移（适应窗口时不需要，交给默认行为）
+                    if (!aiViewZoom) return
                     aiViewPan = {
                         x: e.clientX,
                         y: e.clientY,
@@ -4696,17 +5040,30 @@
                     aiResultViewEl.style.cursor = 'grabbing'
                 })
                 aiResultViewEl.addEventListener('pointermove', (e) => {
-                    if (!aiViewPan) return
-                    aiResultViewEl.scrollLeft = aiViewPan.left - (e.clientX - aiViewPan.x)
-                    aiResultViewEl.scrollTop = aiViewPan.top - (e.clientY - aiViewPan.y)
+                    if (aiViewSplitDrag) {
+                        aiViewSplit = Math.min(0.98, Math.max(0.02, aiViewFracX(e.clientX)))
+                        scheduleAiViewDraw()
+                        return
+                    }
+                    if (aiViewPan) {
+                        aiResultViewEl.scrollLeft = aiViewPan.left - (e.clientX - aiViewPan.x)
+                        aiResultViewEl.scrollTop = aiViewPan.top - (e.clientY - aiViewPan.y)
+                        return
+                    }
+                    // 悬停在分隔线上时给出可拖动的指针，离开就恢复
+                    if (aiViewState) {
+                        aiResultViewEl.style.cursor = aiViewNearSplit(e.clientX) ? 'ew-resize' : ''
+                    }
                 })
-                const endPan = () => {
-                    if (!aiViewPan) return
+                const endDrag = () => {
+                    const wasSplit = aiViewSplitDrag
+                    aiViewSplitDrag = false
                     aiViewPan = null
                     aiResultViewEl.style.cursor = ''
+                    if (wasSplit) drawAiView()
                 }
-                aiResultViewEl.addEventListener('pointerup', endPan)
-                aiResultViewEl.addEventListener('pointercancel', endPan)
+                aiResultViewEl.addEventListener('pointerup', endDrag)
+                aiResultViewEl.addEventListener('pointercancel', endDrag)
             }
             // 弹窗内的按键不触发操作条的 Enter 应用 / Esc 退出
             aiResultDlg.addEventListener('keydown', (e) => {

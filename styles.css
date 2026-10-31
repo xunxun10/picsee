@@ -1174,6 +1174,17 @@ body.fullscreen #viewport { bottom: 0; }
     color: #333;
     font-size: 13px;
 }
+/* 选中内置方案时流程三项（模型类型 / 加载方式 / Turbo）由方案决定，置灰提示不可改；
+   步数 / 引导在 Turbo 下也走这里，避免看起来还能输入 */
+#dlg-ai-local select:disabled,
+#dlg-ai-local input[type="checkbox"]:disabled {
+    opacity: .55;
+    cursor: not-allowed;
+}
+#dlg-ai-local select:disabled {
+    background: #f2f2f2;
+    color: #777;
+}
 #dlg-ai-local .ai-preset-row select#ai-local-preset {
     display: inline-block;
     width: calc(100% - 82px);
