@@ -4,6 +4,7 @@
 // 顶部操作条可切换「移除 / 参考」笔刷：参考区域用蓝色涂抹，涂了以后原生只从蓝色区域找纹理；
 // 普通填充下（未开擦除）按住 Alt 涂抹会自动按参考笔刷处理，并先清掉上一次的蓝色参考区域；
 // 「擦除」是叠加在两个笔刷上的开关：开启后涂抹会同时擦掉经过的移除（红）与参考（蓝）笔迹；
+// 「复制」开启后第一次点击用画笔圆圈选源区域，之后每次点击把这块内容贴到鼠标位置（按住 Alt 重新选源）；
 // 勾选「颜色范围」后只涂抹取色范围内（画笔圆圈里出现的颜色）的像素，移除 / 参考都适用；
 // 选择笔刷大小后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
 // 开启「加强」（闪电图标）后插件在普通流程上再加结构优先初始化（Criminisi 优先级）、
@@ -17,6 +18,8 @@
 //   - 三种笔迹保存在**原图自然方向**的同一张离屏 canvas（不随视图旋转），尺寸 = 全尺寸图片像素；
 //     用纯红 / 纯蓝区分，应用时按颜色拆成孔洞遮罩与参考遮罩，避免大图额外占一份 RGBA 内存；
 //     擦除笔迹不写颜色，重建时逐像素下调 alpha（红色和蓝色一起擦）
+//   - 复制结果不写遮罩：按当前画笔大小截一块圆形源图，粘贴时作为一块已应用结果存进 resultPatches，
+//     与填充结果一起预览 / 保存 / 回退
 //     屏幕坐标通过宿主注入的 normFromClient（含 90° 旋转换算）换算成归一化坐标后再乘原图尺寸，
 //     因此缩放 / 平移 / 旋转都不会让遮罩错位
 //   - 覆盖层 #inpaint-canvas 与视口等大，用与 #img-single 相同的中心 + 旋转把遮罩缩放贴上去
@@ -70,6 +73,10 @@
     // 画笔圈：深色外圈 + 白色内圈叠画，在明暗背景上都看得清（与编码质量无关）
     const CURSOR_RING_DARK = 'rgba(0, 0, 0, 0.85)'
     const CURSOR_RING_LIGHT = 'rgba(255, 255, 255, 0.95)'
+    // 复制：源区域 / 粘贴区域都是画笔圆圈大小；大图缩得很小时按原图像素换算会非常大，
+    // 给一个上限，避免一次粘贴就占用上百 MB 的画布内存（超出时复制区域略小于画笔圈）。
+    const COPY_MAX_SIZE = 2048
+    const COPY_FEATHER = 1
     // 本机填充固定使用原生插件调好的单套参数（补丁 9 / 每层迭代 8 / sigma 11 /
     // 最多 4 层金字塔），不再在界面上暴露档位；加强只切换 enhanced 流程。
     // 与 renderer / exif.js 的 RAW 列表保持一致：RAW 保存时输出 JPG
@@ -143,6 +150,16 @@
     let brushMode = 'mask'       // 当前笔刷：mask = 移除（红），source = 参考（蓝）
     // 普通填充下按住 Alt 涂抹：本次临时按参考笔刷处理，并替换之前的蓝色参考区域（擦除开关开启时不生效，AI 模式不生效）
     let altDown = false
+    // 复制（仿制图章）：开启后第一次点击选择源区域（画笔圆圈范围），之后每次点击都把源内容贴到
+    // 鼠标位置；按住 Alt 点击可随时重新选择源区域。复制直接写入已应用结果，和填充一起预览 / 保存 / 回退。
+    let copyOn = false
+    let copySrc = null           // 源区域中心（原图像素）
+    let copySrcCanvas = null     // 按当前笔刷大小截好的源图（圆形透明边）
+    let copySrcSize = 0
+    let copySrcVersion = -1      // 已应用结果数量；变化后源图需要按新的可见画面重截
+    let copyHover = null         // 鼠标所在的原图像素位置（复制预览跟随鼠标）
+    let copyNudged = false       // 用方向键微调过位置：预览与下一次粘贴都用微调后的位置，鼠标再移动即复位
+    let copyPointer = null       // 最近一次指针位置（覆盖层坐标），用于判断点击是否还在微调时的原处
     // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹同时擦掉经过的红色和蓝色笔迹
     let eraseOn = false
     // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发），
@@ -182,6 +199,7 @@
     let modeMaskEl = null
     let modeSourceEl = null
     let eraseEl = null
+    let copyEl = null
     let colorRangeEl = null
     let colorChipEl = null
     let repeatEl = null
@@ -1336,6 +1354,16 @@
     }
     function updateAiStatus() {
         if (!active || busy) return
+        if (copyOn) {
+            if (copySrc) {
+                setStatus(altDown
+                    ? '按住 Alt：点击画面重新选择复制区域'
+                    : '复制：移动鼠标预览，点击放置（方向键可 1px 微调，按住 Alt 重新选源）')
+            } else {
+                setStatus(altDown ? '按住 Alt：点击画面选择复制区域' : '复制：点击画面选择要复制的区域')
+            }
+            return
+        }
         if (colorRangeOn && colorRangeArmed) {
             setStatus('点击画面取色（颜色范围）')
             return
@@ -1368,7 +1396,9 @@
         if (!active) return
         if (!busy) {
             // 按下时给一处提示；松开恢复当前模式的状态文字
-            if (down && !eraseOn && !aiAnyOn()) {
+            if (down && copyOn) {
+                setStatus('按住 Alt：点击画面重新选择复制区域')
+            } else if (down && !eraseOn && !aiAnyOn()) {
                 setStatus(brushMode === 'source'
                     ? '按住 Alt 涂抹参考区域（会替换之前的参考）'
                     : '按住 Alt：这一笔临时涂抹参考区域（会替换之前的参考）')
@@ -2928,6 +2958,8 @@
             ctx.drawImage(maskCanvas, -dw / 2, -dh / 2, dw, dh)
             ctx.globalAlpha = 1
         }
+        // 复制：源区域虚线圈 + 跟随鼠标的粘贴预览
+        drawCopyOverlay(ctx, dw / maskW, dw, dh)
         ctx.restore()
 
         // 画笔圈：处理中不显示，避免遮挡
@@ -2941,8 +2973,10 @@
             ctx.stroke()
             // 启用颜色范围后内圈用取到的颜色，随时能看出当前按什么颜色涂抹；
             // 擦除模式下红蓝都会擦掉，内圈改用默认亮色，不再提示单一颜色；
-            // 普通模式下按住 Alt 时内圈变蓝，提示这一笔会作为参考区域。
-            const ringSource = !eraseOn && !aiAnyOn() && (altDown || brushMode === 'source')
+            // 普通模式下按住 Alt 时内圈变蓝，提示这一笔会作为参考区域；复制模式下按住 Alt 表示重新选源。
+            const ringSource = copyOn
+                ? altDown
+                : (!eraseOn && !aiAnyOn() && (altDown || brushMode === 'source'))
             ctx.strokeStyle = eraseOn
                 ? CURSOR_RING_LIGHT
                 : (colorRangeOn && colorRange && !colorRangeArmed
@@ -2977,8 +3011,9 @@
         if (saveEl) saveEl.disabled = locked || !resultPatches.length
         if (brushEl) brushEl.disabled = locked
         if (repeatEl) {
-            // 多次应用只在普通填充下生效：AI 模式要手动点「应用」，避免连续调用模型
-            repeatEl.disabled = locked || aiAnyOn()
+            // 多次应用只在普通填充下生效：AI 模式要手动点「应用」，避免连续调用模型；
+            // 复制模式只做像素粘贴，不产生移除区域，同样不参与
+            repeatEl.disabled = locked || aiAnyOn() || copyOn
             repeatEl.title = repeatTitle()
         }
         // 加强只作用于本机 PatchMatch；AI 模式下由模型处理，置灰避免误解
@@ -2986,14 +3021,20 @@
             boostEl.disabled = locked || aiAnyOn()
             boostEl.title = boostTitle()
         }
-        if (modeMaskEl) modeMaskEl.disabled = busy || aiAnyOn()
+        if (modeMaskEl) modeMaskEl.disabled = busy || aiAnyOn() || copyOn
         if (modeSourceEl) {
-            modeSourceEl.disabled = busy || aiAnyOn()
-            modeSourceEl.title = aiAnyOn()
-                ? (localAiOn()
-                    ? '本地 AI 填充只使用红色移除区域，不支持蓝色参考笔刷'
-                    : 'AI 填充只使用红色移除区域，不支持蓝色参考笔刷')
-                : '涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样。普通填充下按住 Alt 涂抹也会按参考笔刷处理，并直接替换之前的参考区域（擦除开关开启时不生效；多次应用下同样有效）'
+            modeSourceEl.disabled = busy || aiAnyOn() || copyOn
+            modeSourceEl.title = copyOn
+                ? '复制模式下先取消复制，才能切换移除 / 参考笔刷'
+                : (aiAnyOn()
+                    ? (localAiOn()
+                        ? '本地 AI 填充只使用红色移除区域，不支持蓝色参考笔刷'
+                        : 'AI 填充只使用红色移除区域，不支持蓝色参考笔刷')
+                    : '涂抹取样参考区域（蓝色），只从这里找纹理；不涂则自动从周围取样。普通填充下按住 Alt 涂抹也会按参考笔刷处理，并直接替换之前的参考区域（擦除开关开启时不生效；多次应用下同样有效）')
+        }
+        if (copyEl) {
+            copyEl.disabled = locked
+            copyEl.title = copyTitle()
         }
         if (aiEl) aiEl.disabled = busy
         if (aiSetEl) aiSetEl.disabled = busy
@@ -3004,11 +3045,12 @@
         if (aiStepEl) aiStepEl.disabled = busy || aiStepSaving || !!(localCfg && localCfg.turbo)
         if (aiPromptResetEl) aiPromptResetEl.disabled = busy
         if (aiPromptTranslateEl) aiPromptTranslateEl.disabled = busy || aiTranslateBusy
-        // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边，开启后红蓝笔迹都会擦）
-        if (eraseEl) eraseEl.disabled = busy
+        // 擦除开关在 AI 模式下也能用（红色遮罩同样可能需要修边，开启后红蓝笔迹都会擦）；
+        // 复制模式下点击画面是选源 / 粘贴，不画笔迹，擦除和颜色范围先置灰
+        if (eraseEl) eraseEl.disabled = busy || copyOn
         // 颜色范围对移除 / 参考（以及 AI 模式的红色遮罩）都生效，处理中只置灰
-        if (colorRangeEl) colorRangeEl.disabled = busy
-        if (colorChipEl) colorChipEl.disabled = busy
+        if (colorRangeEl) colorRangeEl.disabled = busy || copyOn
+        if (colorChipEl) colorChipEl.disabled = busy || copyOn
     }
 
     // ===== 颜色范围 =====
@@ -3032,7 +3074,9 @@
                 colorChipEl.title = '尚未取色：点击画面取色'
             }
         }
-        if (active && canvas) canvas.style.cursor = colorRangeOn && colorRangeArmed ? 'copy' : 'crosshair'
+        if (active && canvas) {
+            canvas.style.cursor = copyOn || (colorRangeOn && colorRangeArmed) ? 'copy' : 'crosshair'
+        }
     }
     function setColorRange(on) {
         colorRangeOn = !!on
@@ -3139,6 +3183,143 @@
         return true
     }
 
+    // ===== 复制（仿制图章） =====
+    // 复制区域 = 当前画笔圆圈：第一次点击选源区域，之后把源内容贴到鼠标位置（每次点击粘贴一次）。
+    // 源图只多存一块画笔大小的画布；粘贴结果写进已应用结果（resultPatches），与填充结果一起
+    // 预览、保存、回退，不参与红色 / 蓝色笔迹，也不写入遮罩记录。
+    function copySizePx() {
+        const size = Math.max(4, Math.round(brushFullPx()))
+        return Math.min(size, COPY_MAX_SIZE, Math.max(4, maskW), Math.max(4, maskH))
+    }
+    function copyRect(center) {
+        const size = copySizePx()
+        // 越界时整体往里挪：预览和粘贴使用同一套位置，边缘处不会只贴出一半
+        const x0 = Math.max(0, Math.min(Math.max(0, maskW - size), Math.round(center.x - size / 2)))
+        const y0 = Math.max(0, Math.min(Math.max(0, maskH - size), Math.round(center.y - size / 2)))
+        return { x0: x0, y0: y0, size: size }
+    }
+    // 把“可见画面”（原图 + 已应用结果）的一块画进目标画布；区域越界时超出部分保持透明
+    function drawVisibleInto(ctx, x0, y0, w, h) {
+        if (!fullImage) return
+        const ix0 = Math.max(0, x0)
+        const iy0 = Math.max(0, y0)
+        const ix1 = Math.min(maskW, x0 + w)
+        const iy1 = Math.min(maskH, y0 + h)
+        if (ix1 <= ix0 || iy1 <= iy0) return
+        ctx.drawImage(fullImage, ix0, iy0, ix1 - ix0, iy1 - iy0,
+            ix0 - x0, iy0 - y0, ix1 - ix0, iy1 - iy0)
+        for (const p of resultPatches) {
+            const px0 = Math.max(ix0, p.x), py0 = Math.max(iy0, p.y)
+            const px1 = Math.min(ix1, p.x + p.w), py1 = Math.min(iy1, p.y + p.h)
+            if (px1 <= px0 || py1 <= py0) continue
+            ctx.drawImage(p.canvas, px0 - p.x, py0 - p.y, px1 - px0, py1 - py0,
+                px0 - x0, py0 - y0, px1 - px0, py1 - py0)
+        }
+    }
+    // 按当前画笔大小截取源图：圆形裁剪 + 1px 羽化，粘贴后边缘不会出现方块接缝。
+    // 结果数量变化（粘贴 / 填充 / 回退）或笔刷大小变化时重截，复制出来的内容跟着可见画面走。
+    function copySourceCanvas() {
+        if (!copyOn || !copySrc || !fullImage) return null
+        const rect = copyRect(copySrc)
+        const version = resultPatches.length
+        if (copySrcCanvas && copySrcSize === rect.size && copySrcVersion === version) return copySrcCanvas
+        const c = document.createElement('canvas')
+        c.width = rect.size
+        c.height = rect.size
+        const ctx = c.getContext('2d')
+        drawVisibleInto(ctx, rect.x0, rect.y0, rect.size, rect.size)
+        ctx.globalCompositeOperation = 'destination-in'
+        try { ctx.filter = 'blur(' + COPY_FEATHER + 'px)' } catch (e) { /* 旧内核忽略 */ }
+        ctx.beginPath()
+        ctx.arc(rect.size / 2, rect.size / 2, rect.size / 2, 0, Math.PI * 2)
+        ctx.fillStyle = '#fff'
+        ctx.fill()
+        ctx.filter = 'none'
+        ctx.globalCompositeOperation = 'source-over'
+        copySrcCanvas = c
+        copySrcSize = rect.size
+        copySrcVersion = version
+        return c
+    }
+    function selectCopySource(p) {
+        copySrc = { x: p.x, y: p.y }
+        copySrcCanvas = null
+        copySrcSize = 0
+        copySrcVersion = -1
+        copySourceCanvas()
+        setStatus('已选择复制区域：移动鼠标预览，点击放置（方向键可 1px 微调）；按住 Alt 重新选择')
+        info('已选择复制区域（画笔圆圈范围）：之后每次点击都会把这块内容贴到点击位置；按住 Alt 点击可重新选择')
+        updateButtons()
+        scheduleSync()
+    }
+    // 方向键微调：按原图像素 1px 移动复制预览。预览、画笔圈和之后的点击粘贴都用微调后的位置
+    //（点击时不会跳回物理指针），鼠标再移动一次就回到指针位置。
+    function nudgeCopy(dx, dy) {
+        if (!active || !copyOn || !copySrc || !copyHover || busy) return false
+        const x = clampNum(copyHover.x + dx, 0, maskW - 0.001)
+        const y = clampNum(copyHover.y + dy, 0, maskH - 0.001)
+        const moved = x !== copyHover.x || y !== copyHover.y
+        if (moved) {
+            copyHover = { x: x, y: y }
+            copyNudged = true
+            // 画笔圈跟着预览走：原图像素位移换算成屏幕位移（含 90° 旋转），高倍缩放时也能对准
+            const img = imageEl()
+            const dw = img ? img.offsetWidth : 0
+            if (cursor && dw) {
+                const s = dw / maskW
+                const ang = ((hook.angle ? hook.angle() : 0) % 4 + 4) % 4
+                let sx = dx, sy = dy
+                if (ang === 1) { sx = -dy; sy = dx }
+                else if (ang === 2) { sx = -dx; sy = -dy }
+                else if (ang === 3) { sx = dy; sy = -dx }
+                cursor = { x: cursor.x + sx * s, y: cursor.y + sy * s }
+            }
+            scheduleSync()
+        }
+        return true
+    }
+    function stampCopy(p) {
+        const srcC = copySourceCanvas()
+        if (!srcC) {
+            selectCopySource(p)
+            return
+        }
+        const rect = copyRect(p)
+        const c = document.createElement('canvas')
+        c.width = rect.size
+        c.height = rect.size
+        c.getContext('2d').drawImage(srcC, 0, 0)
+        resultPatches.push({
+            canvas: c, x: rect.x0, y: rect.y0, w: rect.size, h: rect.size,
+            maskStrokes, sourceStrokes, eraseStrokes, seq: ++strokeSeq, copy: true,
+        })
+        refreshUnsaved()
+        updateButtons()
+        scheduleSync()
+        setStatus('已复制一块；继续点击可再次粘贴，按住 Alt 可重新选择源区域')
+    }
+    // 覆盖层：源区域用虚线圈标出，粘贴内容跟随鼠标显示（点击才真正写入结果）
+    function drawCopyOverlay(ctx, s, dw, dh) {
+        if (!copyOn || !copySrc || busy || !fullImage) return
+        const srcRect = copyRect(copySrc)
+        ctx.save()
+        ctx.strokeStyle = SOURCE_COLOR
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([5, 4])
+        ctx.beginPath()
+        ctx.arc(-dw / 2 + (srcRect.x0 + srcRect.size / 2) * s,
+            -dh / 2 + (srcRect.y0 + srcRect.size / 2) * s,
+            Math.max(1, srcRect.size / 2 * s), 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.restore()
+        const srcC = copySourceCanvas()
+        if (!srcC || !copyHover) return
+        const rect = copyRect(copyHover)
+        ctx.drawImage(srcC,
+            -dw / 2 + rect.x0 * s, -dh / 2 + rect.y0 * s,
+            rect.size * s, rect.size * s)
+    }
+
     // ===== 指针交互 =====
     function onPointerDown(e) {
         if (!active || busy || autoApplyLock || e.button !== 0 || !maskCanvas) return
@@ -3146,6 +3327,25 @@
         if (curStroke) return
         const p = toImage(e)
         if (!p) return
+        // 复制：第一次点击（或按住 Alt）选择源区域，之后每次点击都把源内容贴到点击位置。
+        // 方向键微调过位置时按微调后的预览位置落点，不会跳回物理指针；换了位置点击（触摸直接点别处）
+        // 则以新位置为准。
+        if (copyOn) {
+            const cp = canvasPoint(e)
+            const sameSpot = !!copyPointer &&
+                Math.abs(cp.x - copyPointer.x) <= 2 && Math.abs(cp.y - copyPointer.y) <= 2
+            if (!copyNudged || !sameSpot) {
+                copyHover = p
+                copyNudged = false
+            }
+            const at = copyHover || p
+            if (!copySrc || e.altKey || altDown) selectCopySource(at)
+            else stampCopy(at)
+            if (!copyNudged) cursor = cp
+            copyPointer = cp
+            e.preventDefault()
+            return
+        }
         // 颜色范围待取色：这一次点击只取色，不落笔
         if (colorRangeOn && colorRangeArmed) {
             pickColorRange(p)
@@ -3216,6 +3416,12 @@
         // 有些环境在按住 Alt 移动时不一定先给 keydown，以指针事件的 altKey 为准同步一次
         if (!!e.altKey !== altDown) setAltDown(!!e.altKey)
         cursor = canvasPoint(e)
+        // 复制预览跟着鼠标走：记下指针在原图上的位置，同步时按同一位置算出粘贴框
+        if (copyOn) {
+            copyHover = toImage(e)
+            copyNudged = false
+            copyPointer = cursor
+        }
         if (!curStroke) {
             scheduleSync()
             return
@@ -3275,6 +3481,9 @@
     }
     function onPointerLeave() {
         cursor = null
+        copyHover = null
+        copyNudged = false
+        copyPointer = null
         scheduleSync()
     }
 
@@ -4700,9 +4909,13 @@
             savedPatchCount = Math.min(savedPatchCount, resultPatches.length)
             refreshUnsaved()
             saveMaskNow()
-            setStatus(maskStrokes.length || sourceStrokes.length || eraseStrokes.length
-                ? '已撤销上一次填充，可调整遮罩 / 参考区域后重新应用'
-                : '涂抹要移除的区域')
+            if (patch.copy) {
+                setStatus('已撤销上一次复制')
+            } else {
+                setStatus(maskStrokes.length || sourceStrokes.length || eraseStrokes.length
+                    ? '已撤销上一次填充，可调整遮罩 / 参考区域后重新应用'
+                    : '涂抹要移除的区域')
+            }
             updateButtons()
             scheduleSync()
             return
@@ -4834,6 +5047,45 @@
         scheduleSync()
     }
 
+    // 复制开关：开启后画面点击改为「选源 / 粘贴」，与擦除、颜色范围、多次应用互斥
+    //（那三项都只对笔迹生效；复制直接写像素，不产生红蓝笔迹）。
+    function copyTitle() {
+        return copyOn
+            ? '复制已开启：点击画面选择复制区域，之后每次点击都把这块内容贴到鼠标位置；方向键可按原图 1px 微调粘贴位置；按住 Alt 点击可重新选择源区域；再点一次关闭'
+            : '复制（开关）：开启后第一次点击选择复制区域（画笔圆圈范围），之后每次点击都把这块内容贴到鼠标位置，粘贴内容随鼠标预览；方向键可 1px 微调粘贴位置；按住 Alt 点击可重新选择源区域；结果与填充结果一起预览 / 保存 / 回退'
+    }
+    function setCopyOn(on) {
+        const next = !!on
+        const was = copyOn
+        copyOn = next
+        if (copyOn && !was) {
+            if (eraseOn) setEraseOn(false)
+            if (colorRangeOn) setColorRange(false)
+            if (repeatOn) setRepeatOn(false)
+        }
+        if (!copyOn || !was) {
+            copySrc = null
+            copySrcCanvas = null
+            copySrcSize = 0
+            copySrcVersion = -1
+        }
+        copyHover = null
+        copyNudged = false
+        copyPointer = null
+        if (copyEl) {
+            copyEl.classList.toggle('on', copyOn)
+            copyEl.setAttribute('aria-pressed', copyOn ? 'true' : 'false')
+            copyEl.title = copyTitle()
+        }
+        updateColorRangeUi()
+        updateButtons()
+        if (active && !busy) {
+            updateAiStatus()
+            if (copyOn) info('复制已开启：点击画面选择复制区域（画笔圆圈范围），之后每次点击把这块内容贴到鼠标位置')
+        }
+        scheduleSync()
+    }
+
     async function start() {
         if (active) return
         const f = hook && hook.currentFile ? hook.currentFile() : ''
@@ -4859,6 +5111,8 @@
         colorRange = null
         updateColorRangeUi()
         setEraseOn(false)
+        // 复制也是每次进入重新开始：不沿用上一张图的源区域
+        setCopyOn(false)
         // 多次应用不持久化：每次进入内容填充都默认关闭，避免下一次误触发自动应用
         setRepeatOn(false)
         // 多开时另一个实例可能刚改过提示词 / AI 选项，进入填充前再读一次共享配置
@@ -4945,6 +5199,7 @@
         setBrushMode('mask')
         altDown = false
         setEraseOn(false)
+        setCopyOn(false)
         colorRangeOn = false
         colorRangeArmed = false
         colorRange = null
@@ -5010,6 +5265,7 @@
         modeMaskEl = el('inpaint-mode-mask')
         modeSourceEl = el('inpaint-mode-source')
         eraseEl = el('inpaint-erase')
+        copyEl = el('inpaint-copy')
         colorRangeEl = el('inpaint-color-range')
         colorChipEl = el('inpaint-color-chip')
         repeatEl = el('inpaint-repeat')
@@ -5142,6 +5398,7 @@
         modeMaskEl.addEventListener('click', () => setBrushMode('mask'))
         modeSourceEl.addEventListener('click', () => setBrushMode('source'))
         if (eraseEl) eraseEl.addEventListener('click', () => setEraseOn(!eraseOn))
+        if (copyEl) copyEl.addEventListener('click', () => setCopyOn(!copyOn))
         if (repeatEl) repeatEl.addEventListener('click', () => setRepeatOn(!repeatOn))
         if (boostEl) boostEl.addEventListener('click', () => {
             if (!active || busy) return
@@ -5550,6 +5807,24 @@
             if (e.key === 'Alt') setAltDown(false)
         })
         window.addEventListener('blur', () => setAltDown(false))
+        // 复制模式下方向键按原图像素微调粘贴位置；用捕获阶段拦下，
+        // 避免 renderer 的方向键平移把图片一起挪走。输入框里的方向键仍归输入框。
+        window.addEventListener('keydown', (e) => {
+            if (!active || !copyOn || !copySrc) return
+            if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+            if (document.querySelector('.modal:not(.hidden)')) return
+            const ae = document.activeElement
+            if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return
+            let dx = 0, dy = 0
+            if (e.key === 'ArrowUp') dy = -1
+            else if (e.key === 'ArrowDown') dy = 1
+            else if (e.key === 'ArrowLeft') dx = -1
+            else if (e.key === 'ArrowRight') dx = 1
+            else return
+            if (!nudgeCopy(dx, dy)) return
+            e.preventDefault()
+            e.stopPropagation()
+        }, true)
 
         setBrushMode('mask')
         updateButtons()

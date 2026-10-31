@@ -794,10 +794,10 @@ body.fullscreen #viewport { bottom: 0; }
     padding: 4px 6px;
     font-size: 12px;
 }
-/* 「多次应用」跟在颜色范围 / 色块后面，与后面的「笔刷」留出和其它按钮一致的间距；
-   没取色时色块是隐藏的，这时由按钮自己补上和色块的间距 */
+/* 「多次应用」跟在复制 / 色块后面，与后面的「笔刷」留出和其它按钮一致的间距；
+   没取色时色块是隐藏的，这时由「复制」按钮自己补上和前面按钮的间距 */
 #inpaint-bar #inpaint-repeat { margin-right: 8px; }
-#inpaint-bar .inpaint-color-chip.hidden + #inpaint-repeat { margin-left: 8px; }
+#inpaint-bar .inpaint-color-chip.hidden + #inpaint-copy { margin-left: 8px; }
 /* 颜色范围取到的颜色：小色块，点击可重新取色；未取色时显示斜纹提示 */
 .inpaint-color-chip {
     width: 22px;
@@ -826,10 +826,10 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 #inpaint-brush {
-    width: 46px;
+    width: 34px;
     height: 24px;
     margin-left: 4px;
-    padding: 0 4px;
+    padding: 0 3px;
     border: 1px solid #b9b9b9;
     border-radius: 3px;
     background: #fff;
