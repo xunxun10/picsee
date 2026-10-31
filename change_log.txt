@@ -88,3 +88,5 @@
 - 本地 AI 改为「一个模型方案一套流程」：方案定义和节点连法集中到 `main/comfyui-workflows.js`，配置里保存 workflow id（`flux-fill-fp8` / `qwen-image-2.1-int8` / `qwen-image-2.1-turbo-gguf` 等），主进程按 id 精确分发，不再用 `arch === 'qwen'` 现场组合，切换模型时不会互相带偏参数
 - 本地 AI 新增 Qwen-Image 2.1 Turbo GGUF · 8G 显存方案：官方 8 步蒸馏模型（Q4_K_M）+ Q4 文本编码器，固定 8 步 / CFG 1（`ManualSigmas` + `SamplerCustomAdvanced`），自动把文本编码器放 CPU、启动时追加 `--lowvram`，最长边 768；加载方式可选 safetensors / GGUF（GGUF 走 ComfyUI-GGUF 的 `UnetLoaderGGUF` / `CLIPLoaderGGUF`，缺插件时检测会提示安装地址）；旧配置没有 workflow id 时按模型名和加载方式推断一次并写回
 - 本地 AI 的提示词说明补充「Qwen 没有遮罩输入、会重画整块 ROI」，提示词要按整块区域描述；Qwen 流程不再上传遮罩（遮罩只在渲染端用于裁剪和贴回），同时精简设置、帮助和文档里重复的提示词说明
+- 本地 AI 新增 Qwen-Image 2.1 Turbo int8 · 16G 显存方案：官方 8 步蒸馏版 int8 扩散模型 + int8 文本编码器，固定 8 步 / CFG 1 / 最长边 1024，模型和文本编码器都留在显卡、不追加 `--lowvram`；显存占用与 12G 的 int8 方案相同（Turbo 只减少步数、不减小权重），同分辨率下快约 3 倍，12G 显存也能跑但需要换页
+- 修复切换模型方案时沿用上一个流程采样参数的问题：保存设置时若 workflow 变了、且本次没有显式提交 sampler / scheduler / 步数 / CFG / 最长边，就改由新流程的默认值决定，不再把 Flux 的 `normal` 调度器带进 Qwen 流程

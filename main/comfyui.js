@@ -385,7 +385,16 @@ function GetConfig() {
 
 function SaveConfig(msg) {
     const prev = readConfig()
-    const next = normalizeConfig(Object.assign({}, prev, msg || {}))
+    // prev 里总是带着 sampler / scheduler / 步数等字段，直接合并会把上一个流程的值带进新流程
+    // （例如从 Flux 切到 Qwen 时沿用 normal 调度器）。换流程且本次没有显式提交时，
+    // 这些字段先删掉，交给 normalizeConfig 用新流程的默认值。
+    const merged = Object.assign({}, prev, msg || {})
+    if (msg && msg.workflow && prev.workflow && msg.workflow !== prev.workflow) {
+        for (const k of ['sampler', 'scheduler', 'steps', 'guidance', 'maxSide']) {
+            if (msg[k] === undefined) delete merged[k]
+        }
+    }
+    const next = normalizeConfig(merged)
     if (msg && msg.dir !== undefined && String(msg.dir || '').trim()) {
         if (!fs.existsSync(next.dir)) return { ok: false, err: 'ComfyUI 目录不存在：' + next.dir }
         if (!fs.existsSync(path.join(resolveComfyDir(next.dir), 'main.py'))) {
