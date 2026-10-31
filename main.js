@@ -750,9 +750,9 @@ function createWindow() {
             try {
                 const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
                     type: 'warning',
-                    title: '内容填充结果尚未保存',
-                    message: '内容填充结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」回到软件，再点操作条上的「保存」；结果会写入原图目录的 inpainted 子文件夹。',
+                    title: '内容编辑结果尚未保存',
+                    message: '内容编辑结果还没有保存，退出后会丢失。',
+                    detail: '可以点「返回保存」回到软件，再点内容编辑操作条上的「保存」；结果会写入原图目录的 edited 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,
@@ -1010,12 +1010,12 @@ async function HandleInvoke(msg) {
                 G_INPAINT_UNSAVED = !!(msg && msg.unsaved)
                 return { ok: true }
             case 'confirm-discard-inpaint': {
-                // 退出内容填充时，已应用但没保存的结果会丢失：给用户一次返回保存的机会
+                // 退出内容编辑时，已应用但没保存的结果会丢失：给用户一次返回保存的机会
                 const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
                     type: 'warning',
-                    title: '内容填充结果尚未保存',
-                    message: '内容填充结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」，再点操作条上的「保存」；结果会写入原图目录的 inpainted 子文件夹。',
+                    title: '内容编辑结果尚未保存',
+                    message: '内容编辑结果还没有保存，退出后会丢失。',
+                    detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写入原图目录的 edited 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,

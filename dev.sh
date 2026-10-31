@@ -247,12 +247,21 @@ function pack(){
         CheckOption "生成增量包失败";
     else
         # Windows/Linux x86: 分片 zip 压缩
+        # 用 mv 代替拷贝（同一磁盘内即重命名，大目录不用整体复制），压缩完再改回原名，
+        # 保证后续 incr 仍能找到 dist/$BUILD_DIR；压缩失败时也要先改回，避免产物目录丢失
         Info "开始将 $BUILD_DIR 打包为 $OUTPUT_NAME-$version.zip（按 ${split_size} 分片）..."
-        cp -rfa "$BUILD_DIR" "$OUTPUT_NAME" &&
-            _zip_pack "$OUTPUT_NAME-$version" "$OUTPUT_NAME" "$split_size" &&
-            rm -rf "$OUTPUT_NAME" &&
-            Info "已打包为 $OUTPUT_NAME-$version.zip 及分片文件"
-        CheckOption "打包 $OUTPUT_NAME 失败"
+        local zip_ok=1
+        mv "$BUILD_DIR" "$OUTPUT_NAME" || {
+            Error "重命名 $BUILD_DIR 失败"
+            exit 1
+        }
+        _zip_pack "$OUTPUT_NAME-$version" "$OUTPUT_NAME" "$split_size" || zip_ok=0
+        mv "$OUTPUT_NAME" "$BUILD_DIR"
+        if [ "$zip_ok" -ne 1 ]; then
+            Error "打包 $OUTPUT_NAME 失败"
+            exit 1
+        fi
+        Info "已打包为 $OUTPUT_NAME-$version.zip 及分片文件"
     fi
 
     cd "$S_DIR"

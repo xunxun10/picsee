@@ -1,13 +1,13 @@
 // 涂鸦标注模块（浏览器端，独立于 renderer.js）
 //
-// 负责涂鸦标注模式的全部交互：左上角操作条（「设置」面板里的颜色 / 线条粗细 / 字号、
-// 文字输入、回退 / 清除 / 保存 / 退出）、标注画布上的自由笔画与文字放置、
+// 负责涂鸦标注模式的全部交互：左上角操作条（「设置」面板里的笔画颜色 / 线条粗细 / 字号、
+// 文字输入与文字颜色、回退 / 清除 / 保存 / 退出）、标注画布上的自由笔画与文字放置、
 // 退出时清空标注并整屏重绘，以及参数记忆。标注数据也保存在本模块内，renderer 不再持有相关状态：
 //   { type: 'line', color, width, points: [{x, y}] }
 //   { type: 'rect', color, width, x1, y1, x2, y2 }      // 外接矩形的对角点
 //   { type: 'ellipse', color, width, x1, y1, x2, y2 }   // 外接矩形内切椭圆
 //   { type: 'segment', color, width, x1, y1, x2, y2 }   // 直线：起点到终点
-//   { type: 'text', x, y, text, color, size }
+//   { type: 'text', x, y, text, color, size }            // color 为文字颜色，与笔画颜色互相独立
 // 坐标为标注画布坐标，标注画布与视口等大，因此也就是视口坐标。
 //
 // 交互约定：
@@ -18,7 +18,8 @@
 //     直线是按住拖动、从起点连到当前点，按住 Shift 约束为水平 / 垂直 / 45°，
 //     随手拖出的近水平、近垂直线段会自动吸附成水平 / 垂直线（画横线用）。
 //   - 只响应左键，右键留给菜单。
-//   - 文字输入框有内容时，点击画面即按当前颜色/字号放置文字，放完清空输入框回到自由绘制。
+//   - 文字输入框有内容时，点击画面即按当前字号与「文字颜色」放置文字，放完清空输入框回到自由绘制。
+//     文字颜色是输入框后面的取色器，与笔画颜色互相独立。
 //   - 「回退」撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 文字），可连续撤销；没有标注时按钮置灰。
 //   - 退出模式会丢弃当前标注（需要保留请先「保存画面为图片」）。
 //     截屏后自动打开的这个窗口例外：直接关闭窗口会把标注写回截图并更新剪贴板。
@@ -50,6 +51,7 @@
     let colorEl = null
     let widthEl = null
     let fontEl = null
+    let textColorEl = null
     let textEl = null
     let undoEl = null
     let setEl = null
@@ -59,6 +61,9 @@
     let segmentEl = null
 
     let active = false
+    // 内容编辑模式下三个子模块同时保持运行，只有当前子模式接收指针事件；
+    // enabled 与 active 分离，切换子模式不会清空标注
+    let enabled = false
     let strokes = []
     let curStroke = null
     // 当前绘制工具：line=自由绘制（默认）、rect=方框、ellipse=圆形、segment=直线
@@ -74,9 +79,11 @@
         return isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def
     }
     // 取当前样式，顺带夹取非法输入（防止手动输入 0 或超大值）
+    // 文字颜色单独一项：文字不一定要和笔画同色，例如红圈里写白色说明
     function style() {
         return {
             color: /^#[0-9a-f]{6}$/i.test(colorEl.value) ? colorEl.value : COLOR_DEF,
+            textColor: /^#[0-9a-f]{6}$/i.test(textColorEl.value) ? textColorEl.value : COLOR_DEF,
             width: clampNum(widthEl.value, WIDTH_MIN, WIDTH_MAX, WIDTH_DEF),
             size: clampNum(fontEl.value, SIZE_MIN, SIZE_MAX, SIZE_DEF),
         }
@@ -92,6 +99,9 @@
             const o = JSON.parse(localStorage.getItem(CFG_KEY) || 'null')
             if (!o) return
             if (/^#[0-9a-f]{6}$/i.test(o.color || '')) colorEl.value = o.color
+            // 旧配置没有文字颜色：沿用现在的笔画颜色，保持原来「文字与笔画同色」的效果
+            if (/^#[0-9a-f]{6}$/i.test(o.textColor || '')) textColorEl.value = o.textColor
+            else if (/^#[0-9a-f]{6}$/i.test(o.color || '')) textColorEl.value = o.color
             if (isFinite(o.width)) widthEl.value = o.width
             if (isFinite(o.size)) fontEl.value = o.size
         } catch (e) { /* 配置损坏则用默认值 */ }
@@ -242,15 +252,15 @@
     }
 
     function onPointerDown(e) {
-        if (!active) return
+        if (!active || !enabled) return
         // 只响应左键：右键要留给菜单，否则会顺手画出一个小点
         if (e.button !== 0) return
         const p = strokePoint(e)
         const s = style()
         const text = textEl.value.trim()
         if (text) {
-            // 输入框有内容时，点击画面即把文字放到该处；放完清空输入框
-            const st = { type: 'text', x: p.x, y: p.y, text, color: s.color, size: s.size }
+            // 输入框有内容时，点击画面即把文字放到该处；文字颜色用输入框后面的取色器
+            const st = { type: 'text', x: p.x, y: p.y, text, color: s.textColor, size: s.size }
             strokes.push(st)
             textEl.value = ''
             bake(st)
@@ -316,7 +326,7 @@
     }
 
     function onPointerMove(e) {
-        if (!active || !curStroke) return
+        if (!active || !enabled || !curStroke) return
         // 浏览器会把一帧内的多次移动合并成一个 pointermove；取回合并前的中间点，
         // 快速划动时轨迹才连续，不会出现大段直线（旧实现只用最后一个点）。
         let evs = [e]
@@ -415,22 +425,38 @@
     function start() {
         if (active) return
         active = true
+        enabled = true
         tool = 'line'
         updateTools()
         canvas.style.pointerEvents = 'auto'
         bar.classList.remove('hidden')
         showPanel(false)
-        if (menuItem) menuItem.textContent = '退出涂鸦标注'
         // 等浏览器完成布局后再量操作条自然宽度
         if (window.requestAnimationFrame) window.requestAnimationFrame(fitBar)
         else setTimeout(fitBar, 0)
     }
 
+    // 切换子模式时只开关指针事件，不清空标注（标注数据继续留在画布上）
+    function setEnabled(on) {
+        const next = !!on
+        if (enabled === next) return
+        if (!next && curStroke) endStroke(null)
+        enabled = next
+        if (canvas) canvas.style.pointerEvents = (active && enabled) ? 'auto' : 'none'
+    }
+    function showBar(on) {
+        if (!bar) return
+        bar.classList.toggle('hidden', !on)
+        if (!on) showPanel(false)
+    }
+
     // 退出：清空笔画、重置画布尺寸（彻底丢弃旧像素），再让宿主整屏重绘，
     // 避免退出后线条 / 半截笔画残留在画面上形成脏数据。
-    function exit() {
+    // silent=true 时由内容编辑模式统一提示 / 重绘。
+    function exit(silent) {
         if (!active) return
         active = false
+        enabled = false
         curStroke = null
         strokes = []
         tool = 'line'
@@ -440,9 +466,10 @@
         resize()
         bar.classList.add('hidden')
         showPanel(false)
-        if (menuItem) menuItem.textContent = '涂鸦标注'
-        if (hook && hook.render) hook.render()
-        info('已退出涂鸦标注，标注已清除')
+        if (!silent) {
+            if (hook && hook.render) hook.render()
+            info('已退出涂鸦标注，标注已清除')
+        }
     }
 
     function toggle() {
@@ -479,6 +506,7 @@
         widthEl = document.getElementById('draw-width')
         fontEl = document.getElementById('draw-font')
         textEl = document.getElementById('draw-text')
+        textColorEl = document.getElementById('draw-text-color')
         undoEl = document.getElementById('draw-undo')
         setEl = document.getElementById('draw-set')
         panelEl = document.getElementById('draw-set-panel')
@@ -487,12 +515,13 @@
         segmentEl = document.getElementById('draw-line')
 
         loadCfg()
-        ;[colorEl, widthEl, fontEl].forEach((el) => {
+        ;[colorEl, widthEl, fontEl, textColorEl].forEach((el) => {
             el.addEventListener('change', () => {
                 const s = style()
                 colorEl.value = s.color
                 widthEl.value = s.width
                 fontEl.value = s.size
+                textColorEl.value = s.textColor
                 saveCfg()
             })
         })
@@ -505,10 +534,7 @@
 
         document.getElementById('draw-undo').addEventListener('click', undo)
         document.getElementById('draw-clear').addEventListener('click', clean)
-        document.getElementById('draw-save').addEventListener('click', () => {
-            if (hook && hook.saveScreen) hook.saveScreen()
-        })
-        document.getElementById('draw-exit').addEventListener('click', exit)
+        // 保存 / 退出按钮已移到内容编辑统一操作条（render/edit.js），这里不再绑定
         setEl.addEventListener('click', togglePanel)
         rectEl.addEventListener('click', () => chooseTool('rect'))
         ellipseEl.addEventListener('click', () => chooseTool('ellipse'))
@@ -519,5 +545,5 @@
         updateUndo()
     }
 
-    root.Draw = { init, toggle, isActive, hasStrokes, resize, paint, reset: exit }
+    root.Draw = { init, start, toggle, isActive, hasStrokes, resize, paint, setEnabled, showBar, exit, reset: exit }
 })(typeof self !== 'undefined' ? self : this)

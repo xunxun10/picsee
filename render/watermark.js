@@ -44,6 +44,8 @@
 
     let hook = null
     let active = false
+    // 内容编辑模式下可能同时保留水印叠加层，但只有切到水印子模式时才接收指针
+    let enabled = false
     let file = ''
     let busy = false
     let dateInfo = null      // { date: 'YYYY-MM-DD', source, guessed }
@@ -335,7 +337,7 @@
             canvas.style[k] = img.style[k]
         })
         canvas.style.display = img.style.display === 'none' ? 'none' : 'block'
-        canvas.style.pointerEvents = 'auto'
+        canvas.style.pointerEvents = (active && enabled) ? 'auto' : 'none'
         const f = hook && hook.currentFile ? hook.currentFile() : ''
         if (f && f !== file) {
             file = f
@@ -376,6 +378,7 @@
 
     function updateCursor() {
         if (!canvas) return
+        if (!enabled) { canvas.style.cursor = 'default'; return }
         canvas.style.cursor = drag ? 'grabbing' : (hover ? 'grab' : 'default')
     }
 
@@ -456,7 +459,7 @@
             ly >= b.cy - b.h / 2 - pad && ly <= b.cy + b.h / 2 + pad
     }
     function onPointerDown(e) {
-        if (!active || e.button !== 0) return
+        if (!active || !enabled || e.button !== 0) return
         const o = watermarkOptions()
         if (o.position === 'full') {
             info('全屏重复模式不能拖动，可先在「位置」里换成其它选项')
@@ -484,6 +487,7 @@
         e.preventDefault()
     }
     function onPointerMove(e) {
+        if (!active || !enabled) return
         if (!drag) {
             // 未拖动时只更新抓手状态：指针在水印上才显示 grab
             const o = watermarkOptions()
@@ -599,32 +603,59 @@
         const f = hook && hook.currentFile ? hook.currentFile() : ''
         if (!f) { info('请先打开一张图片'); return }
         active = true
+        enabled = true
         file = f
         dateInfo = null
         drag = null
         hover = false
         bar.classList.remove('hidden')
-        if (menuItem) menuItem.textContent = '退出添加水印'
         loadDate()
         sync()
         // 等浏览器完成布局后再量操作条自然宽度
         if (window.requestAnimationFrame) window.requestAnimationFrame(fitBar)
         else setTimeout(fitBar, 0)
     }
-    function exit() {
+    // 切换子模式时只开关指针事件，水印叠加层继续保留在画面上
+    function setEnabled(on) {
+        const next = !!on
+        if (enabled === next) return
+        enabled = next
+        if (!next) {
+            drag = null
+            hover = false
+        }
+        if (canvas) canvas.style.pointerEvents = (active && enabled) ? 'auto' : 'none'
+        updateCursor()
+    }
+    function showBar(on) {
+        if (!bar) return
+        bar.classList.toggle('hidden', !on)
+    }
+    // silent=true 时由内容编辑模式统一提示 / 重绘
+    function exit(silent) {
         if (!active) return
         active = false
+        enabled = false
         drag = null
         hover = false
         dateSeq++
         if (bar) bar.classList.add('hidden')
         if (canvas) {
             canvas.style.display = 'none'
+            canvas.style.pointerEvents = 'none'
             const ctx = canvas.getContext('2d')
             ctx.clearRect(0, 0, canvas.width, canvas.height)
         }
-        if (menuItem) menuItem.textContent = '添加水印'
-        info('已退出添加水印')
+        if (!silent) info('已退出添加水印')
+    }
+
+    // 把当前水印按原图分辨率画到任意 2D 上下文（内容编辑保存时与底图合成）
+    function paintOn(ctx) {
+        if (!ctx || !ctx.canvas) return false
+        const o = watermarkOptions()
+        if (!o.text) return false
+        paint(ctx, 0, 0, ctx.canvas.width, ctx.canvas.height, o)
+        return true
     }
     function toggle() {
         if (active) exit()
@@ -674,12 +705,13 @@
         weightEl.addEventListener('change', saveCfg)
         colorEl.addEventListener('input', draw)
         colorEl.addEventListener('change', saveCfg)
-        el('wm-save').addEventListener('click', save)
+        // 保存按钮已移到内容编辑统一操作条（render/edit.js）
 
-        // 操作条里的输入不触发全局快捷键（翻页 / 删除等）；Esc 退出，Enter 保存。
-        // 输入法组字时的确认 Enter 不算保存。
+        // 操作条里的输入不触发全局快捷键（翻页 / 删除等）；Esc / Enter 交给
+        // 内容编辑统一处理（Enter 保存，Esc 退出内容编辑）。
         bar.addEventListener('keydown', (e) => {
             e.stopPropagation()
+            if (hook && hook.editKey && hook.editKey(e)) return
             if (e.key === 'Escape') exit()
             else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 e.preventDefault()
@@ -695,5 +727,5 @@
         canvas.addEventListener('lostpointercapture', () => onPointerUp(null))
     }
 
-    root.Watermark = { init, toggle, isActive, sync, save, exit }
+    root.Watermark = { init, start, toggle, isActive, sync, save, exit, setEnabled, showBar, paintOn }
 })(typeof self !== 'undefined' ? self : this)

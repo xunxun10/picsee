@@ -131,6 +131,8 @@
 
     let hook = null
     let active = false
+    // 内容编辑模式下只有切到填充子模式时才接收指针；active 期间结果 / 遮罩继续显示
+    let enabled = false
     let busy = false
     let session = 0              // start / exit 竞态保护
     let file = ''
@@ -3345,7 +3347,7 @@
 
     // ===== 指针交互 =====
     function onPointerDown(e) {
-        if (!active || busy || autoApplyLock || !maskCanvas) return
+        if (!active || !enabled || busy || autoApplyLock || !maskCanvas) return
         // 已有笔迹在画：多指 / 第二支笔不打断当前笔迹
         if (curStroke) return
         // 复制：按住右键左右拖动旋转要粘贴的图像（不改粘贴位置，也不落笔）
@@ -3447,7 +3449,7 @@
         pts.push(pt)
     }
     function onPointerMove(e) {
-        if (!active) return
+        if (!active || !enabled) return
         // 复制：按住右键左右拖动旋转，预览保持在原粘贴位置，不跟随指针
         if (copyRotating) {
             const dx = e.clientX - copyRotateX
@@ -3551,7 +3553,7 @@
 
     // Ctrl+滚轮调笔刷大小：仅在填充模式下生效，并拦截冒泡，避免 renderer 把它当成缩放图片
     function onWheel(e) {
-        if (!active || busy || !e.ctrlKey || !e.deltaY) return
+        if (!active || !enabled || busy || !e.ctrlKey || !e.deltaY) return
         e.preventDefault()
         e.stopPropagation()
         const cur = brushPx()
@@ -3570,7 +3572,7 @@
     // 复制模式下 Enter 表示「粘贴」而不是应用填充：贴到当前预览位置（含方向键微调）；
     // 还没选源 / 没有预览位置时只提示，不落笔，也不误触发填充。
     function enterKey() {
-        if (!active || busy) return
+        if (!active || !enabled || busy) return
         if (copyOn) {
             if (!copySrc) { info('复制：请先点击画面选择要复制的区域'); return }
             if (!copyHover) { info('复制：请先把鼠标移到要粘贴的位置'); return }
@@ -5197,6 +5199,7 @@
         const f = hook && hook.currentFile ? hook.currentFile() : ''
         if (!f) { info('请先打开一张图片'); return }
         active = true
+        enabled = true
         busy = false
         file = f
         const token = ++session
@@ -5244,7 +5247,6 @@
         // 进入时顺便探测一次本地 AI 是否已在运行，操作条上的电源按钮会显示状态
         refreshLocalStatus()
 
-        if (menuItem) menuItem.textContent = '退出内容填充'
         bar.classList.remove('hidden')
         canvas.style.pointerEvents = 'auto'
         canvas.style.cursor = 'crosshair'
@@ -5291,6 +5293,7 @@
         // 退出前把当前笔迹记录到「最近一次遮罩」，下次对同一张图进入时自动恢复
         saveMaskNow()
         active = false
+        enabled = false
         busy = false
         session++
         unsavedResults = false
@@ -5342,7 +5345,6 @@
         if (aiLocalDlg) aiLocalDlg.classList.add('hidden')
         if (aiLocalHelpDlg) aiLocalHelpDlg.classList.add('hidden')
         if (aiTranslateDlg) aiTranslateDlg.classList.add('hidden')
-        if (menuItem) menuItem.textContent = '内容填充'
         if (!silent) {
             if (hook && hook.render) hook.render()
             info(overwroteOriginal ? '已退出内容填充，原图已更新为已保存的结果' : '已退出内容填充，原图未修改')
@@ -5354,6 +5356,48 @@
         else start()
     }
     function isActive() { return active }
+    function isBusy() { return !!busy }
+    // 切换子模式时只开关指针事件，已应用结果与遮罩继续显示
+    function setEnabled(on) {
+        const next = !!on
+        if (enabled === next) return
+        if (!next) {
+            // 用 pointercancel 语义结束当前笔迹，避免切换子模式时触发「多次应用」的自动填充
+            if (curStroke) endStroke({ type: 'pointercancel' })
+            if (copyRotating) {
+                copyRotating = false
+                copyRotatePointer = null
+            }
+            cursor = null
+            copyHover = null
+        }
+        enabled = next
+        if (canvas) {
+            canvas.style.pointerEvents = (active && enabled) ? 'auto' : 'none'
+            canvas.style.cursor = (active && enabled) ? 'crosshair' : ''
+        }
+        scheduleSync()
+    }
+    function showBar(on) {
+        if (!bar) return
+        bar.classList.toggle('hidden', !on)
+    }
+    // 把已应用的填充结果贴到原图分辨率的 2D 上下文（内容编辑切换 / 保存时合成底图）
+    function paintResults(ctx) {
+        if (!ctx || !ctx.canvas || !resultPatches.length || !maskW || !maskH) return false
+        if (ctx.canvas.width !== maskW || ctx.canvas.height !== maskH) return false
+        for (const p of resultPatches) ctx.drawImage(p.canvas, p.x, p.y)
+        return true
+    }
+    // 还有没点「应用」的移除笔迹（保存前提示，避免用户以为新笔迹也被处理）
+    function hasPendingMask() { return !!(active && maskStrokes.length) }
+    // 内容编辑统一保存成功后调用：结果已写进 edited，清除「未保存」提醒
+    function markSaved() {
+        if (!active) return
+        savedPatchCount = resultPatches.length
+        refreshUnsaved()
+        updateButtons()
+    }
     // 是否有已应用但还没写入文件的结果（renderer / 主进程关闭窗口时用来确认）
     function hasUnsaved() { return !!(active && unsavedResults) }
 
@@ -5501,7 +5545,7 @@
         undoEl.addEventListener('click', undo)
         clearEl.addEventListener('click', clear)
         applyEl.addEventListener('click', apply)
-        saveEl.addEventListener('click', save)
+        // 保存按钮已移到内容编辑统一操作条（render/edit.js）
         modeMaskEl.addEventListener('click', () => setBrushMode('mask'))
         modeSourceEl.addEventListener('click', () => setBrushMode('source'))
         if (eraseEl) eraseEl.addEventListener('click', () => setEraseOn(!eraseOn))
@@ -5884,7 +5928,7 @@
                 }
             })
         }
-        el('inpaint-exit').addEventListener('click', () => exit())
+        // 保存 / 退出按钮已移到内容编辑统一操作条（render/edit.js）
 
         canvas.addEventListener('pointerdown', onPointerDown)
         canvas.addEventListener('pointermove', onPointerMove)
@@ -5895,7 +5939,7 @@
         // 复制模式下右键用于旋转：在捕获阶段拦掉整个窗口的右键菜单，
         // 避免指针移出画布松开时弹出视图菜单
         window.addEventListener('contextmenu', (e) => {
-            if (!active || !copyOn) return
+            if (!active || !enabled || !copyOn) return
             if (document.querySelector('.modal:not(.hidden)')) return
             e.preventDefault()
             e.stopPropagation()
@@ -5903,9 +5947,11 @@
         // passive:false 才能 preventDefault，阻止 Ctrl+滚轮触发页面缩放
         canvas.addEventListener('wheel', onWheel, { passive: false })
 
-        // 操作条里的输入不触发全局快捷键；Esc 退出，Enter 应用（复制模式下为粘贴）
+        // 操作条里的输入不触发全局快捷键；Esc 交给内容编辑统一退出，
+        // Enter 仍是「应用 / 粘贴」（复制模式下为粘贴）
         bar.addEventListener('keydown', (e) => {
             e.stopPropagation()
+            if (hook && hook.editKey && hook.editKey(e)) return
             if (e.key === 'Escape') { e.preventDefault(); exit() }
             else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 e.preventDefault()
@@ -5914,7 +5960,7 @@
         })
         // Alt 状态只用于提示和画笔圈颜色，不拦截按键：真正落笔时还会读 pointerdown 的 altKey
         window.addEventListener('keydown', (e) => {
-            if (!active || e.key !== 'Alt') return
+            if (!active || !enabled || e.key !== 'Alt') return
             if (document.querySelector('.modal:not(.hidden)')) return
             setAltDown(true)
         })
@@ -5933,7 +5979,7 @@
         // 复制模式下方向键按原图像素微调粘贴位置；用捕获阶段拦下，
         // 避免 renderer 的方向键平移把图片一起挪走。输入框里的方向键仍归输入框。
         window.addEventListener('keydown', (e) => {
-            if (!active || !copyOn || !copySrc) return
+            if (!active || !enabled || !copyOn || !copySrc) return
             if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
             if (document.querySelector('.modal:not(.hidden)')) return
             const ae = document.activeElement
@@ -5953,5 +5999,8 @@
         updateButtons()
     }
 
-    root.Inpaint = { init, toggle, isActive, sync, apply, enterKey, save, exit, requestExit, hasUnsaved }
+    root.Inpaint = {
+        init, start, toggle, isActive, sync, apply, enterKey, save, exit, requestExit, hasUnsaved,
+        setEnabled, showBar, paintResults, hasPendingMask, markSaved, isBusy,
+    }
 })(typeof self !== 'undefined' ? self : this)

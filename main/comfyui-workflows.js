@@ -6,6 +6,15 @@
 //
 // 新增模型时：加一个 Workflow 条目（需要出现在「配置方案」里再加 PRESETS 条目），
 // comfyui.js 不需要改。
+//
+// TODO(FLUX 3 Image Klein)：后续可新增 flux3-image-klein 流程（int8 蒸馏版，16 步 / CFG 1，
+// 加载用 UNETLoader + CLIPLoader(type=flux3) + VAELoader(flux2-vae)，需要 ComfyUI 0.41+）。
+// 注意它不是 Fill 模型：没有 FLUX.1 Fill 那种把遮罩拼进 img_in 的条件通道，官方模板只有
+// 「参考图 + 指令编辑」，不吃遮罩。要按遮罩重绘只能用 InpaintModelConditioning（先把遮罩区
+// 涂空再 VAE 编码 + noise_mask）间接实现，属于社区做法，边缘和一致性不如 Fill，通常还要
+// crop/stitch 再按遮罩贴回；FLUX.2 Klein 有人这么用，FLUX 3 Klein 接入前必须实机验证。
+// 因此不能复用下面 flux 流程的 usesMask / DifferentialDiffusion / FluxGuidance 连法：
+// 新流程应设 usesMask=false（遮罩只在渲染端裁剪和贴回，与 Qwen 相同），提示词按编辑指令写。
 
 const MAX_PROMPT_LEN = 1500
 

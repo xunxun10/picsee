@@ -49,6 +49,14 @@ html, body {
     transform-origin: center center;
     display: none;
 }
+/* 内容编辑底图：几何由脚本复制 #img-single，只显示已提交的编辑效果 */
+#edit-base-canvas {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 1;
+    pointer-events: none;
+    display: none;
+}
 #annot-canvas {
     position: absolute;
     top: 0;
@@ -218,19 +226,22 @@ body.cursor-none * { cursor: none !important; }
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
-   配色跟随软件整体：浅灰半透明底 + 细边框，压在图片上时靠阴影区分边界 */
+   配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
 #draw-bar, #wm-bar, #inpaint-bar {
     position: absolute;
-    top: 6px;
-    left: 10px;
+    /* 与窗口上边缘、左边缘各留一点空隙，不贴边更透气 */
+    top: 14px;
+    left: 16px;
     z-index: 40;
-    max-width: calc(100% - 20px);
+    max-width: calc(100% - 32px);
     padding: 5px 8px 5px 12px;
     box-sizing: border-box;
-    background: rgba(244, 244, 244, 0.94);
-    border: 1px solid #cfcfcf;
+    background: rgba(255, 255, 255, 0.5);
+    border: 1px solid rgba(255, 255, 255, 0.55);
     border-radius: 6px;
-    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.16);
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.12);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
     color: #333;
     font-size: 13px;
     line-height: 24px;
@@ -246,6 +257,89 @@ body.cursor-none * { cursor: none !important; }
 #draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
 }
+
+/* 左侧竖向子模式图标列：贴边垂直居中，半透明毛玻璃底，尽量不遮挡画面；
+   按钮只放图标（文字见 title），子模式下方是统一的保存 / 退出 */
+#edit-rail {
+    position: absolute;
+    left: 16px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 45;
+    padding: 3px;
+    background: rgba(255, 255, 255, 0.3);
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    border-radius: 10px;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+    /* 只有按钮接收鼠标，半透明面板本身的空白不挡画面操作 */
+    pointer-events: none;
+    /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
+    touch-action: none;
+}
+#edit-rail:hover {
+    background: rgba(255, 255, 255, 0.56);
+    border-color: rgba(0, 0, 0, 0.12);
+}
+.edit-rail-btn {
+    display: block;
+    width: 32px;
+    height: 32px;
+    margin: 0 0 8px;
+    padding: 0;
+    background: rgba(255, 255, 255, 0.48);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-radius: 7px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    color: #3b3b3b;
+    cursor: pointer;
+    pointer-events: auto;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+.edit-rail-btn:last-child { margin-bottom: 0; }
+.edit-rail-btn:hover { background: rgba(255, 255, 255, 0.72); color: #111; }
+.edit-rail-btn.active {
+    background: #e8a200;
+    border-color: #d29100;
+    color: #fff;
+}
+.edit-rail-btn.active:hover { background: #e8a200; }
+/* 子模式按钮与保存 / 退出之间的细分隔线 */
+.edit-rail-sep {
+    display: block;
+    height: 1px;
+    margin: 0 4px 8px;
+    background: rgba(0, 0, 0, 0.12);
+}
+/* 保存按钮用轻微琥珀色强调；退出保持中性 */
+.edit-rail-save {
+    color: #b87400;
+    background: rgba(255, 206, 92, 0.32);
+    border-color: rgba(210, 145, 0, 0.32);
+}
+.edit-rail-save:hover {
+    background: #e8a200;
+    border-color: #d29100;
+    color: #fff;
+}
+.edit-rail-exit { color: #555; }
+.edit-rail-btn .ico {
+    display: block;
+    width: 18px;
+    height: 18px;
+    margin: 7px auto;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+/* 内容编辑时填充覆盖层放到水印 / 涂鸦下面：
+   最终保存顺序是「原图 → 填充结果 → 水印 → 涂鸦」，屏幕上保持一致 */
+body.content-edit #inpaint-canvas { z-index: 1; }
 /* 标记绘图操作条同样在视口顶部水平居中 */
 #draw-bar {
     left: 50%;
@@ -255,12 +349,12 @@ body.cursor-none * { cursor: none !important; }
 /* 操作条上的按钮：浅灰条上用白底 + 深灰描边，和条底色区分开 */
 #draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn {
     padding: 4px 8px;
-    background: #fff;
-    border-color: #b9b9b9;
+    background: rgba(255, 255, 255, 0.62);
+    border-color: rgba(0, 0, 0, 0.16);
     color: #333;
     vertical-align: middle;
 }
-#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover { background: #e9e9e9; }
+#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
 /* 主按钮（应用 / 保存）在浅色条上仍用强调色 */
 #draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary {
     background: #e8a200;
@@ -281,7 +375,7 @@ body.cursor-none * { cursor: none !important; }
 }
 /* 回退按钮：没有可撤销的标注时置灰 */
 #draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover { background: #fff; }
+#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
 /* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
 #draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #draw-bar .btn.on:hover { background: #e8a200; }
@@ -331,12 +425,16 @@ body.cursor-none * { cursor: none !important; }
     height: 24px;
     margin-left: 10px;
     padding: 0 6px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
+}
+/* 文字颜色：紧跟在文字输入框后面，只影响之后放置的文字（笔画颜色仍在设置面板里） */
+#draw-text-color {
+    margin-left: 6px;
 }
 
 /* 当前浏览模式（状态栏显示，点击可弹出切换菜单） */
@@ -691,9 +789,9 @@ body.fullscreen #viewport { bottom: 0; }
     height: 24px;
     margin-right: 8px;
     padding: 0 6px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -731,9 +829,9 @@ body.fullscreen #viewport { bottom: 0; }
     height: 24px;
     margin-left: 4px;
     padding: 0 2px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -744,9 +842,9 @@ body.fullscreen #viewport { bottom: 0; }
     height: 24px;
     margin-left: 4px;
     padding: 0 4px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -830,9 +928,9 @@ body.fullscreen #viewport { bottom: 0; }
     height: 24px;
     margin-left: 4px;
     padding: 0 3px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -860,7 +958,7 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 #inpaint-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#inpaint-bar .btn:disabled:hover { background: #fff; }
+#inpaint-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
 /* 「应用 / 处理中…」文字长度不同，固定最小宽度，处理时不撑宽操作条 */
 #inpaint-apply { min-width: 78px; }
 /* AI 填充是图标开关按钮：启用时高亮（与绘图操作条一致）；关闭时也可随时点「AI 设置」 */
@@ -888,9 +986,9 @@ body.fullscreen #viewport { bottom: 0; }
     max-width: calc(100vw - 220px);
     height: 24px;
     padding: 0 6px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -901,9 +999,9 @@ body.fullscreen #viewport { bottom: 0; }
     width: 92px;
     height: 24px;
     margin-left: 4px;
-    border: 1px solid #b9b9b9;
+    border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: #fff;
+    background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
     vertical-align: middle;

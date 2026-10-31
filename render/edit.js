@@ -1,0 +1,350 @@
+// 内容编辑模式（浏览器端，独立于 renderer.js）
+//
+// 把涂鸦标注 / 添加水印 / 内容填充三个子模式整合成一个「内容编辑」模式：
+//   - 左侧竖向图标列切换子模式；切换时把当前子模式已经产生的效果「压平」到
+//     #edit-base-canvas 底图上，再启动下一个子模式，所以切换不会丢失编辑效果。
+//   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和三个子模式图标连成一列；
+//     子模式自己的控件仍留在各自的操作条里。
+//   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前涂鸦」，输出到原图目录的
+//     edited 子文件夹（当前图片本身就在 edited 里时直接覆盖原文件）；具体合成与
+//     写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
+//   - 右键菜单的三个独立菜单项保持不变，点击后进入内容编辑并切到对应子模式。
+//
+// 压平策略：
+//   - 涂鸦：把标注按当前缩放 / 旋转反向映射到底图，然后清空标注。
+//   - 填充：把已应用的结果贴到底图，然后退出填充（未应用的笔迹按填充原有规则
+//     记录到「最近一次遮罩」，下次进入同一张图时会恢复）。
+//   - 水印：保持实时叠加（不压平），避免重新进入水印子模式时同一份水印被重复
+//     叠加；保存时再与底图一起合成。
+//
+// 子模块按需启动：第一次切到某个子模式时才调用它的 start()，压平后退出该子模块，
+// 下次再切回来时以新的底图重新开始。
+//
+// 对外只暴露 ContentEdit：
+//   ContentEdit.init({ info, render, currentFile, canUse, loadBase, paintDrawToBase, save, onExit })
+//   ContentEdit.start(sub)         进入内容编辑并切到 sub（已在该模式时只切换子模式）
+//   ContentEdit.switchTo(sub)      切换子模式（会先把当前子模式的效果压平到底图）
+//   ContentEdit.isActive()         是否处于内容编辑模式
+//   ContentEdit.currentSub()       当前子模式：'draw' / 'watermark' / 'inpaint'
+//   ContentEdit.getBaseCanvas()    已提交效果的底图（原图分辨率）
+//   ContentEdit.sync()             图片几何变化后同步底图画布位置
+//   ContentEdit.editKey(e)         操作条内的 Enter / Esc 统一交给内容编辑处理
+//   ContentEdit.save()             统一保存（实际合成在 hook.save 里）
+//   ContentEdit.requestExit(opts)  请求退出（填充有未保存结果时先确认）
+//   ContentEdit.exit(silent)       直接退出（silent=true 时由调用方负责重绘）
+(function (root) {
+    'use strict'
+
+    const SUBS = ['draw', 'watermark', 'inpaint']
+    const SUB_NAMES = {
+        draw: '涂鸦标注',
+        watermark: '添加水印',
+        inpaint: '内容填充',
+    }
+
+    let hook = null
+    let active = false
+    let starting = false
+    let startToken = 0
+    let sub = 'draw'
+    let started = { draw: false, watermark: false, inpaint: false }
+    let saveBusy = false
+    let exiting = false
+
+    let rail = null
+    let saveEl = null
+    let exitEl = null
+    let base = null
+
+    const info = (msg) => { if (hook && hook.info) hook.info(msg) }
+    const imgEl = () => document.getElementById('img-single')
+
+    // ===== 底图 =====
+    // 底图使用原图分辨率、自然方向；涂鸦压平时按当前缩放 / 旋转反向映射进去，
+    // 所以显示时仍跟随 #img-single 的 CSS 几何，旋转也不会把标注转歪。
+    function initBase(img) {
+        if (!base) base = document.getElementById('edit-base-canvas')
+        if (!base || !img) return false
+        const w = img.naturalWidth || img.width
+        const h = img.naturalHeight || img.height
+        if (!w || !h) return false
+        base.width = w
+        base.height = h
+        const ctx = base.getContext('2d')
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(img, 0, 0)
+        sync()
+        return true
+    }
+
+    // 底图几何跟随 #img-single（与 #wm-canvas 同一套做法）
+    function sync() {
+        if (!active || !base) return
+        const img = imgEl()
+        if (!img) return
+        ;['left', 'top', 'width', 'height', 'transform'].forEach((k) => {
+            base.style[k] = img.style[k]
+        })
+        base.style.display = img.style.display === 'none' ? 'none' : 'block'
+    }
+
+    function clearBase() {
+        if (!base) return
+        base.style.display = 'none'
+        base.width = 0
+        base.height = 0
+    }
+
+    function getBaseCanvas() {
+        return base && base.width > 0 ? base : null
+    }
+
+    // ===== 压平当前子模式 =====
+    // 水印保持实时叠加，不压平；涂鸦 / 填充压平后退出子模块，下次进入时从新底图开始。
+    function bakeCurrent() {
+        if (!active || !base || base.width <= 0) return
+        if (sub === 'draw' && started.draw && Draw.isActive()) {
+            const ctx = base.getContext('2d')
+            if (hook && hook.paintDrawToBase) hook.paintDrawToBase(ctx, base.width, base.height)
+            Draw.exit(true)
+            started.draw = false
+        } else if (sub === 'inpaint' && started.inpaint && Inpaint.isActive()) {
+            Inpaint.paintResults(base.getContext('2d'))
+            Inpaint.exit(true)
+            started.inpaint = false
+        }
+        sync()
+    }
+
+    // ===== 子模块启停 =====
+    function setModuleEnabled(name, on) {
+        if (name === 'draw') Draw.setEnabled(on)
+        else if (name === 'watermark') Watermark.setEnabled(on)
+        else if (name === 'inpaint') Inpaint.setEnabled(on)
+    }
+    function showModuleBar(name, on) {
+        if (name === 'draw') Draw.showBar(on)
+        else if (name === 'watermark') Watermark.showBar(on)
+        else if (name === 'inpaint') Inpaint.showBar(on)
+    }
+    // 第一次进入某个子模式时启动它；之后切换只开关指针事件与操作条
+    function ensureStarted(name) {
+        if (started[name]) {
+            setModuleEnabled(name, name === sub)
+            showModuleBar(name, name === sub)
+            return
+        }
+        started[name] = true
+        if (name === 'draw') {
+            Draw.start()
+            Draw.setEnabled(name === sub)
+            Draw.showBar(name === sub)
+            return
+        }
+        if (name === 'watermark') {
+            Watermark.start()
+            Watermark.setEnabled(name === sub)
+            Watermark.showBar(name === sub)
+            return
+        }
+        // 内容填充需要异步加载底图；加载失败时模块会自行 exit，这里允许下次重试
+        const p = Inpaint.start()
+        Inpaint.setEnabled(name === sub)
+        Inpaint.showBar(name === sub)
+        if (p && typeof p.then === 'function') {
+            p.then(() => {
+                if (!Inpaint.isActive()) {
+                    started.inpaint = false
+                    if (active && sub === 'inpaint') {
+                        info('内容填充不可用，已切换到涂鸦标注')
+                        switchTo('draw')
+                    }
+                }
+            }).catch(() => {
+                started.inpaint = false
+            })
+        }
+    }
+
+    function updateUi() {
+        if (!rail) return
+        rail.querySelectorAll('.edit-rail-btn[data-sub]').forEach((b) => {
+            b.classList.toggle('active', b.dataset.sub === sub)
+        })
+    }
+
+    // ===== 模式开关 =====
+    function start(target) {
+        const next = SUBS.includes(target) ? target : 'draw'
+        if (active) {
+            switchTo(next)
+            return true
+        }
+        if (starting) return false
+        if (hook && hook.canUse && !hook.canUse()) {
+            info('内容编辑仅支持相框模式 / 原图模式')
+            return false
+        }
+        const f = hook && hook.currentFile ? hook.currentFile() : ''
+        if (!f) {
+            info('请先打开一张图片')
+            return false
+        }
+        active = true
+        starting = true
+        exiting = false
+        sub = next
+        started = { draw: false, watermark: false, inpaint: false }
+        const token = ++startToken
+        document.body.classList.add('content-edit')
+        if (rail) rail.classList.remove('hidden')
+        updateUi()
+        if (hook && hook.onStart) hook.onStart()
+
+        Promise.resolve()
+            .then(() => (hook && hook.loadBase ? hook.loadBase() : null))
+            .then((img) => {
+                if (!active || token !== startToken) return
+                starting = false
+                if (!initBase(img)) {
+                    info('内容编辑：原图加载失败')
+                    exit(true)
+                    return
+                }
+                ensureStarted(sub)
+            })
+            .catch((e) => {
+                if (!active || token !== startToken) return
+                starting = false
+                info('内容编辑：' + ((e && e.message) || '原图加载失败'))
+                exit(true)
+            })
+        return true
+    }
+
+    function switchTo(target) {
+        if (!SUBS.includes(target)) return
+        if (!active) {
+            start(target)
+            return
+        }
+        if (starting) return
+        if (target === sub) {
+            ensureStarted(target)
+            updateUi()
+            return
+        }
+        // 先结束当前子模式的落笔 / 拖动，再把已有效果压平到底图
+        setModuleEnabled(sub, false)
+        showModuleBar(sub, false)
+        bakeCurrent()
+        sub = target
+        ensureStarted(sub)
+        updateUi()
+        info('已切换到' + SUB_NAMES[sub])
+    }
+
+    // silent=true 时由调用方负责后续重绘（翻页 / 切模式等）
+    function exit(silent) {
+        if (!active) return
+        active = false
+        starting = false
+        startToken++
+        exiting = false
+        document.body.classList.remove('content-edit')
+        if (rail) rail.classList.add('hidden')
+        if (started.inpaint && Inpaint.isActive()) Inpaint.exit(true)
+        if (started.draw && Draw.isActive()) Draw.exit(true)
+        if (started.watermark && Watermark.isActive()) Watermark.exit(true)
+        started = { draw: false, watermark: false, inpaint: false }
+        clearBase()
+        if (hook && hook.onExit) hook.onExit()
+        if (!silent) {
+            if (hook && hook.render) hook.render()
+            info('已退出内容编辑')
+        }
+    }
+
+    // 用户主动退出 / 切图 / 切模式前调用：填充有已应用未保存的结果时先确认
+    async function requestExit(opts) {
+        if (!active) return true
+        if (exiting) return false
+        exiting = true
+        try {
+            if (started.inpaint && Inpaint.isActive()) {
+                const ok = await Inpaint.requestExit({ silent: true })
+                if (!ok) return false
+            }
+        } finally {
+            exiting = false
+        }
+        exit(!!(opts && opts.silent))
+        return true
+    }
+
+    // ===== 保存 =====
+    function save() {
+        if (!active || starting || saveBusy) return
+        if (!hook || !hook.save) return
+        saveBusy = true
+        Promise.resolve()
+            .then(() => hook.save())
+            .catch((e) => info('保存失败：' + ((e && e.message) || '处理出错')))
+            .finally(() => { saveBusy = false })
+    }
+
+    // ===== 操作条内的键盘 =====
+    // 水印 / 填充操作条会 stopPropagation，所以由它们把 Enter / Esc 转到这里。
+    // 填充子模式的 Enter 仍然是「应用 / 粘贴」，交给填充模块自己处理。
+    function editKey(e) {
+        if (!active || !e) return false
+        if (e.key === 'Escape') {
+            e.preventDefault()
+            requestExit()
+            return true
+        }
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+            if (sub === 'inpaint') return false
+            e.preventDefault()
+            save()
+            return true
+        }
+        return false
+    }
+
+    function isActive() { return active }
+    function currentSub() { return active ? sub : null }
+
+    // ===== 初始化 =====
+    function init(h) {
+        hook = h || {}
+        rail = document.getElementById('edit-rail')
+        saveEl = document.getElementById('edit-save')
+        exitEl = document.getElementById('edit-exit')
+        base = document.getElementById('edit-base-canvas')
+
+        if (rail) {
+            rail.querySelectorAll('.edit-rail-btn[data-sub]').forEach((b) => {
+                b.addEventListener('click', () => switchTo(b.dataset.sub))
+                // 避免点击后按钮获得焦点，后续空格 / 方向键误触
+                b.addEventListener('mousedown', (e) => e.preventDefault())
+            })
+        }
+        // 保存 / 退出按钮与子模式按钮放在同一列，绑定在这里统一初始化
+        if (saveEl) {
+            saveEl.addEventListener('click', save)
+            saveEl.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (exitEl) {
+            exitEl.addEventListener('click', () => requestExit())
+            exitEl.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+
+        updateUi()
+    }
+
+    root.ContentEdit = {
+        init, start, switchTo, isActive, currentSub, getBaseCanvas, sync,
+        editKey, save, requestExit, exit,
+    }
+})(typeof self !== 'undefined' ? self : this)

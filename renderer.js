@@ -245,6 +245,8 @@
         Watermark.sync()
         // 内容识别填充的遮罩 / 结果覆盖层也跟随图片几何
         Inpaint.sync()
+        // 内容编辑底图（已压平的涂鸦 / 填充）同样跟随图片几何
+        ContentEdit.sync()
     }
 
     function showFocusBorder(cx, cy, w, h, angle) {
@@ -298,9 +300,8 @@
 
     // 无图片（或未选择图片）时显示默认索引图：按视口等比缩放贴合，避免四周留白过大
     function showPlaceholder() {
-        // 没有可操作的图片时退出水印 / 填充模式，避免画布停留在占位图上
-        if (Watermark.isActive()) Watermark.exit()
-        if (Inpaint.isActive()) Inpaint.exit(true)
+        // 没有可操作的图片时退出内容编辑，避免画布停留在占位图上
+        if (ContentEdit.isActive()) ContentEdit.exit(true)
         chooseStage.style.display = 'none'
         cartoonStage.style.display = 'none'
         focusBorders.classList.add('hidden')
@@ -702,9 +703,9 @@
 
     // ============ 打开图片 ============
     async function openFile(p, reload) {
-        // 填充遮罩绑定的是某一张具体图片，换图 / 换目录时先退出；
+        // 内容编辑绑定的是某一张具体图片，换图 / 换目录时先退出；
         // 有未保存的填充结果时先确认，取消就留在当前图
-        if (Inpaint.isActive() && !(await Inpaint.requestExit({ silent: true }))) return false
+        if (ContentEdit.isActive() && !(await ContentEdit.requestExit({ silent: true }))) return false
         const res = await API.Invoke({ type: 'scan-folder', path: p })
         if (!res || !res.files) { info('该文件夹无图片'); return false }
         // 传入的是具体文件（拖入/双击）且父目录扫不出任何图片：真实原因是文件本身格式不支持
@@ -760,8 +761,8 @@
     }
 
     function loadAndApply() {
-        // 换图后遮罩尺寸 / 内容都会失效，先退出填充模式（静默，随后的 render 会重绘）
-        if (Inpaint.isActive()) Inpaint.exit(true)
+        // 换图后底图 / 遮罩都会失效，先退出内容编辑（静默，随后的 render 会重绘）
+        if (ContentEdit.isActive()) ContentEdit.exit(true)
         const f = currentFile()
         if (!f) { showIndexPic(); State.hasImage = false; return Promise.resolve() }
         chooseStage.style.display = 'none'
@@ -842,8 +843,8 @@
             return
         }
         // 已浏览到图片时清空残留的临时提示（如打开前的“请选择图片”），避免一直显示。
-        // 水印模式下状态栏要保留日期来源提示，刷新视图时不能清掉。
-        if (!Watermark.isActive()) setSt('st-info', '')
+        // 水印子模式下状态栏要保留日期来源提示，刷新视图时不能清掉。
+        if (ContentEdit.currentSub() !== 'watermark') setSt('st-info', '')
         setSt('st-times', State.curTimes.toFixed(2) + 'x')
         let passed = State.curIndex - State.firstIndex + 1
         if (passed <= 0) passed += State.files.length
@@ -903,8 +904,8 @@
     let pendingNav = 0
     let pendingNavOffset                        // 漫画滚动越界翻页携带的连续滚动残留（undefined 表示普通翻页）
     async function goStep(dir, cartoonOffset) {
-        // 翻页会丢弃填充里已应用但未保存的结果：先确认，取消就停在当前图
-        if (Inpaint.isActive() && !(await Inpaint.requestExit({ silent: true }))) return false
+        // 翻页会丢弃内容编辑里尚未保存的结果：先确认，取消就停在当前图
+        if (ContentEdit.isActive() && !(await ContentEdit.requestExit({ silent: true }))) return false
         // 漫画模式越界翻页沿用残留偏移，保持滚动连续；其它情况一律归零
         State.overHeight = cartoonOffset === undefined ? 0 : cartoonOffset
         cartoonSyncScroll()
@@ -1080,6 +1081,8 @@
         loadFull: loadFullImage,
         currentFile,
         normFromClient: imgNormFromClient,
+        // 操作条内的 Enter / Esc 交给内容编辑统一处理（保存 / 退出）
+        editKey: (e) => ContentEdit.editKey(e),
         // 水印操作条比窗口还宽时，让主进程把窗口加宽到能完整显示
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
@@ -1091,15 +1094,33 @@
         info,
         render,
         invoke: API.Invoke,
-        loadFull: loadFullImage,
+        // 内容编辑里填充以「已压平的底图」为基线，而不是磁盘上的原图
+        loadFull: loadFullForEdit,
         currentFile,
         normFromClient: imgNormFromClient,
         angle: () => fmtAngle(State.curAngle),
         viewW,
         viewH,
+        // 操作条内的 Enter / Esc 交给内容编辑统一处理（保存 / 退出）
+        editKey: (e) => ContentEdit.editKey(e),
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
         // 覆盖保存后重读文件（显示与全尺寸基线），见 reloadInpaintFile
         reloadFile: reloadInpaintFile,
+    })
+
+    // ============ 内容编辑 ============
+    // 把涂鸦 / 水印 / 填充整合为一个模式：左侧图标切换子模式，切换时把当前子模式
+    // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
+    ContentEdit.init({
+        info,
+        render,
+        currentFile,
+        canUse: () => State.mode !== 'CARTOON' && State.mode !== 'CHOOSE',
+        // 底图按原图分辨率加载（RAW 用全尺寸解码缓存）
+        loadBase: () => loadFullImage(currentFile()),
+        // 把涂鸦按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
+        paintDrawToBase: (ctx, bw, bh) => paintDrawToCanvas(ctx, bw, bh),
+        save: saveContentEdit,
     })
 
     // ============ 保存画面 ============
@@ -1131,6 +1152,95 @@
         for (let i = 3; i < d.length; i += 4) if (d[i] < 255) return true
         return false
     }
+    // ============ 内容编辑统一保存 ============
+    // 输出到原图目录的 edited 子文件夹；当前图片本身就在 edited 里时直接覆盖原文件。
+    // 与保存画面不同，这里不弹保存对话框：和原来的水印 / 填充保存保持一致，一次点按直接落盘。
+    function splitPathParts(p) {
+        const s = String(p || '')
+        const i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/'))
+        return {
+            dir: i >= 0 ? s.slice(0, i) : '',
+            name: i >= 0 ? s.slice(i + 1) : s,
+            sep: i >= 0 ? s.charAt(i) : '\\',
+        }
+    }
+    function baseNameNoExt(p) {
+        return splitPathParts(p).name.replace(/\.[^.]*$/, '') || 'edited'
+    }
+    // 与添加水印一致的输出格式：尽量沿用原图，RAW 输出 JPG，其它不便按原格式编码的输出 PNG
+    function contentOutputExt(p) {
+        const e = getExt(p)
+        if (e === 'jpg' || e === 'jpeg') return 'jpg'
+        if (e === 'png') return 'png'
+        if (e === 'webp') return 'webp'
+        if (isRaw(p)) return 'jpg'
+        return 'png'
+    }
+    function canvasToBytes(c, mime) {
+        return new Promise((resolve) => {
+            if (c.toBlob) {
+                c.toBlob((blob) => {
+                    if (!blob) { resolve(null); return }
+                    blob.arrayBuffer().then((ab) => resolve(new Uint8Array(ab))).catch(() => resolve(null))
+                }, mime, IMG_QUALITY.ULTRA)
+                return
+            }
+            const dataUrl = c.toDataURL(mime, IMG_QUALITY.ULTRA)
+            const b64 = String(dataUrl).split(',')[1] || ''
+            const bin = atob(b64)
+            const out = new Uint8Array(bin.length)
+            for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+            resolve(out)
+        })
+    }
+    let contentSaveBusy = false
+    async function saveContentEdit() {
+        if (contentSaveBusy) return
+        const f = currentFile()
+        if (!f) { info('请先打开一张图片'); return }
+        if (Inpaint.isActive() && Inpaint.isBusy && Inpaint.isBusy()) {
+            info('正在应用填充，请稍候再保存')
+            return
+        }
+        if (Inpaint.isActive() && Inpaint.hasPendingMask && Inpaint.hasPendingMask()) {
+            info('还有未应用的遮罩，请先点「应用」或回退撤销')
+            return
+        }
+        contentSaveBusy = true
+        try {
+            const c = composeContentEdit()
+            if (!c) { info('内容编辑底图尚未准备好'); return }
+            const ext = contentOutputExt(f)
+            const mime = ext === 'jpg' ? 'image/jpeg' : (ext === 'webp' ? 'image/webp' : 'image/png')
+            const bytes = await canvasToBytes(c, mime)
+            if (!bytes) { info('保存失败：图片编码出错'); return }
+            const sp = splitPathParts(f)
+            const inEdited = splitPathParts(sp.dir).name.toLowerCase() === 'edited'
+            const keepExt = ['jpg', 'jpeg', 'png', 'webp'].includes(getExt(f))
+            const overwrote = inEdited && keepExt
+            const outPath = inEdited
+                ? (keepExt ? f : sp.dir + sp.sep + baseNameNoExt(f) + '.' + ext)
+                : sp.dir + sp.sep + 'edited' + sp.sep + baseNameNoExt(f) + '.' + ext
+            const r = await API.Invoke({ type: 'save-format-bin', path: outPath, bytes })
+            if (!r || !r.ok) {
+                info('保存失败：' + ((r && r.err) || '写入文件出错'))
+                return
+            }
+            // 已应用但还没保存的填充结果现在写进了 edited，清除「未保存」提醒
+            if (Inpaint.isActive() && Inpaint.markSaved) Inpaint.markSaved()
+            // 覆盖的是当前文件：换版本号，之后重新打开这张图时能读到新内容（当前画面不动）
+            if (overwrote) bumpFileVersion(f)
+            const label = inEdited
+                ? fileBase(outPath)
+                : 'edited' + sp.sep + fileBase(outPath)
+            info('内容编辑结果已保存：' + label + (overwrote ? '（已覆盖原文件）' : ''))
+        } catch (e) {
+            info('保存失败：' + ((e && e.message) || '编码或写入出错'))
+        } finally {
+            contentSaveBusy = false
+        }
+    }
+
     // Enter 连发 / 连续点击「保存」只处理一次，避免叠出多个保存对话框
     let saveScreenBusy = false
     async function saveScreen() {
@@ -1191,7 +1301,7 @@
         if (act.indexOf('open') >= 0) {
             // 标注保存后直接在当前窗口打开刚保存的图片：不再交给系统默认程序，
             // 否则关联程序（包括 picsee 自身）会再拉起一个新窗口。
-            if (Draw.isActive()) Draw.reset()
+            if (ContentEdit.isActive()) ContentEdit.exit(true)
             openFile(p, true).then((ok) => {
                 if (ok) info('已保存' + (note ? '（' + note + '）' : '') + '并重新打开: ' + p)
             })
@@ -1218,6 +1328,67 @@
     // 将当前图片（原图分辨率）与标注合成为离屏 canvas。
     // 输出尺寸 = 原图像素尺寸，旋转后按当前显示方向交换宽高；
     // 不再整屏截图，因此不会带上视口灰底与相框模式的 5px 边距，缩小展示的图片也不会降分辨率。
+    // 把涂鸦标注按「当前缩放 / 旋转」反向映射到自然方向的底图：
+    // 屏幕上的标注是水平放置的，直接按自然方向画进去会被随后的旋转转歪，
+    // 所以这里在映射里带上 -角度，显示 / 保存时再随图片转回来，标注仍然水平。
+    function paintDrawToCanvas(ctx, bw, bh) {
+        if (!ctx || !bw || !bh || !natW || !natH) return
+        const angle = fmtAngle(State.curAngle)
+        const W = natW * State.curTimes
+        const H = natH * State.curTimes
+        if (!(W > 0) || !(H > 0)) return
+        const c = singleCenter(W, H)
+        const rad = angle * Math.PI / 2
+        const cos = Math.cos(rad)
+        const sin = Math.sin(rad)
+        // 屏幕坐标 -> 底图像素（含逆旋转）：底图自然方向，显示时再乘 CSS rotate(angle*90°)
+        const a = cos * bw / W
+        const cc = sin * bw / W
+        const b = -sin * bh / H
+        const d = cos * bh / H
+        const e = 0.5 * bw - c.x * a - c.y * cc
+        const f = 0.5 * bh - c.x * b - c.y * d
+        ctx.save()
+        ctx.setTransform(a, b, cc, d, e, f)
+        Draw.paint(ctx)
+        ctx.restore()
+    }
+
+    // 内容编辑统一保存用的合成：底图（已压平的涂鸦 / 填充） + 水印 + 当前未压平的效果，
+    // 再按当前手动旋转输出。返回原图分辨率的 canvas。
+    // 绘制顺序与屏幕层级一致：底图 → 填充预览 → 水印 → 涂鸦标注。
+    function composeContentEdit() {
+        const base = ContentEdit.getBaseCanvas()
+        if (!base) return null
+        const bw = base.width
+        const bh = base.height
+        const work = document.createElement('canvas')
+        work.width = bw
+        work.height = bh
+        const wctx = work.getContext('2d')
+        wctx.drawImage(base, 0, 0)
+        const sub = ContentEdit.currentSub()
+        // 填充预览在水印下面
+        if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
+        // 水印始终实时叠加
+        if (Watermark.isActive()) Watermark.paintOn(wctx)
+        // 当前子模式还没压平的涂鸦在水印上面
+        if (sub === 'draw' && Draw.isActive()) paintDrawToCanvas(wctx, bw, bh)
+        const angle = fmtAngle(State.curAngle)
+        const outW = (angle % 2) ? bh : bw
+        const outH = (angle % 2) ? bw : bh
+        const out = document.createElement('canvas')
+        out.width = outW
+        out.height = outH
+        const octx = out.getContext('2d')
+        octx.save()
+        octx.translate(outW / 2, outH / 2)
+        octx.rotate(angle * Math.PI / 2)
+        octx.drawImage(work, -bw / 2, -bh / 2, bw, bh)
+        octx.restore()
+        return out
+    }
+
     function composeView() {
         return new Promise((resolve) => {
             const angle = fmtAngle(State.curAngle)
@@ -1833,6 +2004,14 @@
             } catch (e) { /* 回退显示缓存 */ }
         }
         return await loadImg(p)
+    }
+
+    // 内容编辑里填充的「全尺寸原图」是已经压平过涂鸦 / 填充结果的底图；
+    // 底图还没准备好时退回磁盘原图（理论上不会发生：内容编辑先加载底图再启动子模块）。
+    async function loadFullForEdit(file) {
+        const base = ContentEdit.isActive() ? ContentEdit.getBaseCanvas() : null
+        if (base) return base
+        return await loadFullImage(file)
     }
 
     // 内容填充覆盖保存后调用：文件内容已变，先换版本号让浏览器重新读盘，
@@ -2499,19 +2678,15 @@
         const stMode = document.getElementById('st-mode')
         if (stMode) stMode.textContent = (MODE_NAMES[State.mode] || State.mode) + '模式'
     }
-    // 菜单切模式：如果填充里还有没保存的结果，先确认再退出，确认后才真正切模式
+    // 菜单切模式：内容编辑里还有没保存的填充结果时先确认，确认后才真正切模式
     function requestSetMode(m, anchor) {
-        if (!Inpaint.isActive()) { setMode(m, anchor); return }
-        Inpaint.requestExit({ silent: true }).then((ok) => { if (ok) setMode(m, anchor) })
+        if (!ContentEdit.isActive()) { setMode(m, anchor); return }
+        ContentEdit.requestExit({ silent: true }).then((ok) => { if (ok) setMode(m, anchor) })
     }
     function setMode(m, anchor) {
-        // 涂鸦标注只针对单张图片：切到漫画/筛选模式前先退出（顺带清空标注），
-        // 否则标注坐标对应的是上一个视图，保存会与画面错位
-        if ((m === 'CARTOON' || m === 'CHOOSE') && Draw.isActive()) Draw.reset()
-        // 水印画布贴在单张图片上，切到多图模式后同样没有意义
-        if ((m === 'CARTOON' || m === 'CHOOSE') && Watermark.isActive()) Watermark.exit()
-        // 填充遮罩只针对单张图片，多图模式没有可对齐的画布
-        if ((m === 'CARTOON' || m === 'CHOOSE') && Inpaint.isActive()) Inpaint.exit(true)
+        // 内容编辑只针对单张图片，切模式前已经由 requestSetMode 退出；
+        // 这里再兜底一次，避免直接从别处调用 setMode 时留下覆盖画布
+        if (ContentEdit.isActive()) ContentEdit.exit(true)
         State.mode = m
         cartoonSyncScroll()
         State.chooseLarge = null
@@ -2790,25 +2965,21 @@
             if (e.key === 'Escape') { hideCtxMenu(); hideModeMenu() }
             return
         }
-        // 涂鸦标注 / 添加水印模式：Enter 等同于点操作条上的「保存」。
-        // 焦点在水印操作条里时由它自己处理（该操作条会 stopPropagation），这里覆盖其余情况。
-        // 输入法正在组字时（中文输入的确认键也是 Enter）不触发保存。
-        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-            if (Inpaint.isActive()) { e.preventDefault(); Inpaint.enterKey(); return }
-            if (Draw.isActive()) { e.preventDefault(); saveScreen(); return }
-            if (Watermark.isActive()) { e.preventDefault(); Watermark.save(); return }
-        }
-        // 填充模式下按 Esc 退出；有未保存的填充结果时先确认
-        if (e.key === 'Escape' && Inpaint.isActive()) {
-            e.preventDefault()
-            Inpaint.requestExit()
-            return
-        }
-        // 水印模式下按 Esc 退出（操作条已不再提供退出按钮）
-        if (e.key === 'Escape' && Watermark.isActive()) {
-            e.preventDefault()
-            Watermark.exit()
-            return
+        // 内容编辑：Enter 统一保存，Esc 退出（填充有未保存结果时先确认）。
+        // 各子操作条里的按键已转给 ContentEdit.editKey；这里兜底其余情况。
+        if (ContentEdit.isActive()) {
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                // 填充子模式 Enter 是「应用 / 粘贴」，交给填充模块自己处理
+                if (ContentEdit.currentSub() === 'inpaint') { e.preventDefault(); Inpaint.enterKey(); return }
+                e.preventDefault()
+                ContentEdit.save()
+                return
+            }
+            if (e.key === 'Escape') {
+                e.preventDefault()
+                ContentEdit.requestExit()
+                return
+            }
         }
         // 命令快捷键优先于方向键分支，否则 Ctrl+←/→ 会被当成翻页/拖动
         const act = shortcutAction(e)
@@ -2870,6 +3041,8 @@
         Watermark.sync()
         // 填充遮罩 / 结果预览同样跟随平移
         Inpaint.sync()
+        // 内容编辑底图同样跟随平移
+        ContentEdit.sync()
     }
 
     // 鼠标滚轮
@@ -3036,6 +3209,7 @@
     // 涂鸦 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
     // 否则鼠标移到画面下方涂抹时会挡住画笔区域，还容易误点前进 / 删除等按钮。
     function isModeWithOwnBar() {
+        if (ContentEdit.isActive()) return true
         if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive()) return true
         const iconLayer = document.getElementById('icon-mask-layer')
         return !!(iconLayer && !iconLayer.classList.contains('hidden'))
@@ -3087,8 +3261,8 @@
     function runCmd(cmd) {
         // 填充结果只是画面上的预览，还没写入文件；此时执行其它图片处理命令会处理原始图片，
         // 用户容易误以为结果已经包含在内，因此先提示保存或退出
-        if (Inpaint.isActive() && ['changetype', 'compression', 'compressall', 'compresswx', 'compresswxall', 'saverot', 'makeicon'].includes(cmd)) {
-            info('请先保存或退出内容填充')
+        if (ContentEdit.isActive() && ['changetype', 'compression', 'compressall', 'compresswx', 'compresswxall', 'saverot', 'makeicon'].includes(cmd)) {
+            info('请先保存或退出内容编辑')
             return
         }
         switch (cmd) {
@@ -3102,34 +3276,12 @@
             case 'mark': markCur(); break
             case 'savedel': goMark(); break
             case 'drawline':
-                // 涂鸦标注针对单张图片：漫画/筛选模式下没有可保存的单张画面，直接提示不可用
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('涂鸦标注仅支持相框模式 / 原图模式'); break }
-                if (Watermark.isActive()) Watermark.exit()
-                if (Inpaint.isActive()) {
-                    // 退出填充有未保存结果时先确认，确认后再进入涂鸦
-                    Inpaint.requestExit().then((ok) => { if (ok) Draw.toggle() })
-                    break
-                }
-                Draw.toggle(); break
-            case 'watermark': {
-                // 水印同样只针对单张图片
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('添加水印仅支持相框模式 / 原图模式'); break }
-                if (!currentFile()) { info('请先打开一张图片'); break }
-                if (Draw.isActive()) Draw.reset()
-                if (Inpaint.isActive()) {
-                    Inpaint.requestExit().then((ok) => { if (ok) Watermark.toggle() })
-                    break
-                }
-                Watermark.toggle()
-                break
-            }
+            case 'watermark':
             case 'inpaint': {
-                // 内容识别填充只针对单张图片
-                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容填充仅支持相框模式 / 原图模式'); break }
+                // 三个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
+                if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容编辑仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
-                if (Draw.isActive()) Draw.reset()
-                if (Watermark.isActive()) Watermark.exit()
-                Inpaint.toggle()
+                ContentEdit.start(cmd === 'drawline' ? 'draw' : cmd)
                 break
             }
             case 'changetype': showChangeTypeDlg(); break
@@ -3229,7 +3381,9 @@
             return
         }
         if (!draw || !State.hasImage) return
-        if (!Draw.isActive()) Draw.toggle()
+        // 截屏标注窗口同样进入内容编辑的涂鸦子模式：关闭窗口时仍由
+        // saveAndCopyShotDraft 把标注写回截图文件并同步剪贴板。
+        if (!ContentEdit.isActive()) ContentEdit.start('draw')
         // 操作条显示后再按最终视口尺寸对齐标注画布（窗口尺寸刚被 FitWindowToImage 调过）
         Draw.resize()
         info(shot ? '可直接在截图上标注；关闭窗口会自动保存并复制' : '可直接在截图上标注')
