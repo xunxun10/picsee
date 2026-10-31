@@ -5,6 +5,8 @@
 // 「擦除」是叠加在两个笔刷上的开关：开启后涂抹只擦掉当前笔刷对应的笔迹（移除擦红、参考擦蓝）；
 // 勾选「颜色范围」后只涂抹取色范围内（画笔圆圈里出现的颜色）的像素，移除 / 参考都适用；
 // 选择笔刷大小 / 质量后点「应用」调用原生 PatchMatch 插件，结果先预览在画面上；
+// 开启「加强」（闪电图标）后插件在普通流程上再加结构优先初始化（Criminisi 优先级）、
+// 粗层更大补丁、独立迭代表和更宽羽化，结构和接缝更连贯但更慢；
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
 // （默认阿里云百炼通义万相 2.1，主进程负责请求与下载），再把结果按遮罩贴回 ROI。
 // 每次应用的结果都会叠加保留（可继续涂抹其他区域，新结果以已填充的画面为纹理来源），
@@ -149,6 +151,9 @@
     // autoApplyLock 在 apply() 真正占用 busy 之前挡住新的落笔，避免两次填充并发。
     let repeatOn = false
     let autoApplyLock = false
+    // 加强：开启后把 options.enhanced 传给原生插件，走更慢但纹理 / 结构更连贯的算法。
+    // 与质量档位一样按实例记忆（localStorage），不随每次进入重置。
+    let boostOn = false
     // 颜色范围：复用同一套笔迹结构，只在落笔时按原图颜色逐像素裁剪（移除 / 参考都适用）
     let colorRangeOn = false
     let colorRangeArmed = false  // 已启用但还没取色：下一次点击画面只取色，不涂抹
@@ -182,6 +187,7 @@
     let colorRangeEl = null
     let colorChipEl = null
     let repeatEl = null
+    let boostEl = null
     let aiEl = null
     let aiSetEl = null
     let aiDlg = null
@@ -403,6 +409,7 @@
             localStorage.setItem(CFG_KEY, JSON.stringify({
                 brush: brushPx(),
                 quality: qualityEl.value,
+                boost: boostOn,
                 aiPrompt: aiPromptValues.cloud,
                 aiPrompts: aiPromptValues,
                 aiFull: !!(aiFullEl && aiFullEl.checked),
@@ -533,6 +540,7 @@
             if (!o) return
             if (isFinite(o.brush)) brushEl.value = clampNum(o.brush, BRUSH_MIN, BRUSH_MAX, BRUSH_DEF)
             if (QUALITY[o.quality]) qualityEl.value = o.quality
+            boostOn = o.boost === true
             const aps = o.aiPrompts && typeof o.aiPrompts === 'object' ? o.aiPrompts : null
             if (aps) {
                 for (const key of ['cloud', 'local']) {
@@ -2963,6 +2971,11 @@
                 ? (localAiOn() ? '本地 AI 由 ComfyUI 模型处理，质量档位不生效' : 'AI 填充由服务端模型处理，质量档位不生效')
                 : '快速适合小瑕疵；标准适合大多数场景；高质量更慢'
         }
+        // 加强只作用于本机 PatchMatch；AI 模式下由模型处理，置灰避免误解
+        if (boostEl) {
+            boostEl.disabled = locked || aiAnyOn()
+            boostEl.title = boostTitle()
+        }
         if (modeMaskEl) modeMaskEl.disabled = busy || aiAnyOn()
         if (modeSourceEl) {
             modeSourceEl.disabled = busy || aiAnyOn()
@@ -3311,6 +3324,8 @@
             }
 
             const options = Object.assign({}, QUALITY[qualityEl.value] || QUALITY.normal)
+            // 加强：交给原生插件走增强流程（结构初始化 / 补丁尺寸 / 迭代 / 羽化都不同）
+            if (boostOn) options.enhanced = true
             if (source) options.source = source
             const res = await hook.invoke({
                 type: 'inpaint-run',
@@ -3358,10 +3373,13 @@
             refreshUnsaved()
             saveMaskNow()
             const ms = res.stats && isFinite(res.stats.elapsedMs) ? Math.round(res.stats.elapsedMs) : 0
-            setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') +
+            // 加强会跑多轮取平均，把轮数带出来，方便确认加强确实生效
+            const passes = boostOn && res.stats && res.stats.passes > 1 ? res.stats.passes : 0
+            const boostNote = boostOn ? (passes ? '，加强 ' + passes + ' 轮' : '，加强') : ''
+            setStatus('已完成' + (ms ? '（' + ms + ' ms）' : '') + boostNote +
                 (hadSource ? '，参考区域保留，可继续涂抹' : '，可保存或继续涂抹其他区域'))
-            info('内容填充完成' + (ms ? '，用时 ' + ms + ' ms' : '') +
-                (hadSource ? '；参考区域已保留' : ''))
+            info('内容填充完成' + (boostOn ? '（加强' + (passes ? ' ' + passes + ' 轮' : '') + '）' : '') +
+                (ms ? '，用时 ' + ms + ' ms' : '') + (hadSource ? '；参考区域已保留' : ''))
         } catch (e) {
             info('填充失败：' + ((e && e.message) || e))
             setStatus('填充失败')
@@ -4746,6 +4764,30 @@
             setStatus(repeatOn ? '多次应用已开启：松开鼠标即应用移除区域' : '多次应用已关闭')
         }
     }
+    // 加强开关：把填充交给原生插件的增强流程（默认关闭，按实例记住）。
+    // AI 模式下由模型处理，按钮会置灰，这里的开关不影响 AI。
+    function boostTitle() {
+        if (aiAnyOn()) {
+            return '加强只作用于本机填充；AI 填充由模型处理，不需要也无法使用加强'
+        }
+        return boostOn
+            ? '加强已开启：结构优先初始化 + 粗层更大补丁 + 更多迭代 + 两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，耗时约为普通的 3~4 倍；再点一次关闭'
+            : '加强（开关）：开启后在普通流程上增加结构优先初始化（强边缘 / 长直线先从边界接上）、粗层更大补丁、更多迭代，并用两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳，耗时约为普通的 3~4 倍；只在普通填充下生效'
+    }
+    function setBoostOn(on, quiet) {
+        boostOn = !!on
+        if (boostEl) {
+            boostEl.classList.toggle('on', boostOn)
+            boostEl.setAttribute('aria-pressed', boostOn ? 'true' : 'false')
+            boostEl.title = boostTitle()
+        }
+        if (!quiet && active && !busy) {
+            setStatus(boostOn ? '加强已开启：结构 / 接缝更稳，耗时约为普通的 3~4 倍' : '加强已关闭：使用标准算法')
+            info(boostOn
+                ? '已开启加强：结构优先初始化 + 粗层大补丁 + 更多迭代 + 两轮择优，结构和接缝更稳，但明显更慢'
+                : '已关闭加强：使用普通本机算法')
+        }
+    }
     // 擦除开关：与「移除 / 参考」可任意组合，开启后涂抹擦掉当前笔刷对应的笔迹
     function setEraseOn(on) {
         eraseOn = !!on
@@ -4935,6 +4977,7 @@
         colorRangeEl = el('inpaint-color-range')
         colorChipEl = el('inpaint-color-chip')
         repeatEl = el('inpaint-repeat')
+        boostEl = el('inpaint-boost')
         aiEl = el('inpaint-ai')
         aiSetEl = el('inpaint-ai-set')
         aiDlg = el('dlg-ai')
@@ -5035,6 +5078,7 @@
         aiLocalDlgStatusEl = el('ai-local-dlg-status')
 
         loadCfg()
+        setBoostOn(boostOn, true)
         syncTranslateModeSelects()
         updateTranslateButtonHint()
         if (aiPromptEl) aiPromptEl.value = aiPromptValues.cloud || AI_DEFAULT_PROMPT
@@ -5064,6 +5108,11 @@
         modeSourceEl.addEventListener('click', () => setBrushMode('source'))
         if (eraseEl) eraseEl.addEventListener('click', () => setEraseOn(!eraseOn))
         if (repeatEl) repeatEl.addEventListener('click', () => setRepeatOn(!repeatOn))
+        if (boostEl) boostEl.addEventListener('click', () => {
+            if (!active || busy) return
+            setBoostOn(!boostOn)
+            saveCfg()
+        })
         if (colorRangeEl) colorRangeEl.addEventListener('click', toggleColorRange)
         if (colorChipEl) colorChipEl.addEventListener('click', rearmColorRange)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
