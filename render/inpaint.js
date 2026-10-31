@@ -160,6 +160,10 @@
     let copyHover = null         // 鼠标所在的原图像素位置（复制预览跟随鼠标）
     let copyNudged = false       // 用方向键微调过位置：预览与下一次粘贴都用微调后的位置，鼠标再移动即复位
     let copyPointer = null       // 最近一次指针位置（覆盖层坐标），用于判断点击是否还在微调时的原处
+    let copyAngle = 0            // 粘贴图像的旋转角度（度）；按住右键左右拖动调整，重新选源归零
+    let copyRotating = false     // 正按住右键旋转
+    let copyRotatePointer = null
+    let copyRotateX = 0          // 旋转手势上一次的屏幕 x
     // 擦除是叠加在当前笔刷上的开关（不是第三种笔刷）：开启后涂抹同时擦掉经过的红色和蓝色笔迹
     let eraseOn = false
     // 多次应用：每次松开鼠标就自动应用本次涂抹的移除区域（参考 / 擦除笔迹不触发），
@@ -1358,7 +1362,7 @@
             if (copySrc) {
                 setStatus(altDown
                     ? '按住 Alt：点击画面重新选择复制区域'
-                    : '复制：移动鼠标预览，点击放置（方向键可 1px 微调，按住 Alt 重新选源）')
+                    : '复制：点击或 Enter 粘贴（方向键微调 1px，右键左右拖动旋转，Alt 重新选源）')
             } else {
                 setStatus(altDown ? '按住 Alt：点击画面选择复制区域' : '复制：点击画面选择要复制的区域')
             }
@@ -3246,11 +3250,16 @@
         copySrcCanvas = null
         copySrcSize = 0
         copySrcVersion = -1
+        // 重新选源（首次选源 / Alt 改选）都从 0° 开始，避免沿用上一块内容的旋转
+        copyAngle = 0
         copySourceCanvas()
-        setStatus('已选择复制区域：移动鼠标预览，点击放置（方向键可 1px 微调）；按住 Alt 重新选择')
-        info('已选择复制区域（画笔圆圈范围）：之后每次点击都会把这块内容贴到点击位置；按住 Alt 点击可重新选择')
+        setStatus('已选择复制区域：移动鼠标预览，点击放置（方向键可 1px 微调）；按住右键左右拖动旋转；按住 Alt 重新选择')
+        info('已选择复制区域（画笔圆圈范围）：之后每次点击都会把这块内容贴到点击位置；按住右键左右拖动可旋转，按住 Alt 点击可重新选择')
         updateButtons()
         scheduleSync()
+    }
+    function copyAngleText() {
+        return String(Math.round(((copyAngle % 360) + 360) % 360))
     }
     // 方向键微调：按原图像素 1px 移动复制预览。预览、画笔圈和之后的点击粘贴都用微调后的位置
     //（点击时不会跳回物理指针），鼠标再移动一次就回到指针位置。
@@ -3288,7 +3297,15 @@
         const c = document.createElement('canvas')
         c.width = rect.size
         c.height = rect.size
-        c.getContext('2d').drawImage(srcC, 0, 0)
+        const g = c.getContext('2d')
+        if (copyAngle) {
+            // 绕画布中心旋转后贴入；圆形源图旋转后仍落在同一块方形画布内
+            g.translate(rect.size / 2, rect.size / 2)
+            g.rotate(copyAngle * Math.PI / 180)
+            g.drawImage(srcC, -rect.size / 2, -rect.size / 2)
+        } else {
+            g.drawImage(srcC, 0, 0)
+        }
         resultPatches.push({
             canvas: c, x: rect.x0, y: rect.y0, w: rect.size, h: rect.size,
             maskStrokes, sourceStrokes, eraseStrokes, seq: ++strokeSeq, copy: true,
@@ -3296,7 +3313,7 @@
         refreshUnsaved()
         updateButtons()
         scheduleSync()
-        setStatus('已复制一块；继续点击可再次粘贴，按住 Alt 可重新选择源区域')
+        setStatus('已复制一块（' + copyAngleText() + '°）；继续点击或按 Enter 可再次粘贴，按住 Alt 可重新选择源区域')
     }
     // 覆盖层：源区域用虚线圈标出，粘贴内容跟随鼠标显示（点击才真正写入结果）
     function drawCopyOverlay(ctx, s, dw, dh) {
@@ -3315,16 +3332,32 @@
         const srcC = copySourceCanvas()
         if (!srcC || !copyHover) return
         const rect = copyRect(copyHover)
-        ctx.drawImage(srcC,
-            -dw / 2 + rect.x0 * s, -dh / 2 + rect.y0 * s,
-            rect.size * s, rect.size * s)
+        const half = rect.size * s / 2
+        ctx.save()
+        ctx.translate(-dw / 2 + (rect.x0 + rect.size / 2) * s,
+            -dh / 2 + (rect.y0 + rect.size / 2) * s)
+        if (copyAngle) ctx.rotate(copyAngle * Math.PI / 180)
+        ctx.drawImage(srcC, -half, -half, rect.size * s, rect.size * s)
+        ctx.restore()
     }
 
     // ===== 指针交互 =====
     function onPointerDown(e) {
-        if (!active || busy || autoApplyLock || e.button !== 0 || !maskCanvas) return
+        if (!active || busy || autoApplyLock || !maskCanvas) return
         // 已有笔迹在画：多指 / 第二支笔不打断当前笔迹
         if (curStroke) return
+        // 复制：按住右键左右拖动旋转要粘贴的图像（不改粘贴位置，也不落笔）
+        if (copyOn && e.button === 2) {
+            if (!copySrc) { info('复制：请先点击画面选择要复制的区域'); return }
+            copyRotating = true
+            copyRotatePointer = e.pointerId
+            copyRotateX = e.clientX
+            try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+            setStatus('旋转复制图像：左右拖动调整角度（当前 ' + copyAngleText() + '°）')
+            e.preventDefault()
+            return
+        }
+        if (e.button !== 0) return
         const p = toImage(e)
         if (!p) return
         // 复制：第一次点击（或按住 Alt）选择源区域，之后每次点击都把源内容贴到点击位置。
@@ -3413,6 +3446,18 @@
     }
     function onPointerMove(e) {
         if (!active) return
+        // 复制：按住右键左右拖动旋转，预览保持在原粘贴位置，不跟随指针
+        if (copyRotating) {
+            const dx = e.clientX - copyRotateX
+            copyRotateX = e.clientX
+            if (dx) {
+                copyAngle = ((copyAngle + dx) % 360 + 360) % 360
+                setStatus('旋转复制图像：当前 ' + copyAngleText() + '°（松开右键完成）')
+                scheduleSync()
+            }
+            e.preventDefault()
+            return
+        }
         // 有些环境在按住 Alt 移动时不一定先给 keydown，以指针事件的 altKey 为准同步一次
         if (!!e.altKey !== altDown) setAltDown(!!e.altKey)
         cursor = canvasPoint(e)
@@ -3444,6 +3489,19 @@
         e.preventDefault()
     }
     function endStroke(e) {
+        // 右键旋转：松开（或指针被系统取消 / 失去捕获）就结束，不触发粘贴和自动应用
+        if (copyRotating) {
+            if (!e || e.pointerId === undefined || e.pointerId === copyRotatePointer) {
+                copyRotating = false
+                copyRotatePointer = null
+                if (e && e.pointerId !== undefined) {
+                    try { canvas.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+                }
+                setStatus('复制：已旋转 ' + copyAngleText() + '°；点击或 Enter 粘贴，方向键微调 1px')
+                scheduleSync()
+            }
+            if (!curStroke) return
+        }
         if (!curStroke) return
         if (e && e.pointerId !== undefined && strokePointer !== null && e.pointerId !== strokePointer) return
         const ended = curStroke
@@ -3480,6 +3538,8 @@
             })
     }
     function onPointerLeave() {
+        // 右键旋转时指针可能划出画布，捕获还在，保留预览和微调状态
+        if (copyRotating) return
         cursor = null
         copyHover = null
         copyNudged = false
@@ -3505,6 +3565,18 @@
     }
 
     // ===== 应用 =====
+    // 复制模式下 Enter 表示「粘贴」而不是应用填充：贴到当前预览位置（含方向键微调）；
+    // 还没选源 / 没有预览位置时只提示，不落笔，也不误触发填充。
+    function enterKey() {
+        if (!active || busy) return
+        if (copyOn) {
+            if (!copySrc) { info('复制：请先点击画面选择要复制的区域'); return }
+            if (!copyHover) { info('复制：请先把鼠标移到要粘贴的位置'); return }
+            stampCopy(copyHover)
+            return
+        }
+        apply()
+    }
     async function apply() {
         if (!active || busy || !maskCanvas || !fullImage) return
         if (localAiOn()) { await applyLocalAi(); return }
@@ -5051,8 +5123,8 @@
     //（那三项都只对笔迹生效；复制直接写像素，不产生红蓝笔迹）。
     function copyTitle() {
         return copyOn
-            ? '复制已开启：点击画面选择复制区域，之后每次点击都把这块内容贴到鼠标位置；方向键可按原图 1px 微调粘贴位置；按住 Alt 点击可重新选择源区域；再点一次关闭'
-            : '复制（开关）：开启后第一次点击选择复制区域（画笔圆圈范围），之后每次点击都把这块内容贴到鼠标位置，粘贴内容随鼠标预览；方向键可 1px 微调粘贴位置；按住 Alt 点击可重新选择源区域；结果与填充结果一起预览 / 保存 / 回退'
+            ? '复制已开启：点击画面选择复制区域，之后每次点击或按 Enter 都把这块内容贴到鼠标位置；方向键可按原图 1px 微调粘贴位置，按住右键左右拖动旋转；按住 Alt 点击可重新选择源区域；再点一次关闭'
+            : '复制（开关）：开启后第一次点击选择复制区域（画笔圆圈范围），之后每次点击或按 Enter 都把这块内容贴到鼠标位置，粘贴内容随鼠标预览；方向键可 1px 微调粘贴位置，按住右键左右拖动旋转；按住 Alt 点击可重新选择源区域；结果与填充结果一起预览 / 保存 / 回退'
     }
     function setCopyOn(on) {
         const next = !!on
@@ -5068,7 +5140,10 @@
             copySrcCanvas = null
             copySrcSize = 0
             copySrcVersion = -1
+            copyAngle = 0
         }
+        copyRotating = false
+        copyRotatePointer = null
         copyHover = null
         copyNudged = false
         copyPointer = null
@@ -5785,16 +5860,24 @@
         canvas.addEventListener('pointercancel', endStroke)
         canvas.addEventListener('pointerleave', onPointerLeave)
         canvas.addEventListener('lostpointercapture', () => endStroke(null))
+        // 复制模式下右键用于旋转：在捕获阶段拦掉整个窗口的右键菜单，
+        // 避免指针移出画布松开时弹出视图菜单
+        window.addEventListener('contextmenu', (e) => {
+            if (!active || !copyOn) return
+            if (document.querySelector('.modal:not(.hidden)')) return
+            e.preventDefault()
+            e.stopPropagation()
+        }, true)
         // passive:false 才能 preventDefault，阻止 Ctrl+滚轮触发页面缩放
         canvas.addEventListener('wheel', onWheel, { passive: false })
 
-        // 操作条里的输入不触发全局快捷键；Esc 退出，Enter 应用
+        // 操作条里的输入不触发全局快捷键；Esc 退出，Enter 应用（复制模式下为粘贴）
         bar.addEventListener('keydown', (e) => {
             e.stopPropagation()
             if (e.key === 'Escape') { e.preventDefault(); exit() }
             else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 e.preventDefault()
-                apply()
+                enterKey()
             }
         })
         // Alt 状态只用于提示和画笔圈颜色，不拦截按键：真正落笔时还会读 pointerdown 的 altKey
@@ -5806,7 +5889,15 @@
         window.addEventListener('keyup', (e) => {
             if (e.key === 'Alt') setAltDown(false)
         })
-        window.addEventListener('blur', () => setAltDown(false))
+        window.addEventListener('blur', () => {
+            setAltDown(false)
+            // 右键旋转时窗口失焦会收不到 pointerup，避免一直停在旋转状态
+            if (copyRotating) {
+                copyRotating = false
+                copyRotatePointer = null
+                scheduleSync()
+            }
+        })
         // 复制模式下方向键按原图像素微调粘贴位置；用捕获阶段拦下，
         // 避免 renderer 的方向键平移把图片一起挪走。输入框里的方向键仍归输入框。
         window.addEventListener('keydown', (e) => {
@@ -5830,5 +5921,5 @@
         updateButtons()
     }
 
-    root.Inpaint = { init, toggle, isActive, sync, apply, save, exit, requestExit, hasUnsaved }
+    root.Inpaint = { init, toggle, isActive, sync, apply, enterKey, save, exit, requestExit, hasUnsaved }
 })(typeof self !== 'undefined' ? self : this)

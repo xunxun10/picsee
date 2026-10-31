@@ -2758,7 +2758,7 @@
         // 焦点在水印操作条里时由它自己处理（该操作条会 stopPropagation），这里覆盖其余情况。
         // 输入法正在组字时（中文输入的确认键也是 Enter）不触发保存。
         if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-            if (Inpaint.isActive()) { e.preventDefault(); Inpaint.apply(); return }
+            if (Inpaint.isActive()) { e.preventDefault(); Inpaint.enterKey(); return }
             if (Draw.isActive()) { e.preventDefault(); saveScreen(); return }
             if (Watermark.isActive()) { e.preventDefault(); Watermark.save(); return }
         }
