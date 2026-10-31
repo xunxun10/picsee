@@ -562,9 +562,9 @@
         </div>
         <p class="ai-note" id="ai-local-preset-note">选择方案会填入对应的模型名、加载方式和参数；也可以手动修改下面的字段。</p>
         <label class="ai-row">模型类型
-          <select id="ai-local-arch" title="Flux Fill / Qwen-Image 2.1 int8 需要 12G 以上显存；Qwen Turbo int8 建议 16G；8G 显卡选 Qwen-Image 2.1 Turbo GGUF 方案（8 步蒸馏 + 低显存）">
+          <select id="ai-local-arch" title="Flux Fill / Qwen-Image 2.1 int8 需要 12G 以上显存；Qwen Turbo int8 有 8G / 16G 两档，8G 版需要 32GB 内存（int8 编码器放 CPU）；8G 也可以选 Turbo GGUF（更快，内存 16GB 即可，但要装 ComfyUI-GGUF）">
             <option value="flux">Flux Fill（扩散模型 + CLIP + VAE，12G 以上）</option>
-            <option value="qwen">Qwen-Image 2.1（int8 需 12G；Turbo int8 16G；Turbo GGUF 8G）</option>
+            <option value="qwen">Qwen-Image 2.1（int8 需 12G；Turbo int8 8G/16G，8G 版建议 32G 内存；Turbo GGUF 8G）</option>
           </select>
         </label>
         <div class="ai-param-row ai-param-row-wrap">
@@ -648,7 +648,7 @@
       <div class="modal-body ai-help-body">
         <p class="ai-help-sec">1. 准备 ComfyUI</p>
         <ol>
-          <li>安装绘世 / ComfyUI 整合包（Windows 建议使用 NVIDIA 显卡；Flux Fill / Qwen-Image 2.1 int8 需要 12GB 以上显存，8G 显卡可以用 Qwen-Image 2.1 Turbo 的 GGUF 方案，16G 左右可以用 Turbo int8 提速；显存不足时降低「最长边」；首次加载模型较慢）。</li>
+          <li>安装绘世 / ComfyUI 整合包（Windows 建议使用 NVIDIA 显卡；Flux Fill / Qwen-Image 2.1 int8 需要 12GB 以上显存，8G 显卡可以用 Qwen-Image 2.1 Turbo 的 int8 方案（免插件、慢一点）或 GGUF 方案（更快，要装 ComfyUI-GGUF），12G 以上用 Turbo int8 提速；显存不足时降低「最长边」；首次加载模型较慢）。</li>
           <li>目录结构通常是 <code>根目录\ComfyUI\main.py</code> 和 <code>根目录\python\python.exe</code>；在设置里选择「根目录」即可。</li>
           <li>本软件会直接调用 <code>python.exe -s ComfyUI\main.py</code> 启动服务；也可以先用整合包自带的「绘世启动器」手动启动，再回软件点「检测连接」。</li>
           <li>Qwen-Image 2.1 需要 ComfyUI 0.37.0 或更新版本（含 <code>TextEncodeQwenImage21</code> 节点）；Turbo 方案还需要 <code>ManualSigmas</code> / <code>SamplerCustomAdvanced</code>，版本太旧时软件会列出缺少的节点。</li>
@@ -657,14 +657,14 @@
         <ul>
           <li><b>Flux Fill（12G 以上显存）</b>：扩散模型 <code>flux1-fill-dev-fp8.safetensors</code> （<code>models\diffusion_models</code>）+ <code>clip_l.safetensors</code>、<code>t5xxl_fp8_e4m3fn.safetensors</code>（<code>models\clip</code>）+ VAE <code>ae.safetensors</code>（<code>models\vae</code>），画质最好。</li>
           <li><b>Qwen-Image 2.1（12G 以上显存，int8）</b>：扩散模型 <code>qwen_image_2.1_int8_convrot.safetensors</code>（<code>models\diffusion_models</code>）+ 文本编码器 <code>qwen3vl_8b_int8_convrot.safetensors</code>（<code>models\text_encoders</code>）+ VAE <code>qwen_image_2.1_vae_bf16.safetensors</code>（<code>models\vae</code>），三个文件都要下载；提示词增强（PE）模型可以不装。</li>
-          <li><b>Qwen-Image 2.1 Turbo（16G 显存，int8）</b>：扩散模型换成 <code>qwen_image_2.1_turbo_int8_convrot.safetensors</code>（<code>models\diffusion_models</code>），文本编码器和 VAE 与上面的 int8 方案相同；官方 8 步蒸馏，固定 8 步 / CFG 1、最长边 1024，显存占用和 int8 方案一样，但同分辨率下快约 3 倍。</li>
-          <li><b>Qwen-Image 2.1 Turbo GGUF（8G 显存）</b>：官方 8 步蒸馏扩散模型（如 <code>qwen_image_2.1_turbo_Q4_K_M.gguf</code>）放 <code>models\diffusion_models</code>，文本编码器 Q4 GGUF（如 <code>Qwen3-VL-8B-Instruct-Q4_K_M.gguf</code>）放 <code>models\text_encoders</code>，VAE 仍用 <code>qwen_image_2.1_vae_bf16.safetensors</code>。需要先安装 <code>ComfyUI-GGUF</code> 插件：在 <code>ComfyUI\custom_nodes</code> 目录执行 <code>git clone https://github.com/city96/ComfyUI-GGUF</code>，装完重启本地 AI。注意 Turbo 不减小模型体积（它和基础模型同为 7B），省的是采样步数：官方 8 步 / CFG 1，改用普通 20 步或 CFG 4 会明显过曝。方案会把文本编码器放 CPU 并加 <code>--lowvram</code>，8G 卡上一张通常 1~3 分钟（基线模型同样步数下要 5~7 分钟），最长边固定 768。</li>
+          <li><b>Qwen-Image 2.1 Turbo（int8，8G / 16G）</b>：扩散模型换成 <code>qwen_image_2.1_turbo_int8_convrot.safetensors</code>（<code>models\diffusion_models</code>），文本编码器和 VAE 与上面的 int8 方案相同；官方 8 步蒸馏，固定 8 步 / CFG 1、最长边 1024，显存占用和 int8 方案一样，但同分辨率下快约 3 倍。8G 显存用同一组文件，直接选「Turbo int8 · 8G」方案（最长边 768、文本编码器放 CPU、开启 --lowvram），不需要 GGUF 插件，但建议 <b>32GB 内存</b>（int8 编码器 8.7GB 放 CPU，只有 16GB 会很吃紧、频繁读写页面文件、非常慢），而且会频繁换页、比 GGUF 版慢；内存只有 16GB 时选 GGUF 版。</li>
+          <li><b>Qwen-Image 2.1 Turbo GGUF（8G 显存）</b>：官方 8 步蒸馏扩散模型（如 <code>qwen_image_2.1_turbo_Q4_K_M.gguf</code>）放 <code>models\diffusion_models</code>，文本编码器 Q4 GGUF（如 <code>Qwen3-VL-8B-Instruct-Q4_K_M.gguf</code>）放 <code>models\text_encoders</code>，VAE 仍用 <code>qwen_image_2.1_vae_bf16.safetensors</code>。选 GGUF 只为省显存：Q4 权重约 4.3GB，8G 卡才留得下运行空间；int8 约 6.8GB，8G 上会频繁换页、1024 容易爆显存（显存够时 int8 更快、细节更好）。需要先安装 <code>ComfyUI-GGUF</code> 插件：在 <code>ComfyUI\custom_nodes</code> 目录执行 <code>git clone https://github.com/city96/ComfyUI-GGUF</code>，装完重启本地 AI。注意 Turbo 不减小模型体积（它和基础模型同为 7B），省的是采样步数：官方 8 步 / CFG 1，改用普通 20 步或 CFG 4 会明显过曝。方案会把文本编码器放 CPU 并加 <code>--lowvram</code>，8G 卡上一张通常 1~3 分钟（基线模型同样步数下要 5~7 分钟），最长边固定 768。</li>
           <li>模型名要和设置里填写的完全一致（含扩展名），也可以直接从输入框的下拉提示里选；换模型后点「保存」再点「重启」让新模型生效。点「检测连接」会同时检查节点和模型，缺什么会直接列出来，并显示 ComfyUI 在该目录里实际找到的文件。</li>
         </ul>
         <p class="ai-help-sec">3. 使用与排错</p>
         <ul>
           <li>点「启动本地 AI」后，状态会从「启动中」变为「运行中」；插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。启用本地 AI 开关时会自动检查并启动，一般不用手动点。操作条第二行的环形箭头按钮是「重启」，未运行时点它等同启动；换模型、服务无响应或显存没释放时也点它（先停止再重新启动），由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。Windows 下会隐藏 ComfyUI 控制台，插件安装依赖时也不会弹出 Python 黑框。</li>
-          <li>目录和服务地址是通用的；「配置方案」内置四套：Flux Fill（12G 以上，20 步 / 引导 30 / euler + normal，步数可选 8 / 12 / 20）、Qwen-Image 2.1 int8（12G 以上，25 步 / CFG 4，步数可选 8 / 12 / 25，质量最好）、Qwen-Image 2.1 Turbo int8（16G，固定 8 步 / CFG 1 / 最长边 1024，比 25 步快约 3 倍、细节略弱）、Qwen-Image 2.1 Turbo GGUF（8G 显存，固定 8 步 / CFG 1 / 最长边 768 / 文本编码器放 CPU / 开启 --lowvram）。选中方案会一起填入模型名、加载方式、显存选项和参数；只改步数仍算同一方案，改模型 / 引导 / 最长边后显示为「自定义」，可点方案右侧的「重置」恢复推荐值。勾选「Turbo」后步数和引导会锁定（固定 8 步 / CFG 1），换回普通模型时要取消勾选。</li>
+          <li>目录和服务地址是通用的；「配置方案」内置五套：Flux Fill（12G 以上，20 步 / 引导 30 / euler + normal，步数可选 8 / 12 / 20）、Qwen-Image 2.1 int8（12G 以上，25 步 / CFG 4，步数可选 8 / 12 / 25，质量最好）、Qwen-Image 2.1 Turbo int8 16G（固定 8 步 / CFG 1 / 最长边 1024，比 25 步快约 3 倍、细节略弱）、Qwen-Image 2.1 Turbo int8 8G（免 GGUF，固定 8 步 / CFG 1 / 最长边 768 / 文本编码器放 CPU / 开启 --lowvram，比 GGUF 版慢但不用装插件；建议 32GB 内存——int8 编码器 8.7GB 要放 CPU，只有 16GB 会很吃紧、频繁读写页面文件）、Qwen-Image 2.1 Turbo GGUF（8G 显存，固定 8 步 / CFG 1 / 最长边 768 / 文本编码器放 CPU / 开启 --lowvram，速度快、内存只要 16GB，需装 ComfyUI-GGUF）。选中方案会一起填入模型名、加载方式、显存选项和参数；只改步数仍算同一方案，改模型 / 引导 / 最长边后显示为「自定义」，可点方案右侧的「重置」恢复推荐值。勾选「Turbo」后步数和引导会锁定（固定 8 步 / CFG 1），换回普通模型时要取消勾选。</li>
           <li>本地模式下操作条第二行还有「步数」下拉，取自当前方案的常用步数，选中后立即保存，下一次应用生效，不用重启 ComfyUI；Turbo 固定 8 步，下拉会锁定。设置里的步数输入也带同一组推荐值，仍可手动填其它数值（Turbo 除外）。</li>
           <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」一般留空，Qwen-Image 2.1 在 CFG 大于 1 时可用负面提示词（默认 CFG 4，低于 3 时几乎不起作用）；Turbo 的 CFG 固定为 1，负面提示词不参与计算。</li>
           <li><b>提示词写法</b>：Flux 写「正向内容」，例如 <code>red brick wall</code> / <code>green grass</code>，不要写 remove the ball / 去掉球 这类动作，也不要只写 clean background；满屏重复水印建议一次涂完。Qwen-Image 2.1 没有遮罩输入，会重画整块 ROI：提示词要描述整块区域应该变成什么样（例如 <code>remove the watermark and fill with the surrounding texture</code>），不能只写「去掉水印」；软件只把遮罩内的结果贴回。Flux 的空 / 太空泛 / 动作提示词会在应用前提示修改，Qwen 只要求不为空。</li>
@@ -820,7 +820,7 @@
           <p><b>查看</b>：应用成功后第二行出现「查看」按钮（云端 / 本地各保存最近一次结果，重开软件仍可查看），可在发送图 / 遮罩 / AI 返回图之间切换，返回图还能叠加红色遮罩；窗口内可用 <kbd>Ctrl</kbd>+滚轮或「＋ / －」放大到 100% 检查细节，双击在 100% 与适应之间切换，放大后可直接拖动平移</p>
           <p><b>注意</b>：AI 模式下质量档位与蓝色「参考」笔刷不生效，处理通常 10~30 秒；请勿处理敏感图片，DeepSeek 无图像编辑接口，不能用于填充</p>
 
-          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill / Qwen int8 建议 12G 以上显存，8G 显卡用 Turbo GGUF 方案，12G 以上想更快可以选 Turbo int8；显存不足时降低「最长边」），图片和提示词只在本机处理、不联网、不计费</p>
+          <p><b>本地 AI 填充</b>：点操作条上的显示器图标启用（与云端 AI 互斥），用本机 ComfyUI 做局部重绘（Flux Fill / Qwen int8 建议 12G 以上显存，8G 显卡选 Turbo int8（免插件，建议 32GB 内存）或 Turbo GGUF（更快、16GB 内存即可），12G 以上想更快可以选 Turbo int8；显存不足时降低「最长边」），图片和提示词只在本机处理、不联网、不计费</p>
           <p><b>服务</b>：启用时会自动检查，没运行就自动启动（首次加载模型可能 1~5 分钟），已运行直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（云端 / 本地设置齿轮，本地模式还有日志和重启）；「重启」在未运行时等同启动，换模型或服务卡住时点它</p>
           <p><b>设置</b>：可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（方案右侧「重置」可恢复推荐值），并用「启动本地 AI」「重启」「停止」「检测连接」管理服务</p>
           <p><b>日志</b>：点操作条第二行的「日志」按钮查看：软件内显示 comfyui.log 尾部，自动把终端颜色码转成颜色，可复制纯文本或用编辑器打开完整文件。关闭软件时不会停止 ComfyUI，进程继续在后台运行，下次打开可直接复用；需要释放显存时点「停止」</p>
