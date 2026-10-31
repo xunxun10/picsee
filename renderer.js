@@ -118,10 +118,24 @@
         // 缓存名保留原始文件名（含原后缀）：xx.CR2 -> raw.cache/xx.CR2.jpg，与主进程一致
         return dir + '\\raw.cache\\' + fileBase(p) + '.jpg'
     }
-    // 显示用 URL：RAW 走缓存 JPG；v 非空时附加查询串，强制浏览器重新读取（覆盖保存后重开用）
+    // 显示用 URL：RAW 走缓存 JPG；v 非空时附加查询串，强制浏览器重新读取（覆盖保存后重开用）。
+    // 没显式给 v 时用这张图的版本号：覆盖保存后浏览器会按 URL 缓存 file:// 图片，
+    // 同路径再加载会拿到旧像素，版本号能让本进程里之后的所有加载都读到新文件。
+    const fileVersions = new Map()
+    let fileVersionTick = 0
+    function bumpFileVersion(p) {
+        if (!p) return 0
+        const v = Date.now() + '-' + (++fileVersionTick)
+        fileVersions.set(normalizePath(p), v)
+        return v
+    }
+    function fileVersionOf(p) {
+        return (p && fileVersions.get(normalizePath(p))) || 0
+    }
     function srcUrl(p, v) {
         const u = fileUrl(displayPath(p))
-        return v ? u + '?v=' + v : u
+        const ver = v || fileVersionOf(p)
+        return ver ? u + '?v=' + ver : u
     }
 
     // ============ 应用日志 ============
@@ -714,7 +728,9 @@
         resetChooseZoom()
         gif.paused = false   // 换图后重新播放
         try {
-            await loadImage(imgSingle, srcUrl(currentFile(), reload ? Date.now() : 0))
+            // 覆盖保存后重新打开时换个版本号，避免浏览器按同 URL 命中旧缓存
+            if (reload) bumpFileVersion(p)
+            await loadImage(imgSingle, srcUrl(currentFile()))
             natW = imgSingle.naturalWidth
             natH = imgSingle.naturalHeight
             State.hasImage = true
@@ -1082,6 +1098,8 @@
         viewW,
         viewH,
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        // 覆盖保存后重读文件（显示与全尺寸基线），见 reloadInpaintFile
+        reloadFile: reloadInpaintFile,
     })
 
     // ============ 保存画面 ============
@@ -1815,6 +1833,24 @@
             } catch (e) { /* 回退显示缓存 */ }
         }
         return await loadImg(p)
+    }
+
+    // 内容填充覆盖保存后调用：文件内容已变，先换版本号让浏览器重新读盘，
+    // 再把当前画面和全尺寸图都换成新文件，返回的全尺寸图供填充模块作为新的基线。
+    // 失败返回 null（调用方保留原来的内存画面，至少不会把结果弄丢）。
+    async function reloadInpaintFile(file) {
+        bumpFileVersion(file)
+        try {
+            const im = await loadFullImage(file)
+            await loadImage(imgSingle, srcUrl(file))
+            natW = imgSingle.naturalWidth
+            natH = imgSingle.naturalHeight
+            if (natW && natH) State.hasImage = true
+            render()
+            return im
+        } catch (e) {
+            return null
+        }
     }
 
     // 单张压缩：统一输出为 jpg 到目标目录

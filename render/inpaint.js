@@ -12,7 +12,8 @@
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
 // （默认阿里云百炼通义万相 2.1，主进程负责请求与下载），再把结果按遮罩贴回 ROI。
 // 每次应用的结果都会叠加保留（可继续涂抹其他区域，新结果以已填充的画面为纹理来源），
-// 再点「保存」才会按原图分辨率写入原图目录的 inpainted 子文件夹。退出时原图不受影响。
+// 再点「保存」才会按原图分辨率写入原图目录的 inpainted 子文件夹（文件已在 inpainted 里时直接覆盖原文件，
+// 覆盖后会立即重新载入并以新图作为后续填充的基线）。退出时原图通常不受影响。
 //
 // 坐标与几何：
 //   - 三种笔迹保存在**原图自然方向**的同一张离屏 canvas（不随视图旋转），尺寸 = 全尺寸图片像素；
@@ -187,6 +188,7 @@
     // 每次落笔 / 撤销 / 清除 / 应用后立即写入 <userData>/inpaint-mask.json.gz
     let unsavedResults = false   // 已应用但还没保存到文件的填充结果
     let savedPatchCount = 0      // 上次保存时已经写进文件的填充结果数量
+    let overwroteOriginal = false // 上次保存是直接覆盖原文件（退出提示不再是「原图未修改」）
     let maskRecordTooLarge = false // 笔迹点数超过上限，已提示过「不再自动记录」
     let cursor = null            // 画笔圈位置（覆盖层本地坐标）
     let framePending = false
@@ -4931,17 +4933,46 @@
             const bytes = await canvasToBytes(out, mime, IMG_QUALITY.ULTRA)
 
             const p = splitPath(f)
-            const outPath = p.dir + p.sep + 'inpainted' + p.sep + baseName(f) + '.' + ext
+            // 已经在 inpainted 里的结果图再保存时直接覆盖原文件，避免套娃出 inpainted/inpainted；
+            // 原文件是 RAW 等需要转码的格式时，仍写同目录下的 JPG / PNG（不破坏原文件）。
+            const inInpainted = splitPath(p.dir).name.toLowerCase() === 'inpainted'
+            const keepExt = ['jpg', 'jpeg', 'png', 'webp'].includes(extName(f))
+            // 真的写回当前文件才算覆盖（inpainted 里的 RAW 转码后写的是同目录新 JPG）
+            const overwrote = inInpainted && keepExt
+            const outPath = inInpainted
+                ? (keepExt ? f : p.dir + p.sep + baseName(f) + '.' + ext)
+                : p.dir + p.sep + 'inpainted' + p.sep + baseName(f) + '.' + ext
             const r = await hook.invoke({ type: 'save-format-bin', path: outPath, bytes })
             if (!r || !r.ok) {
                 info('保存失败：' + ((r && r.err) || '写入文件出错'))
                 setStatus('保存失败')
                 return
             }
-            setStatus('已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
-            info('内容填充结果已保存：inpainted' + p.sep + baseName(f) + '.' + ext)
+            const outLabel = inInpainted
+                ? splitPath(outPath).name
+                : 'inpainted' + p.sep + splitPath(outPath).name
+            if (overwrote) {
+                // 覆盖保存后必须重新读盘：浏览器按 URL 缓存 file:// 图片，继续用内存里的旧图
+                // 会让之后再填充 / 再保存时拿旧像素当底，多次填充的最终图会丢掉这次的结果。
+                // 重载成功后把新图作为基线并清空已贴结果（它们已经写进新图里），
+                // 后续再保存就是「新图 + 新结果」，不会重复叠加。
+                overwroteOriginal = true
+                const img = hook.reloadFile ? await hook.reloadFile(f) : null
+                const iw = img ? (img.naturalWidth || img.width) : 0
+                const ih = img ? (img.naturalHeight || img.height) : 0
+                if (img && iw === maskW && ih === maskH) {
+                    fullImage = img
+                    resultPatches = []
+                    copySrcCanvas = null
+                    copySrcSize = 0
+                    copySrcVersion = -1
+                }
+            }
             savedPatchCount = resultPatches.length
             refreshUnsaved()
+            scheduleSync()
+            setStatus('已保存：' + outLabel + (overwrote ? '（已覆盖并重新载入）' : ''))
+            info('内容填充结果已保存：' + outLabel + (overwrote ? '（已覆盖原文件）' : ''))
         } finally {
             busy = false
             updateButtons()
@@ -5196,6 +5227,7 @@
         resultPatches = []
         unsavedResults = false
         savedPatchCount = 0
+        overwroteOriginal = false
         maskRecordTooLarge = false
         notifyUnsaved()
         aiViews = { cloud: null, local: null }
@@ -5313,7 +5345,7 @@
         if (menuItem) menuItem.textContent = '内容填充'
         if (!silent) {
             if (hook && hook.render) hook.render()
-            info('已退出内容填充，原图未修改')
+            info(overwroteOriginal ? '已退出内容填充，原图已更新为已保存的结果' : '已退出内容填充，原图未修改')
         }
     }
 

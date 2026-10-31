@@ -157,7 +157,7 @@
       <label class="wm-field">颜色<input type="color" id="wm-color" value="#ffffff"></label>
       <button class="btn primary" id="wm-save" title="保存水印图片（Enter，按原图分辨率输出到 watermarked 文件夹）" aria-label="保存水印图片"><svg class="ico"><use href="#ico-save" /></svg></button>
     </div>
-    <!-- 内容填充操作条：移除 / 参考笔刷涂抹后应用，擦除开关可修掉画错的笔迹；普通填充下按住 Alt 涂抹可直接替换参考区域；复制开关可把画笔圆圈里的内容贴到别处；结果先预览在画面上，点保存才写入 inpainted 文件夹 -->
+    <!-- 内容填充操作条：移除 / 参考笔刷涂抹后应用，擦除开关可修掉画错的笔迹；普通填充下按住 Alt 涂抹可直接替换参考区域；复制开关可把画笔圆圈里的内容贴到别处；结果先预览在画面上，点保存才写入 inpainted 文件夹（已在 inpainted 里时直接覆盖原文件） -->
     <div id="inpaint-bar" class="hidden">
       <span id="inpaint-bar-hint" title="按住拖动操作条，双击回到顶部居中">内容填充</span>
       <span class="inpaint-modes" role="group" aria-label="笔刷模式">
@@ -177,7 +177,7 @@
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考 / 擦除笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
       <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
-      <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
+      <button class="btn" id="inpaint-save" title="保存结果到原图目录的 inpainted 文件夹（文件已在 inpainted 里时直接覆盖原文件）" aria-label="保存结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="btn" id="inpaint-exit" title="退出（丢弃遮罩与结果，原图不变）" aria-label="退出"><svg class="ico"><use href="#ico-exit" /></svg></button>
       <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
       <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
@@ -832,7 +832,7 @@
           <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的水滴图标（也可用底部工具栏的「水印」）进入，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义</p>
           <p><b>水印操作条</b>：居中，可按住标题（或空白处）拖动到任意位置，双击标题 / 空白处回到居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。「保存」按原图分辨率输出到 watermarked 子文件夹，按 <kbd>Enter</kbd> 等同「保存」；右键「退出添加水印」或 <kbd>Esc</kbd> 退出</p>
           <p><b>日期</b>：优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
-          <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入，仅相框 / 原图模式可用；用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全（本机算法已用固定调优参数，无需选质量档）。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积）；点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹，原图不会被修改</p>
+          <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入，仅相框 / 原图模式可用；用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全（本机算法已用固定调优参数，无需选质量档）。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积）；点「保存」才按原图分辨率输出到源目录的 <code>inpainted</code> 子文件夹（当前图片本身就在 <code>inpainted</code> 里时，直接覆盖原文件，不再嵌套子目录，保存后画面会立即更新为保存结果）；从其他目录打开的图片原图不会被修改</p>
           <p><b>遮罩与笔刷</b>：遮罩会记住最近一次（同一张图再次进入时自动恢复，换一张图会覆盖）；已应用但没保存的结果，关闭窗口、按 <kbd>Esc</kbd>、右键退出、切换模式或翻页时会先确认。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；操作条可按住标题（或空白处）拖动到任意位置（本次运行内有效，重开回到居中），双击回到居中</p>
           <p><b>移除 / 参考</b>：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样；普通填充下<b>按住 Alt 涂抹</b>也会按参考笔刷处理，每次都会先清掉之前的蓝色参考区域再换成新涂的范围（不必先切换到「参考」笔刷；擦除开关开启时不生效；多次应用下同样有效，Alt 参考笔迹不会触发自动应用）；应用后参考区域会保留，下一次应用仍从同一区域取样，不需要时开启「擦除」涂抹即可清理（擦除会同时擦掉参考和移除笔迹），或用「清除」全部清空</p>
           <p><b>颜色范围</b>：点吸管图标启用后在画面上点一下取色，之后只有相近颜色的像素会被涂上（移除 / 参考 / AI 模式都适用）；右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭</p>
