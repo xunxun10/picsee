@@ -87,6 +87,7 @@
             if (!ctx || !field || !srcCanvas) return false
             if (!ensureProxy(srcCanvas)) return false
             const fast = !!(opts && opts.fast)
+            const identity = !!(opts && opts.identity)
             const step = fast ? 2 : 1
             const vw = view.canvasW, vh = view.canvasH
             const ow = Math.max(1, Math.ceil(vw / step))
@@ -121,9 +122,9 @@
                     if (px < 0 || py < 0 || px > Wm || py > Hm) {
                         o += 4
                     } else {
-                        field.sampleBilinear(px, py, _q)
-                        const qx = clamp(_q[0], 0, Wm) * ps
-                        const qy = clamp(_q[1], 0, Hm) * ps
+                        if (!identity) field.sampleBilinear(px, py, _q)
+                        const qx = clamp(identity ? px : _q[0], 0, Wm) * ps
+                        const qy = clamp(identity ? py : _q[1], 0, Hm) * ps
                         sampleImage(proxyData, proxyW, proxyH, qx, qy, _c)
                         data[o] = _c[0]
                         data[o + 1] = _c[1]

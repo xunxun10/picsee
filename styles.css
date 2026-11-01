@@ -9,7 +9,7 @@ html, body {
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #e6e6e6;
+    background: #f4f5f7;
     user-select: none;
     -webkit-user-select: none;
 }
@@ -22,7 +22,7 @@ html, body {
     left: 0;
     right: 0;
     bottom: 26px; /* 预留状态栏 */
-    background: #e6e6e6;
+    background: #f4f5f7;
     overflow: hidden;
 }
 #stage-single, #stage-cartoon, #stage-choose {
@@ -242,8 +242,10 @@ body.cursor-none * { cursor: none !important; }
    避免遮住文字 / 位置 / 不透明度等控件 */
 #viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
 /* 内容识别填充操作条同样贴近顶部，提示信息下移，避免遮住笔刷 / 状态文字 */
-#viewport:has(#inpaint-bar:not(.hidden)) #toast,
-#viewport:has(#liquify-bar:not(.hidden)) #toast { top: 76px; }
+#viewport:has(#inpaint-bar:not(.hidden)) #toast { top: 132px; }
+/* 液化操作条高度会随「人脸优化」展开 / 收起变化：由 liquify.js 量出操作条底部
+   写到 --liq-bar-h（已含 12px 间距），提示信息始终落在操作条下方 */
+#viewport:has(#liquify-bar:not(.hidden)) #toast { top: var(--liq-bar-h, 132px); }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
@@ -359,8 +361,8 @@ body.cursor-none * { cursor: none !important; }
     stroke-linejoin: round;
 }
 
-/* 内容编辑时填充覆盖层放到水印 / 涂鸦下面：
-   最终保存顺序是「原图 → 填充结果 → 水印 → 涂鸦」，屏幕上保持一致 */
+/* 内容编辑时填充覆盖层放到水印 / 标注下面：
+   最终保存顺序是「原图 → 填充结果 → 水印 → 标注」，屏幕上保持一致 */
 body.content-edit #inpaint-canvas { z-index: 1; }
 /* 标记绘图操作条同样在视口顶部水平居中 */
 #draw-bar {
@@ -495,7 +497,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
 .tb-btn:hover { background: #d5d5d5; color: #222; }
 .tb-btn:active { background: #e8a200; }
 .tb-btn img { display: block; width: 26px; height: 24px; margin-bottom: 1px; }
-/* 底部工具栏里的内联图标（涂鸦 / 水印 / 填充），尺寸与 png 图标一致 */
+/* 底部工具栏里的内联图标（标注 / 水印 / 填充），尺寸与 png 图标一致 */
 .tb-btn .ico {
     display: block;
     width: 26px;
@@ -574,7 +576,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     stroke-linejoin: round;
 }
 
-/* 涂鸦 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
+/* 标注 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
    避免遮挡画笔区域或误点前进 / 删除。状态栏不参与，模式快捷按钮与信息都保持原样。 */
 body:has(#draw-bar:not(.hidden)) #toolbar,
 body:has(#wm-bar:not(.hidden)) #toolbar,
@@ -1747,12 +1749,24 @@ body.fullscreen #viewport { bottom: 0; }
     margin-right: 2px;
     padding: 4px 6px;
 }
+/* 按钮分组之间的一条细竖线：人脸优化 | 工具 | 撤销 / 还原 / 丢弃本轮 | 框选 / 查看 */
+.liquify-sep {
+    display: inline-block;
+    width: 1px;
+    height: 16px;
+    margin: 0 6px;
+    background: rgba(0, 0, 0, 0.12);
+    vertical-align: middle;
+}
 #liquify-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #liquify-bar .btn.on:hover { background: #e8a200; }
+/* 人脸模式（第 3 行展开）下工具按钮置灰：选中态也不要用橙色，避免看着还能点 */
+#liquify-bar .liquify-tool:disabled.on,
+#liquify-bar .liquify-tool:disabled.on:hover { background: rgba(255, 255, 255, 0.62); border-color: rgba(0, 0, 0, 0.16); color: #333; }
 /* 当前工具说明：固定宽度，切换工具时操作条不跳动；完整内容在 title 里 */
 #liquify-status {
     display: inline-block;
-    width: 200px;
+    width: 240px;
     margin-right: 6px;
     overflow: hidden;
     box-sizing: border-box;
@@ -1771,25 +1785,48 @@ body.fullscreen #viewport { bottom: 0; }
     border-top: 1px solid rgba(0, 0, 0, 0.12);
     white-space: normal;
 }
+/* 第二行的网格按钮跟着参数框一起矮 4px（22px）：行高由它决定，整条操作条更紧凑 */
+#liquify-params-row .btn {
+    padding: 2px 6px;
+}
 .liquify-field {
     display: inline-block;
     margin-right: 8px;
     color: #555;
     font-size: 12px;
-    line-height: 24px;
+    /* 与 22px 的输入框同高：标签文字与框内数字按同一基线垂直居中，不会一个偏上一个偏下 */
+    line-height: 22px;
     vertical-align: middle;
     white-space: nowrap;
 }
+/* 参数名默认不带装饰，只有鼠标移到该字段上时才浮出虚线下划线：
+   平时整行更干净，又保留了「可以悬停看说明」的提示 */
+.liquify-field-name {
+    /* 下拉一像素：数字框里的文字比标签基线低 1px，把标签对到同一条基线上 */
+    position: relative;
+    top: 1px;
+    cursor: help;
+}
+.liquify-field:hover .liquify-field-name {
+    /* 用装饰线而不是 border-bottom，不影响行高，操作条高度不会因为加提示而变化 */
+    text-decoration: underline dotted rgba(0, 0, 0, 0.3);
+    text-underline-offset: 3px;
+}
 .liquify-field input[type="number"] {
-    width: 54px;
-    height: 24px;
+    width: 42px;
+    /* 24 → 22px：12px 的字号上下各留 3px，空白更少；输入框与标签同高，操作条略矮 */
+    height: 22px;
     margin-left: 4px;
+    /* 数字水平居中 + 等宽数字：1 位到 4 位都以框中心对齐，换数值时视觉不跳 */
     padding: 0 3px;
     border: 1px solid rgba(0, 0, 0, 0.18);
-    border-radius: 3px;
+    /* 5px 圆角：22px 高的框带明显弧度，仍保持长方形外观 */
+    border-radius: 5px;
     background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
     vertical-align: middle;
     -moz-appearance: textfield;
     appearance: textfield;
@@ -1800,21 +1837,104 @@ body.fullscreen #viewport { bottom: 0; }
     -webkit-appearance: none;
 }
 .liquify-field select {
-    height: 24px;
+    height: 22px;
     margin-left: 4px;
+    /* 原生 select 的文字默认贴着底边：把行高压到内容高度并补一点下内边距，让文字垂直居中；
+       底部 3px 让文字和左侧标签、数字框里的数字落在同一条基线上 */
+    padding: 0 2px 3px 4px;
     border: 1px solid rgba(0, 0, 0, 0.18);
-    border-radius: 3px;
+    border-radius: 5px;
     background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
+    line-height: 20px;
     vertical-align: middle;
 }
 .liquify-tip {
     margin-left: 4px;
     color: #888;
     font-size: 12px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+
+/* 第三行：人脸识别液化（识别人脸 + 6 个五官滑块），默认收起，由第一行的「人脸优化」展开 */
+#liquify-face-toggle { position: relative; }
+/* 已识别到人脸：按钮右上角一个小圆点，收起时也能看出有人脸数据 */
+#liquify-face-toggle.has-face::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #e8a200;
+}
+#liquify-face-toggle.on.has-face::after { display: none; }
+#liquify-face-row { white-space: normal; }
+/* 重新识别进行中：图标在置灰的基础上再做一次轻微的亮度呼吸，一眼能看出在忙 */
+#liquify-face.busy .ico { animation: liquify-face-busy 0.9s ease-in-out infinite; }
+@keyframes liquify-face-busy {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+}
+#liquify-face-hint {
+    margin-left: 6px;
+    /* 提示行现在排在滑块 / 按钮前面：右侧也留一点间距，文字不要贴住后面的图标按钮 */
+    margin-right: 6px;
+    color: #888;
+    font-size: 12px;
     line-height: 24px;
     vertical-align: middle;
+}
+#liquify-face-sliders {
+    display: inline;
+    white-space: nowrap;
+}
+/* 每个滑块：名字 + 轨道 + 当前数值。固定宽度，避免拖动时操作条抖动 */
+.liquify-face-slider {
+    display: inline-block;
+    width: 146px;
+    margin-right: 6px;
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.liquify-face-slider input[type="range"] {
+    width: 52px;
+    height: 24px;
+    margin: 0 0 0 4px;
+    vertical-align: middle;
+    accent-color: #e8a200;
+}
+/* 当前数值：固定宽度的数字框（等宽数字 + 水平居中），-100 ~ +100 都占同样宽度，
+   拖动时数字在框内变化，操作条不会左右跳；0 / +35 / -100 都落在框的正中 */
+.liquify-face-val {
+    display: inline-block;
+    box-sizing: border-box;
+    width: 34px;
+    height: 18px;
+    margin-left: 3px;
+    padding: 0 2px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #555;
+    font-variant-numeric: tabular-nums;
+    font-weight: normal;
+    line-height: 16px;
+    text-align: center;
+    vertical-align: middle;
+}
+/* 非零的滑块加橙色，方便一眼看出哪些五官被改过 */
+.liquify-face-slider.changed { color: #b37400; font-weight: bold; }
+.liquify-face-slider.changed .liquify-face-val {
+    border-color: rgba(179, 116, 0, 0.4);
+    background: #fff6e0;
+    color: #b37400;
 }
 
 /* 液化压平 / 子模式切换进行中：禁用左侧图标列，避免连点导致状态错乱 */

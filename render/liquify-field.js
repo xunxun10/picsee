@@ -130,12 +130,14 @@
     //   f.applyDab('forward', {...})、f.sampleBilinear(...)、f.undo()
     function attach(f) {
         f.reset = function () { return resetAll(f) }
+        f.resetAll = function () { return resetAll(f) }
         f.resetMask = function () { return resetMask(f) }
         f.invertMask = function () { return invertMask(f) }
         f.maskAt = function (px, py) { return maskAt(f, px, py) }
         f.sampleBilinear = function (px, py, out) { return sampleBilinear(f, px, py, out) }
         f.sampleCatmull = function (px, py, out) { return sampleCatmull(f, px, py, out) }
         f.applyDab = function (tool, opts) { return applyDab(f, tool, opts) }
+        f.applyWarp = function (area, warp) { return applyWarp(f, area, warp) }
         f.beginStroke = function () { return beginStroke(f) }
         f.endStroke = function () { return endStroke(f) }
         f.undo = function () { return undo(f) }
@@ -495,7 +497,8 @@
                 const d2 = ddx * ddx + ddy * ddy
                 if (d2 >= R2) continue
                 const t = 1 - d2 / R2
-                const w = t * t
+                // 平滑衰减：边界处值和斜率都为 0，连续落点不会留下「串珠」状的棱
+                const w = t * t * (3 - 2 * t)
                 const m = 1 - f.mask[j * f.gw + i] / 255
                 if (m <= 0) continue
                 const a = amount * w * m
@@ -576,6 +579,80 @@
             }
         }
         // maxDisp 在落笔过程中就要及时变大：脏矩形和源纹理外扩都依赖它
+        if (localMax > f.maxDisp) f.maxDisp = localMax
+
+        const rect = { i0: i0, j0: j0, i1: i1, j1: j1 }
+        f.strokeDirty = rectUnion(f.strokeDirty, rect)
+        f.fieldVersion++
+        return rect
+    }
+
+    // 外部叠加（人脸滑块的椭圆权重位移）：按 area（图像坐标）遍历格点，
+    // 把 warp(px, py, out) 给出的位移增量加到场上。
+    // 撤销快照、冻结蒙版、限幅、脏矩形与 applyDab 保持一致，因此可以和手绘笔迹混用。
+    // opts.region（图像像素）+ opts.feather：只在框选区域内生效，边界羽化到 0，
+    // 多人照片里调整一张脸不会动到框外的其他人。
+    function applyWarp(f, area, warp, opts) {
+        if (!area || !warp) return null
+        const reg = opts && opts.region
+        const feather = Math.max(1, (opts && opts.feather) || 1)
+        let ax0 = area.x0, ay0 = area.y0, ax1 = area.x1, ay1 = area.y1
+        if (reg) {
+            ax0 = Math.max(ax0, reg.x0); ay0 = Math.max(ay0, reg.y0)
+            ax1 = Math.min(ax1, reg.x1); ay1 = Math.min(ay1, reg.y1)
+            if (!(ax1 > ax0) || !(ay1 > ay0)) return null
+        }
+        const i0 = clamp(Math.floor(ax0 / f.g), 0, f.gw - 1)
+        const i1 = clamp(Math.ceil(ax1 / f.g), 0, f.gw - 1)
+        const j0 = clamp(Math.floor(ay0 / f.g), 0, f.gh - 1)
+        const j1 = clamp(Math.ceil(ay1 / f.g), 0, f.gh - 1)
+        if (i1 < i0 || j1 < j0) return null
+        ensurePending(f)
+        snapshotArea(f, i0, j0, i1, j1)
+
+        const maxDisp = CFG.MAX_DISP_RATIO * Math.max(f.W, f.H)
+        const d = [0, 0]
+        let localMax = 0
+        // 区域边界权重：距边界 feather 像素内从 0 平滑升到 1（smoothstep）
+        const sw = (t) => {
+            t = t < 0 ? 0 : (t > 1 ? 1 : t)
+            return t * t * (3 - 2 * t)
+        }
+        const edgeWeight = !reg ? null : (px, py) =>
+            sw((px - reg.x0) / feather) * sw((reg.x1 - px) / feather) *
+            sw((py - reg.y0) / feather) * sw((reg.y1 - py) / feather)
+        for (let j = j0; j <= j1; j++) {
+            const py = j * f.g
+            for (let i = i0; i <= i1; i++) {
+                const px = i * f.g
+                const k = j * f.gw + i
+                const m = 1 - f.mask[k] / 255
+                if (m <= 0) continue
+                d[0] = 0
+                d[1] = 0
+                warp(px, py, d)
+                if (!d[0] && !d[1]) continue
+                let w = m
+                if (edgeWeight) {
+                    const ew = edgeWeight(px, py)
+                    if (ew <= 0) continue
+                    w = m * ew
+                }
+                const o = k * 2
+                let sx = f.xy[o] + d[0] * w
+                let sy = f.xy[o + 1] + d[1] * w
+                if (!isFinite(sx) || !isFinite(sy)) continue
+                let ox = sx - px, oy = sy - py
+                const od = Math.sqrt(ox * ox + oy * oy)
+                if (od > maxDisp) { const s = maxDisp / od; ox *= s; oy *= s; sx = px + ox; sy = py + oy }
+                sx = clamp(sx, -f.W, 2 * f.W)
+                sy = clamp(sy, -f.H, 2 * f.H)
+                f.xy[o] = sx
+                f.xy[o + 1] = sy
+                const nd = Math.sqrt((sx - px) * (sx - px) + (sy - py) * (sy - py))
+                if (nd > localMax) localMax = nd
+            }
+        }
         if (localMax > f.maxDisp) f.maxDisp = localMax
 
         const rect = { i0: i0, j0: j0, i1: i1, j1: j1 }
@@ -703,7 +780,7 @@
         CFG, TOOLS, create, cloneField, copyFrom, resetAll, resetIdentity,
         sampleBilinear, sampleCatmull, maskAt,
         markMask, resetMask, invertMask,
-        applyDab, beginStroke, endStroke, undo, redo, canUndo, canRedo,
+        applyDab, applyWarp, beginStroke, endStroke, undo, redo, canUndo, canRedo,
         recomputeMaxDisp, rectUnion,
     }
 })(typeof self !== 'undefined' ? self : this)

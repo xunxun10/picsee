@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; media-src 'self' file: blob:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval' picsee-asset:; connect-src 'self' picsee-asset:; media-src 'self' file: blob:;">
   <title>PicSee 图片浏览器</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -14,7 +14,7 @@
     <div id="stage-single">
       <img id="img-single" alt="">
       <canvas id="gif-canvas"></canvas>
-      <!-- 内容编辑底图：已提交的编辑效果（涂鸦 / 填充）合成到这里，几何跟随 #img-single；
+      <!-- 内容编辑底图：已提交的编辑效果（标注 / 填充）合成到这里，几何跟随 #img-single；
            未提交的当前子模式效果仍画在各自的覆盖画布上 -->
       <canvas id="edit-base-canvas"></canvas>
       <!-- 水印画布：几何跟随 #img-single，水印直接画在图片上，可拖动位置 -->
@@ -33,13 +33,13 @@
     <!-- 筛选模式放大后的「还原大小」按钮 -->
     <div id="choose-restore" class="hidden">还原大小</div>
 
-    <!-- 内容编辑模式：左侧竖向图标切换子模式（涂鸦 / 水印 / 填充），切换时各自的编辑数据都保留；
+    <!-- 内容编辑模式：左侧竖向图标切换子模式（标注 / 水印 / 填充），切换时各自的编辑数据都保留；
          子模式按钮下方是统一的保存 / 退出 -->
     <div id="edit-rail" class="hidden" role="group" aria-label="内容编辑">
-      <button class="edit-rail-btn" data-sub="draw" title="涂鸦标注：在图片上画方框、圆形、直线或写文字" aria-label="涂鸦标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
+      <button class="edit-rail-btn" data-sub="draw" title="标注：在图片上画方框、圆形、直线、箭头或写文字" aria-label="标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
       <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
       <button class="edit-rail-btn" data-sub="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全" aria-label="内容填充"><svg class="ico"><use href="#ico-fill" /></svg></button>
-      <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
+      <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻，以及人脸识别微调五官" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
       <span class="edit-rail-sep" aria-hidden="true"></span>
       <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter，按原图分辨率输出到原图目录的 edited 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="edit-rail-btn edit-rail-exit" id="edit-exit" title="退出内容编辑（Esc，未保存的编辑会被丢弃）" aria-label="退出内容编辑"><svg class="ico"><use href="#ico-exit" /></svg></button>
@@ -60,6 +60,8 @@
       <symbol id="ico-rect" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="13" rx="1.5" /></symbol>
       <symbol id="ico-ellipse" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" /></symbol>
       <symbol id="ico-line" viewBox="0 0 24 24"><line x1="3" y1="12" x2="21" y2="12" /></symbol>
+      <!-- 箭头：左下 → 右上，头部用折线表示，和直线图标明显区分 -->
+      <symbol id="ico-arrow" viewBox="0 0 24 24"><line x1="4.5" y1="19.5" x2="19.5" y2="4.5" /><polyline points="10 4.5 19.5 4.5 19.5 14" /></symbol>
       <symbol id="ico-undo" viewBox="0 0 24 24">
         <polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" />
       </symbol>
@@ -99,14 +101,16 @@
         <path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6S2.5 12 2.5 12z" />
         <circle cx="12" cy="12" r="3" />
       </symbol>
-      <!-- 底部工具栏与状态栏共用的快捷入口图标：涂鸦标注（画笔）、添加水印（水滴）、内容填充（魔法棒） -->
+      <!-- 底部工具栏与状态栏共用的快捷入口图标：添加水印（相框 + 波浪）、内容填充（魔法棒） -->
       <symbol id="ico-annotate" viewBox="0 0 24 24">
         <path d="M4 20l.9-3.7L16.4 4.8a2.1 2.1 0 0 1 3 3L7.9 19.3 4 20z" />
         <path d="M14.6 6.6l2.9 2.9" />
       </symbol>
+      <!-- 添加水印 / 液化两个入口挨着，图标必须分得清：水印 = 相框 + 波浪（图片上压一层波纹），
+           液化 = 水滴（和原来的水印图标对调，见 change_log） -->
       <symbol id="ico-watermark" viewBox="0 0 24 24">
-        <path d="M12 3.5c3.1 3.7 5.5 6.7 5.5 10a5.5 5.5 0 0 1-11 0c0-3.3 2.4-6.3 5.5-10z" />
-        <path d="M9.5 14.5c.4 1.1 1.3 1.8 2.5 1.9" />
+        <rect x="3.5" y="4.5" width="17" height="15" rx="1.5" />
+        <path d="M3.5 14.2c2.8 0 3.2-4.4 6.2-4.4 2.4 0 2.9 4.4 5.4 4.4 1.9 0 2.6-2.2 5.4-2.9" />
       </symbol>
       <symbol id="ico-fill" viewBox="0 0 24 24">
         <path d="M4 20l9.3-9.3" />
@@ -115,8 +119,8 @@
       </symbol>
       <!-- 液化：左侧图标列入口 + 9 个手动工具 -->
       <symbol id="ico-liquify" viewBox="0 0 24 24">
-        <path d="M12 3c3.2 3.9 5.5 6.9 5.5 10.2a5.5 5.5 0 0 1-11 0C6.5 9.9 8.8 6.9 12 3z" />
-        <path d="M8.2 14.6c1.3.9 2.5 1.2 3.8.2 1.3-1 2.5-.7 3.8.2" />
+        <path d="M12 3.5c3.1 3.7 5.5 6.7 5.5 10a5.5 5.5 0 0 1-11 0c0-3.3 2.4-6.3 5.5-10z" />
+        <path d="M9.5 14.5c.4 1.1 1.3 1.8 2.5 1.9" />
       </symbol>
       <symbol id="ico-liq-forward" viewBox="0 0 24 24">
         <path d="M4 19c4.5-1.4 6.6-3.6 8.4-6.6C14 9.6 15.4 7 18.5 5.2" />
@@ -131,14 +135,10 @@
         <circle cx="12" cy="12" r="0.9" />
       </symbol>
       <symbol id="ico-liq-pucker" viewBox="0 0 24 24">
-        <path d="M4 4l5.5 5.5M20 4l-5.5 5.5M4 20l5.5-5.5M20 20l-5.5-5.5" />
-        <polyline points="4 8.5 4 4 8.5 4" /><polyline points="15.5 4 20 4 20 8.5" />
-        <polyline points="20 15.5 20 20 15.5 20" /><polyline points="8.5 20 4 20 4 15.5" />
+        <path d="M3.6 5.8L9.6 12l-6 6.2M20.4 5.8L14.4 12l6 6.2" />
       </symbol>
       <symbol id="ico-liq-bloat" viewBox="0 0 24 24">
-        <path d="M9.5 9.5L4 4M14.5 9.5L20 4M9.5 14.5L4 20M14.5 14.5L20 20" />
-        <polyline points="4 8.5 4 4 8.5 4" /><polyline points="15.5 4 20 4 20 8.5" />
-        <polyline points="20 15.5 20 20 15.5 20" /><polyline points="8.5 20 4 20 4 15.5" />
+        <path d="M9.5 5.5L4.5 12l5 6.5M14.5 5.5l5 6.5-5 6.5" />
       </symbol>
       <symbol id="ico-liq-pushleft" viewBox="0 0 24 24">
         <path d="M20 6H10M20 12H10M20 18H10" />
@@ -155,6 +155,51 @@
       <symbol id="ico-liq-thaw" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="5" />
         <path d="M12 1.8v2.6M12 19.6v2.6M1.8 12h2.6M19.6 12h2.6M4.8 4.8l1.9 1.9M17.3 17.3l1.9 1.9M19.2 4.8l-1.9 1.9M6.7 17.3l-1.9 1.9" />
+      </symbol>
+      <!-- 抓手：张开的手掌轮廓，选中后左键直接拖动平移画面（空格 / 中键拖动同效） -->
+      <symbol id="ico-liq-hand" viewBox="0 0 24 24">
+        <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
+        <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
+        <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" />
+        <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+      </symbol>
+      <!-- 液化操作条第一行：框选区域（虚线选框，不是裁切框）、整张图、全图 / 回到区域、人脸优化、网格 -->
+      <symbol id="ico-liq-region" viewBox="0 0 24 24">
+        <rect x="4" y="5.5" width="16" height="13" rx="1.2" stroke-dasharray="3 2.4" />
+      </symbol>
+      <symbol id="ico-liq-whole" viewBox="0 0 24 24">
+        <rect x="3.5" y="4.5" width="17" height="15" rx="1.5" />
+        <circle cx="8.5" cy="9.5" r="1.5" />
+        <path d="M4.5 17.5l4.5-4.5 3 3 2.5-2.5 5 5" />
+      </symbol>
+      <symbol id="ico-liq-fit" viewBox="0 0 24 24">
+        <path d="M3 9V5.5A2.5 2.5 0 0 1 5.5 3H9M15 3h3.5A2.5 2.5 0 0 1 21 5.5V9M21 15v3.5a2.5 2.5 0 0 1-2.5 2.5H15M9 21H5.5A2.5 2.5 0 0 1 3 18.5V15" />
+      </symbol>
+      <symbol id="ico-liq-zoom-in" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="M15.5 15.5L21 21" />
+        <path d="M8 10.5h5M10.5 8v5" />
+      </symbol>
+      <!-- 人脸优化：圆环里一个人像（头 + 肩膀），像「头像 / 人物」入口，16px 下轮廓也清楚；
+           放在第 1 行工具组末尾（解冻之后），两边各一条细竖线 -->
+      <symbol id="ico-liq-face" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.6" />
+        <circle cx="12" cy="9.6" r="3" />
+        <path d="M6.6 19.2a5.6 5.6 0 0 1 10.8 0" />
+      </symbol>
+      <!-- 重新识别人脸：四角识别取景框 + 人像，区别于第一行的「人脸优化」笑脸；
+           16px 下也认得出来（笑脸的眉眼在这个尺寸会糊成一团） -->
+      <symbol id="ico-liq-face-scan" viewBox="0 0 24 24">
+        <path d="M3.5 8.5V6A2.5 2.5 0 0 1 6 3.5h2.5M15.5 3.5H18A2.5 2.5 0 0 1 20.5 6v2.5M20.5 15.5V18a2.5 2.5 0 0 1-2.5 2.5h-2.5M8.5 20.5H6A2.5 2.5 0 0 1 3.5 18v-2.5" />
+        <circle cx="12" cy="11" r="3.1" />
+        <path d="M7.2 19.6a5 5 0 0 1 9.6 0" />
+      </symbol>
+      <symbol id="ico-grid" viewBox="0 0 24 24">
+        <rect x="3.5" y="3.5" width="17" height="17" rx="1.5" />
+        <path d="M9.2 3.5v17M14.8 3.5v17M3.5 9.2h17M3.5 14.8h17" />
+      </symbol>
+      <symbol id="ico-collapse" viewBox="0 0 24 24">
+        <polyline points="6 14.5 12 8.5 18 14.5" />
       </symbol>
       <!-- 内容填充操作条的小图标：擦除（橡皮）、颜色范围（吸管）、多次应用（循环箭头）、加强（闪电） -->
       <symbol id="ico-eraser" viewBox="0 0 24 24">
@@ -183,13 +228,14 @@
         <path d="M13.5 2.5 5.5 13.5h5l-1 8 8-11h-5z" />
       </symbol>
     </svg>
-    <!-- 涂鸦标注操作条：进入涂鸦标注后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
+    <!-- 标注操作条：进入标注后显示；按钮用图标（悬停有文字说明），避免操作条过宽 -->
     <div id="draw-bar" class="hidden">
-      <span id="draw-bar-hint" title="按住拖动操作条，双击回到顶部居中">涂鸦标注</span>
+      <span id="draw-bar-hint" title="按住拖动操作条，双击回到顶部居中">标注</span>
       <button class="btn" id="draw-set" title="设置：颜色 / 线条粗细 / 文字字号" aria-label="设置"><svg class="ico"><use href="#ico-set" /></svg></button>
       <button class="btn" id="draw-rect" title="方框：拖动绘制，按住 Shift 画正方形；再次点击回到自由绘制" aria-label="方框"><svg class="ico"><use href="#ico-rect" /></svg></button>
       <button class="btn" id="draw-ellipse" title="圆形：拖动绘制，按住 Shift 画正圆；再次点击回到自由绘制" aria-label="圆形"><svg class="ico"><use href="#ico-ellipse" /></svg></button>
       <button class="btn" id="draw-line" title="直线：拖动绘制，自动吸附水平 / 垂直；按住 Shift 约束为水平 / 垂直 / 45°；再次点击回到自由绘制" aria-label="直线"><svg class="ico"><use href="#ico-line" /></svg></button>
+      <button class="btn" id="draw-arrow" title="箭头：从按下的位置指向松手的位置，自动吸附水平 / 垂直；按住 Shift 约束为水平 / 垂直 / 45°；再次点击回到自由绘制" aria-label="箭头"><svg class="ico"><use href="#ico-arrow" /></svg></button>
       <input type="text" id="draw-text" placeholder="文字内容（点击画面放置）" maxlength="200">
       <input type="color" id="draw-text-color" value="#ff1a00" title="文字颜色：只影响之后放置的文字，笔画颜色在「设置」里调">
       <button class="btn" id="draw-undo" title="回退：撤销最后一次标注" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
@@ -262,7 +308,8 @@
         </span>
       </div>
     </div>
-    <!-- 液化操作条：9 个手动工具 + 撤销 / 重做 / 全部还原；第二行为笔刷与显示参数。
+    <!-- 液化操作条：9 个手动工具 | 人脸优化 | 撤销 / 重做 / 全部还原 / 丢弃本轮（几个组之间各有一条细竖线，按钮只用图标，名称见 title）；
+         第二行为笔刷与显示参数；人脸模式下第二行整行换成第三行的人脸滑块。
          笔刷大小按「原图像素」计，所以同一笔在不同缩放下结果一致 -->
     <div id="liquify-bar" class="hidden">
       <span id="liquify-bar-hint" title="按住拖动操作条，双击回到顶部居中">液化</span>
@@ -277,23 +324,41 @@
         <button class="btn liquify-tool" data-tool="freeze" title="冻结（F）：把区域保护起来，之后的工具不影响它" aria-label="冻结"><svg class="ico"><use href="#ico-liq-freeze" /></svg></button>
         <button class="btn liquify-tool" data-tool="thaw" title="解冻（D）：解除冻结保护" aria-label="解冻"><svg class="ico"><use href="#ico-liq-thaw" /></svg></button>
       </span>
+      <span class="liquify-sep" aria-hidden="true"></span>
+      <button class="btn" id="liquify-face-toggle" aria-expanded="false" aria-controls="liquify-face-row" title="人脸优化：展开即自动识别人脸并进入人脸模式，笔刷参数行换成滑块行；收起后回到手动工具，已做的调整都保留" aria-label="人脸优化"><svg class="ico"><use href="#ico-liq-face" /></svg></button>
+      <span class="liquify-sep" aria-hidden="true"></span>
       <button class="btn" id="liquify-undo" title="撤销一笔（Ctrl+Z）" aria-label="撤销"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="liquify-redo" title="重做一笔（Ctrl+Shift+Z）" aria-label="重做"><svg class="ico"><use href="#ico-redo" /></svg></button>
-      <button class="btn" id="liquify-reset" title="全部还原：清空所有液化变形与冻结蒙版" aria-label="全部还原">全部还原</button>
+      <button class="btn" id="liquify-reset" title="全部还原：清空所有液化变形与冻结蒙版（会先确认）" aria-label="全部还原"><svg class="ico"><use href="#ico-clear" /></svg></button>
+      <button class="btn" id="liquify-discard" title="丢弃本轮：恢复到本次框选之前的状态（之前轮次的调整保留）" aria-label="丢弃本轮" disabled><svg class="ico"><use href="#ico-restart" /></svg></button>
+      <span class="liquify-sep" aria-hidden="true"></span>
+      <button class="btn" id="liquify-region" title="框选要液化的区域（拖框松手即开始）；「重新框选」可随时换一块" aria-label="重新框选"><svg class="ico"><use href="#ico-liq-region" /></svg></button>
+      <button class="btn liquify-tool" data-tool="hand" title="抓手（H）：选中后按住左键拖动平移画面；空格 + 拖动 / 中键拖动同效" aria-label="抓手"><svg class="ico"><use href="#ico-liq-hand" /></svg></button>
+      <button class="btn" id="liquify-fit" aria-pressed="false" title="缩小到整张图，检查整体效果（0）" aria-label="全图" disabled><svg class="ico"><use href="#ico-liq-fit" /></svg></button>
+      <button class="btn" id="liquify-compare" title="按住查看液化前的原图（也可以按住 \ 键），松开回到当前效果" aria-label="对比原图"><svg class="ico"><use href="#ico-view" /></svg></button>
       <span id="liquify-status" title="当前工具说明">推：沿拖动方向推动像素</span>
-      <div class="liquify-row">
-        <label class="liquify-field">大小<input type="number" id="liquify-size" min="10" max="1000" step="10" value="200" title="笔刷直径，按原图像素计（[ / ] 调整）"></label>
-        <label class="liquify-field">压力<input type="number" id="liquify-pressure" min="1" max="100" step="1" value="100" title="笔刷力度"></label>
-        <label class="liquify-field">密度<input type="number" id="liquify-density" min="0" max="100" step="1" value="50" title="笔迹落点间距：越小越连贯、越慢"></label>
-        <label class="liquify-field">速率<input type="number" id="liquify-rate" min="1" max="100" step="1" value="50" title="旋转 / 收缩 / 膨胀等工具按住不动时的作用速度"></label>
-        <label class="liquify-field">重建<select id="liquify-recon" title="重建工具的作用方式">
+      <div class="liquify-row" id="liquify-params-row">
+        <label class="liquify-field" title="笔刷直径，按原图像素计（10–1000），推荐 200。修脸型 / 轮廓用 300–600，修眼睛、嘴角等五官用 80–150；按 [ / ] 或 Ctrl + 滚轮快速调整"><span class="liquify-field-name">大小</span><input type="number" id="liquify-size" min="10" max="1000" step="10" value="200" aria-label="笔刷大小（原图像素）"></label>
+        <label class="liquify-field" title="笔刷力度（1–100），推荐 100。数位板用户可降到 60–80，轻压时过渡更柔和；鼠标不受压感影响，调小只会整体变弱"><span class="liquify-field-name">压力</span><input type="number" id="liquify-pressure" min="1" max="100" step="1" value="100" aria-label="笔刷压力"></label>
+        <label class="liquify-field" title="笔迹落点间距（0–100），推荐 50。调高更连贯但更慢；快速拖动出现一个个断点时降到 30–40"><span class="liquify-field-name">密度</span><input type="number" id="liquify-density" min="0" max="100" step="1" value="50" aria-label="笔刷密度"></label>
+        <label class="liquify-field" title="旋转 / 收缩 / 膨胀 / 重建等工具按住不动时的作用速度（1–100），推荐 50；只想小幅微调时用 20–30"><span class="liquify-field-name">速率</span><input type="number" id="liquify-rate" min="1" max="100" step="1" value="50" aria-label="作用速度"></label>
+        <label class="liquify-field" title="重建工具的作用方式：恢复原状 = 把笔刷内的像素尽量拉回原图；保持刚性 = 保持直线与直角，适合修眼镜框、建筑边缘；平滑过渡 = 抚平皮肤等过渡区，推荐先用恢复原状"><span class="liquify-field-name">重建</span><select id="liquify-recon" aria-label="重建方式">
           <option value="revert">恢复原状</option>
           <option value="rigid">保持刚性</option>
           <option value="smooth">平滑过渡</option>
         </select></label>
-        <button class="btn" id="liquify-grid" aria-pressed="false" title="显示 / 隐藏变形网格">网格</button>
-        <button class="btn" id="liquify-compare" title="按住对比原图（也可以按住 \\ 键）">对比</button>
-        <span class="liquify-tip">空格 + 拖动平移 · 滚轮缩放 · Alt 反向</span>
+        <button class="btn" id="liquify-grid" aria-pressed="false" title="显示 / 隐藏变形网格" aria-label="网格"><svg class="ico"><use href="#ico-grid" /></svg></button>
+        <span class="liquify-tip">悬停参数名看说明 · 空格 + 拖动平移 · H 抓手 · 滚轮缩放 · Ctrl + 滚轮调笔刷 · 0 全图 · 按住 \ 对比原图 · Alt 反向</span>
+      </div>
+      <!-- 第三行：人脸识别液化，默认收起，由第一行的「人脸优化」按钮展开。
+           展开即进入人脸模式：第 2 行笔刷参数整行隐藏，换成这里的 6 个滑块的这一行；
+           9 个手动工具暂时置灰，收起后恢复。人脸变形与手绘笔迹共用同一个场与撤销栈 -->
+      <div class="liquify-row hidden" id="liquify-face-row">
+        <span id="liquify-face-hint">正在识别人脸…</span>
+        <span id="liquify-face-sliders" class="hidden"></span>
+        <button class="btn" id="liquify-face" title="重新识别人脸（展开「人脸优化」时会自动识别；模型只在第一次时加载）" aria-label="重新识别人脸"><svg class="ico"><use href="#ico-liq-face-scan" /></svg></button>
+        <button class="btn hidden" id="liquify-face-reset" title="重置人脸：把 6 个滑块归零（等价于撤销人脸调整，手绘笔迹不受影响）" aria-label="重置人脸"><svg class="ico"><use href="#ico-restart" /></svg></button>
+        <button class="btn" id="liquify-face-close" title="收起人脸优化（滑块值、已识别的人脸和已做的调整都保留）" aria-label="收起人脸优化"><svg class="ico"><use href="#ico-collapse" /></svg></button>
       </div>
     </div>
   </div>
@@ -332,19 +397,15 @@
     <div class="tb-btn" data-act="next" title="前进"><img src="res/icos/right.png"><span>前进</span></div>
     <div class="tb-btn" data-act="del" title="删除（回收站，不可用时移入 _del）"><img src="res/icos/delete.png"><span>删除</span></div>
     <span class="tb-sep"></span>
-    <div class="tb-btn" data-act="drawline" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg><span>涂鸦</span></div>
     <div class="tb-btn" data-act="watermark" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg><span>水印</span></div>
     <div class="tb-btn" data-act="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg><span>填充</span></div>
-    <div class="tb-btn" data-act="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻"><svg class="ico"><use href="#ico-liquify" /></svg><span>液化</span></div>
   </div>
 
   <!-- 状态栏 -->
   <div id="statusbar">
     <span id="st-mode" class="st-item">相框模式</span>
-    <span class="st-act st-act-first" data-act="drawline" role="button" title="涂鸦标注：在图片上画方框、圆形、直线或写文字"><svg class="ico"><use href="#ico-annotate" /></svg></span>
-    <span class="st-act" data-act="watermark" role="button" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg></span>
+    <span class="st-act st-act-first" data-act="watermark" role="button" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg></span>
     <span class="st-act" data-act="inpaint" role="button" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg></span>
-    <span class="st-act" data-act="liquify" role="button" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻"><svg class="ico"><use href="#ico-liquify" /></svg></span>
     <span id="st-info" class="st-item stretch"></span>
     <span id="st-exif" class="st-item stretch"></span>
     <span id="st-times" class="st-item"></span>
@@ -366,10 +427,10 @@
       </div>
     </div>
     <div class="cm-sep"></div>
-    <div class="cm-item" data-cmd="drawline">涂鸦标注</div>
+    <div class="cm-item" data-cmd="drawline">添加标注</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
     <div class="cm-item" data-cmd="inpaint">内容填充</div>
-    <div class="cm-item" data-cmd="liquify">液化</div>
+    <div class="cm-item" data-cmd="liquify">液化修复</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -897,7 +958,7 @@
           <p><b>筛选模式</b>：单击放大 2 倍（之后每次再翻倍）并以点击处居中，拖动平移，双击单张放大、再次双击还原；点右上角「删除」（或 <kbd>Ctrl</kbd>+点击图片）移除，点「还原大小」复位</p>
           <p><b>翻页</b>：<kbd>←</kbd> / <kbd>→</kbd> 上一张、下一张；漫画模式下 <kbd>↑</kbd> / <kbd>↓</kbd> 或滚轮翻一整屏</p>
           <p><b>缩放</b>：滚轮或工具栏放大 / 缩小，也可 <kbd>Ctrl</kbd>+滚轮；「还原」恢复角度与缩放</p>
-          <p><b>底部工具栏</b>：鼠标移到窗口底部、且横向位于工具栏按钮上方时自动出现，移开隐藏；触发区域只覆盖按钮所在的一段，从底部左右两侧划过不会弹出。进入内容编辑（涂鸦 / 水印 / 填充）或图标取景后不再自动弹出，避免遮挡画笔区域和误点翻页 / 删除，退出对应模式后恢复</p>
+          <p><b>底部工具栏</b>：鼠标移到窗口底部、且横向位于工具栏按钮上方时自动出现，移开隐藏；触发区域只覆盖按钮所在的一段，从底部左右两侧划过不会弹出。进入内容编辑（标注 / 水印 / 填充）或图标取景后不再自动弹出，避免遮挡画笔区域和误点翻页 / 删除，退出对应模式后恢复</p>
           <p><b>RAW 支持</b>：可预览 CR2/CRW/NEF/ARW/RW2/DNG/ORF/RAF 等格式，后台自动解码并缓存（首次需等待数秒），按 EXIF 自动摆正</p>
         </div>
         <div class="help-sec">
@@ -917,20 +978,20 @@
           </table>
         </div>
         <div class="help-sec">
-          <div class="help-sec-title">内容编辑（涂鸦 / 水印 / 填充）</div>
-          <p><b>进入</b>：右键「涂鸦标注」「添加水印」「内容填充」，或点底部状态栏「相框模式」右侧的画笔 / 水滴 / 魔法棒图标（也可用窗口底部工具栏），都会进入同一个「内容编辑」模式，并切到对应的子模式；仅相框 / 原图模式可用</p>
-          <p><b>子模式切换</b>：左侧竖向图标列从上到下为涂鸦、水印、填充，点图标即可互相切换。切换时会把当前子模式已经产生的效果合并到底图上（水印保持实时叠加），所以来回切换不会丢失编辑效果；切换后原效果成为底图的一部分，不能再单独撤销</p>
+          <div class="help-sec-title">内容编辑（标注 / 水印 / 填充）</div>
+          <p><b>进入</b>：右键「添加标注」「添加水印」「内容填充」「液化修复」，或点底部状态栏「相框模式」右侧的相框波纹 / 魔法棒图标（也可用窗口底部工具栏），都会进入同一个「内容编辑」模式，并切到对应的子模式；仅相框 / 原图模式可用</p>
+          <p><b>子模式切换</b>：左侧竖向图标列从上到下为标注、水印、填充，点图标即可互相切换。切换时会把当前子模式已经产生的效果合并到底图上（水印保持实时叠加），所以来回切换不会丢失编辑效果；切换后原效果成为底图的一部分，不能再单独撤销</p>
           <p><b>统一保存 / 退出</b>：左侧竖向图标列下方是统一的「保存」和「退出」，三个子模式共用；各子模式自己的按钮在窗口顶部居中显示。按 <kbd>Enter</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」），按 <kbd>Esc</kbd> 退出内容编辑</p>
           <p><b>保存</b>：按原图分辨率把「底图 + 当前效果 + 水印」合成为一张图，输出到原图目录的 <code>edited</code> 子文件夹；当前图片本身就在 <code>edited</code> 里时直接覆盖原文件。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG</p>
-          <p><b>涂鸦标注</b>：直接在画面上圈画标注，适合截图说明</p>
+          <p><b>标注</b>：直接在画面上圈画标注，支持自由笔画、方框、圆形、直线、箭头和文字，适合截图说明</p>
           <p><b>操作条</b>：从左到右为设置、方框、圆形、直线、文字、回退、清除；笔画颜色、线宽、字号在设置面板中调整，文字输入框后面的取色器单独设置文字颜色（只影响之后放置的文字）。默认在窗口顶部水平居中，可按住左侧标题（或空白处）拖动到任意位置，三个子模式共用这个位置（只在本次运行内记住，重新打开软件回到居中），窗口缩小时自动收回可见区域；双击标题 / 空白处回到居中</p>
           <p><b>绘制</b>：点选方框 / 圆形 / 直线后按住拖动；按住 <kbd>Shift</kbd> 可约束为正方形 / 正圆 / 水平垂直或 45°，直线不按 <kbd>Shift</kbd> 时也会吸附近水平、垂直方向。在输入框写好文字、选好后面的文字颜色后点画面放置。「回退」撤销上一次，「清除」清空；保存与退出使用左侧图标列下方的按钮</p>
-          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+A</kbd> / <kbd>Ctrl+Alt+A</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。截图自动以 JPG 保存到系统图片目录下的 <code>picsee截图</code> 文件夹，保存后自动在新窗口打开并进入内容编辑的涂鸦子模式，可直接圈画标注，当前窗口不受影响；关闭窗口时会把标注结果写回该截图并同步到剪贴板</p>
+          <p><b>截屏</b>：右键菜单「截屏」（或 <kbd>Ctrl+Shift+A</kbd> / <kbd>Ctrl+Alt+A</kbd>）直接进入选区，拖动选择区域后按 <kbd>Enter</kbd> 或右键截取并放入剪贴板，<kbd>Esc</kbd> 取消。截图自动以 JPG 保存到系统图片目录下的 <code>picsee截图</code> 文件夹，保存后自动在新窗口打开并进入内容编辑的标注子模式，可直接圈画标注，当前窗口不受影响；关闭窗口时会把标注结果写回该截图并同步到剪贴板</p>
         </div>
 
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
-          <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的水滴图标（也可用底部工具栏的「水印」）进入内容编辑的水印子模式，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义</p>
+          <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的相框波纹图标（也可用底部工具栏的「水印」）进入内容编辑的水印子模式，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义</p>
           <p><b>水印操作条</b>：居中，可按住标题（或空白处）拖动到任意位置，双击标题 / 空白处回到居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。水印在子模式切换时保持实时叠加，保存由左侧图标列下方的统一「保存」完成（输出到 <code>edited</code> 子文件夹），按 <kbd>Enter</kbd> 等同「保存」；按 <kbd>Esc</kbd> 退出内容编辑</p>
           <p><b>日期</b>：优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
           <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入内容编辑的填充子模式，仅相框 / 原图模式可用；用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全（本机算法已用固定调优参数，无需选质量档）。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积）；点左侧图标列下方的统一「保存」才按原图分辨率输出到源目录的 <code>edited</code> 子文件夹（当前图片本身就在 <code>edited</code> 里时，直接覆盖原文件，不再嵌套子目录）；从其他目录打开的图片原图不会被修改</p>
@@ -1021,13 +1082,14 @@
 
   <script src="util/constants.js"></script>
   <script src="util/jpeg-encode.js"></script>
-  <!-- render/ 下为独立的功能模块：图标生成、操作条拖动、涂鸦标注、添加水印、内容填充、内容编辑（子模式切换与统一保存 / 退出），均只通过全局对象与 renderer.js 交互 -->
+  <!-- render/ 下为独立的功能模块：图标生成、操作条拖动、标注、添加水印、内容填充、内容编辑（子模式切换与统一保存 / 退出），均只通过全局对象与 renderer.js 交互 -->
   <script src="render/icon-gen.js"></script>
   <script src="render/bar-drag.js"></script>
   <script src="render/vendor/twgl.js"></script>
   <script src="render/liquify-field.js"></script>
   <script src="render/liquify-cpu.js"></script>
   <script src="render/liquify-gl.js"></script>
+  <script src="render/face-liquify.js"></script>
   <script src="render/liquify.js"></script>
   <script src="render/draw.js"></script>
   <script src="render/watermark.js"></script>

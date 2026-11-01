@@ -38,6 +38,7 @@ uniform vec2  uSrcOrigin;      // 源纹理左上角（图像像素）
 uniform vec2  uSrcSize;        // 源纹理覆盖的图像像素尺寸
 uniform vec2  uImageSize;      // (W, H)
 uniform int   uQuality;        // 0=双线性（拖动中） 1=Catmull-Rom（松手/导出）
+uniform int   uIdentity;       // 1=直接采样原图（按住 \ 对比原图）
 uniform int   uSuper;          // 1=压缩区超采样（导出）
 uniform int   uMode;           // 0=预览 1=瓦片导出
 uniform vec2  uViewCenter;     // 预览：图像中心在画布上的位置
@@ -93,6 +94,7 @@ vec2 fieldCatmull(vec2 p) {
 }
 
 vec2 sampleField(vec2 p) {
+    if (uIdentity == 1) return p;
     return (uQuality == 1) ? fieldCatmull(p) : fieldBilinear(p);
 }
 
@@ -164,7 +166,7 @@ void main() {
             depth: false,
             stencil: false,
             premultipliedAlpha: true,
-            preserveDrawingBuffer: false,
+            preserveDrawingBuffer: true,
             powerPreference: 'high-performance',
         }
         let gl = null
@@ -265,13 +267,18 @@ void main() {
         }
 
         // 按「可见图像区域 + 位移外扩」上传 1:1 源纹理
-        function updateSource(field, srcCanvas, view) {
-            const pad = Math.ceil((field.maxDisp || 0)) + 24
+        function updateSource(field, srcCanvas, view, opts) {
+            const pad = Math.ceil(field.maxDisp || 0) + Math.ceil((opts && opts.pad) || 24)
             const key = view.W + 'x' + view.H + '|' + Math.round(view.centerX) + ',' + Math.round(view.centerY) +
                 '|' + view.scale.toFixed(4) + '|' + (view.angle % (Math.PI * 2)).toFixed(3) +
                 '|' + view.canvasW + 'x' + view.canvasH
-            // 位移变大后外扩不够，需要重传（留 16px 余量，避免每帧重传大纹理）
-            if (cropCache && cropCache.key === key && cropPad + 16 >= pad) return
+            // 位移变大后外扩不够，需要重传（留 16px 余量，避免每帧重传大纹理）。
+            // 拖动过程中位移每帧都在变大，这里先不补：松手后的高质量重绘会补上，
+            // 否则整块源纹理（含 generateMipmap）会在拖动中被反复重传，帧率掉得厉害。
+            if (cropCache && cropCache.key === key) {
+                if (opts && opts.live) return
+                if (cropPad + 16 >= pad) return
+            }
             cropPad = pad
 
             // 可见矩形（图像坐标）：把画布四角反算回图像空间
@@ -340,6 +347,7 @@ void main() {
                 uSrcSize: srcSize,
                 uImageSize: [view.W, view.H],
                 uQuality: opts.quality ? 1 : 0,
+                uIdentity: opts.identity ? 1 : 0,
                 uSuper: opts.super ? 1 : 0,
                 uMode: opts.mode || 0,
                 uViewCenter: [view.centerX, view.centerY],
@@ -357,7 +365,7 @@ void main() {
             if (canvas.width !== vw) canvas.width = vw
             if (canvas.height !== vh) canvas.height = vh
             ensureFieldTexture(field)
-            updateSource(field, srcCanvas, view)
+            updateSource(field, srcCanvas, view, opts)
             if (!srcTex) return false
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -377,6 +385,7 @@ void main() {
 
             setUniforms(field, view, {
                 quality: !!(opts && opts.quality),
+                identity: !!(opts && opts.identity),
                 super: false,
                 mode: 0,
                 flipH: vh,

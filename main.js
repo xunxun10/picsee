@@ -1,5 +1,5 @@
 // 程序入口：窗口创建 + 系统/文件操作 IPC
-const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, shell, nativeImage, screen, desktopCapturer, session } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, shell, nativeImage, screen, desktopCapturer, session, protocol } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
@@ -18,6 +18,77 @@ const Comfyui = require('./main/comfyui')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
+
+// ===== 内置资源协议 picsee-asset://mediapipe/<文件名> =====
+// 页面用 loadFile('index.html') 加载，来源是 file://；fetch('file://') 和动态 <script>
+// 读取本地文件都会被拦（webSecurity 开着），而液化的「人脸识别」需要运行时加载
+// MediaPipe 的视觉 wasm 与模型。所以注册一个只读的私有协议，把 res/mediapipe 暴露给渲染进程：
+//   - 只放行下面白名单里的 4 个文件，路径先取 basename，天然挡掉 ../ 穿越
+//   - 返回正确的 MIME（.wasm 必须是 application/wasm，否则 WebAssembly.instantiateStreaming 失败）
+//   - 带 Access-Control-Allow-Origin: *（MediaPipe 插入的 <script crossorigin=anonymous> 会走 CORS）
+// 必须在 app.ready 之前声明 privileges，之后才能注册 handler。
+const ASSET_SCHEME = 'picsee-asset'
+const ASSET_HOST = 'mediapipe'
+const ASSET_DIR = path.join(__dirname, 'res', 'mediapipe')
+const ASSET_FILES = {
+    'vision_bundle.js': 'text/javascript',
+    'vision_wasm_internal.js': 'text/javascript',
+    'vision_wasm_internal.wasm': 'application/wasm',
+    'face_landmarker.task': 'application/octet-stream',
+}
+protocol.registerSchemesAsPrivileged([{
+    scheme: ASSET_SCHEME,
+    privileges: {
+        standard: true,         // 按 host/path 解析 URL，便于相对路径拼装
+        secure: true,           // 视为安全来源，wasm / WebGL 等特性可用
+        supportFetchAPI: true,  // wasm 由 emscripten 用 fetch 拉取
+        corsEnabled: true,      // 允许跨源读取（页面是 file://）
+        stream: true,
+    },
+}])
+
+const AssetCache = new Map()
+
+function RegisterAssetProtocol() {
+    protocol.registerBufferProtocol(ASSET_SCHEME, (request, callback) => {
+        let name = ''
+        try {
+            const u = new URL(request.url)
+            if (u.hostname !== ASSET_HOST) return callback({ error: -6 })
+            name = path.basename(decodeURIComponent(u.pathname))
+        } catch (e) {
+            return callback({ error: -6 })
+        }
+        const mime = ASSET_FILES[name]
+        if (!mime) return callback({ error: -6 })   // -6 = ERR_FILE_NOT_FOUND
+        const cached = AssetCache.get(name)
+        if (cached) {
+            return callback({
+                mimeType: mime,
+                data: cached,
+                headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Cross-Origin-Resource-Policy': 'cross-origin',
+                    'Cache-Control': 'no-cache',
+                },
+            })
+        }
+        fs.readFile(path.join(ASSET_DIR, name), (err, buf) => {
+            if (err) return callback({ error: -6 })
+            // wasm / 模型只读一次就缓存，避免同一次会话重复读盘
+            AssetCache.set(name, buf)
+            callback({
+                mimeType: mime,
+                data: buf,
+                headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Cross-Origin-Resource-Policy': 'cross-origin',
+                    'Cache-Control': 'no-cache',
+                },
+            })
+        })
+    })
+}
 
 // Windows 10 2004（build 19041）起 WDA_EXCLUDEFROMCAPTURE 才会把窗口真正从捕获画面里移除；
 // 更旧的系统会表现为黑块，因此截屏只在受支持的系统上走「不最小化」流程。
@@ -125,7 +196,7 @@ let G_MAIN_WINDOW = null
 // 渲染进程通知的「内容填充结果尚未保存」状态：关闭窗口时据此决定是否弹确认
 let G_INPAINT_UNSAVED = false
 let G_CLOSE_CONFIRMING = false
-// 截屏标注窗口：--shot 启动的新实例，关闭时把未保存的涂鸦写回截图并更新剪贴板
+// 截屏标注窗口：--shot 启动的新实例，关闭时把未保存的标注写回截图并更新剪贴板
 let G_SHOT_ANNOTATE = false
 let G_SHOT_SAVE_PENDING = false
 let G_SHOT_SAVE_DONE = null
@@ -507,11 +578,11 @@ function OpenExternal(fp) {
     return shell.openPath(fp)
 }
 
-// 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入涂鸦标注，
+// 用新实例（新进程）打开图片：截屏保存后在新窗口打开截图并进入标注，
 // 当前窗口的浏览位置、模式、缩放都保持不变。
 // 开发模式下 process.execPath 是 electron 可执行文件，需要把应用目录作为首个参数；
-// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入涂鸦标注，
-// --shot 标记这是截屏标注窗口，关闭时把未保存的涂鸦写回截图并更新剪贴板。
+// 打包后 execPath 就是 picsee 本体，直接接图片路径。--draw 让新窗口打开后进入标注，
+// --shot 标记这是截屏标注窗口，关闭时把未保存的标注写回截图并更新剪贴板。
 function OpenInNewInstance(fp, draw, shot) {
     if (!fp || !IsExist(fp)) return { ok: false, err: '文件不存在' }
     const { spawn } = require('child_process')
@@ -539,10 +610,19 @@ function OpenInNewInstance(fp, draw, shot) {
 const UI_PAD_W = 10
 const UI_PAD_H = 26 + 10
 
-// 窗口最小尺寸（与 createWindow 的 minWidth/minHeight 共用同一组值，
-// 贴合图片时按同一上限计算居中位置，避免被最小尺寸截断后位置偏掉）
-const MIN_WIN_W = 1200
-const MIN_WIN_H = 800
+// 默认打开尺寸：加大到 1200x800，启动时直接有足够大的看图画布
+const DEFAULT_WIN_W = 1200
+const DEFAULT_WIN_H = 800
+
+// 手动拖拽可缩到的最小尺寸：默认尺寸只作为初始大小，不再是下限，
+// 否则用户无法把窗口拖到比 1200x800 更小
+const MIN_WIN_W = 600
+const MIN_WIN_H = 400
+
+// 自动贴合图片时窗口的下限：沿用默认尺寸，保证打开小图时仍是大窗口，
+// 与手动拖拽的最小尺寸分开，两者互不影响
+const FIT_MIN_WIN_W = DEFAULT_WIN_W
+const FIT_MIN_WIN_H = DEFAULT_WIN_H
 
 // 轻量读取图片像素尺寸：只解析文件头，避免为大图做整幅解码。
 // 覆盖 JPEG/PNG/GIF/BMP，其余格式回退到 Electron 解码。
@@ -649,8 +729,8 @@ async function FitWindowToImage(fp) {
         // 一次性 setBounds 同时定尺寸与位置：setContentSize 后立刻 center() 可能
         // 读到未同步的旧外框尺寸，按 1200x800 计算位置导致窗口偏高、底部留白偏大。
         // 统一按「内容 + 实测边框」算出目标外框（并受最小尺寸约束）。
-        const winW = Math.max(MIN_WIN_W, dispW + UI_PAD_W + frameW)
-        const winH = Math.max(MIN_WIN_H, dispH + UI_PAD_H + frameH)
+        const winW = Math.max(FIT_MIN_WIN_W, dispW + UI_PAD_W + frameW)
+        const winH = Math.max(FIT_MIN_WIN_H, dispH + UI_PAD_H + frameH)
         // 纵向用「可见高度」居中：底部那 8px 不可见边框不算视觉留白，
         // 否则可见底边会比顶边多出这一段，看起来就是"下面空得多"。
         const visH = Math.max(1, winH - frameBottom)
@@ -691,8 +771,8 @@ function createWindow() {
     G_SHOT_SAVE_DONE = null
     let startFile = null
     let unsupportedArg = null
-    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入涂鸦标注；
-    // 带 --shot 表示这是截屏标注窗口，关闭时把未保存的涂鸦写回截图并更新剪贴板
+    // 截屏保存后由已运行的实例拉起的窗口会带 --draw：打开图片后直接进入标注；
+    // 带 --shot 表示这是截屏标注窗口，关闭时把未保存的标注写回截图并更新剪贴板
     const startDraw = process.argv.slice(1).some((a) => a === '--draw')
     G_SHOT_ANNOTATE = process.argv.slice(1).some((a) => a === '--shot')
     // 解析启动参数中的图片路径
@@ -716,14 +796,14 @@ function createWindow() {
         : path.join(__dirname, 'res', WINDOW_ICON_FILE)
 
     G_MAIN_WINDOW = new BrowserWindow({
-        width: 1200,
-        height: 800,
+        width: DEFAULT_WIN_W,
+        height: DEFAULT_WIN_H,
         center: true, // 初始即居中，避免贴合图片尺寸前窗口停在系统默认位置
         minWidth: MIN_WIN_W,
         minHeight: MIN_WIN_H,
         autoHideMenuBar: false,
         icon: WINDOW_ICON,
-        backgroundColor: '#e6e6e6',
+        backgroundColor: '#f4f5f7',
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
@@ -821,7 +901,7 @@ function SendToWeb(name, data) {
     }
 }
 
-// 截屏标注窗口关闭前：让渲染进程把涂鸦结果写回截图文件并更新剪贴板，
+// 截屏标注窗口关闭前：让渲染进程把标注结果写回截图文件并更新剪贴板，
 // 完成后才真正关闭。渲染进程无响应时最多等 15 秒，避免窗口关不掉；
 // 失败也继续关闭（未标注的原截图仍在，剪贴板保留截图时的内容）。
 function WaitShotDraftFinished() {
@@ -903,7 +983,7 @@ async function HandleInvoke(msg) {
             case 'open-external':
                 return await OpenExternal(msg.path)
             case 'open-in-new-instance':
-                // 截屏保存后在新窗口打开截图（draw=打开后进入涂鸦标注，shot=截屏标注窗口）
+                // 截屏保存后在新窗口打开截图（draw=打开后进入标注，shot=截屏标注窗口）
                 return OpenInNewInstance(msg.path, !!msg.draw, !!msg.shot)
             case 'exif-info':
                 return Exif.ReadExifInfo(msg.path)
@@ -1017,6 +1097,20 @@ async function HandleInvoke(msg) {
                     message: '内容编辑结果还没有保存，退出后会丢失。',
                     detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写入原图目录的 edited 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                return { ok: r.response === 1, response: r.response }
+            }
+            case 'confirm-liquify-reset': {
+                // 「全部还原」会清掉所有轮次的液化调整：默认停在「取消」，避免误点一下全没了
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'warning',
+                    title: '全部还原液化',
+                    message: '这会把本次液化做的全部变形和冻结蒙版都清掉（包括前面几轮的调整）。',
+                    detail: '只想放弃当前这一轮，可以点操作条上的「丢弃本轮」（框选按钮左边的环形箭头图标）；也可以用 Ctrl+Z 逐步撤销。',
+                    buttons: ['取消', '全部还原'],
                     defaultId: 0,
                     cancelId: 0,
                     noLink: true,
@@ -1325,7 +1419,7 @@ async function HandleWebMsg(msg) {
             G_INPAINT_UNSAVED = !!msg.unsaved
             break
         case 'shot-draft-finished': {
-            // 渲染进程已把涂鸦写回截图并更新剪贴板（或失败），放行关闭流程
+            // 渲染进程已把标注写回截图并更新剪贴板（或失败），放行关闭流程
             const done = G_SHOT_SAVE_DONE
             G_SHOT_SAVE_DONE = null
             if (done) done(!!msg.ok)
@@ -1362,6 +1456,7 @@ async function HandleWebMsg(msg) {
 app.whenReady().then(() => {
     registerIpc()
     RegisterDisplayMedia()
+    RegisterAssetProtocol()
     Comfyui.setStatusListener((p) => SendToWeb('comfyui-status', p))
     // 结果图只保留最近 2 天，启动时清一次（不做定时任务）
     Comfyui.CleanupTempOutputs()

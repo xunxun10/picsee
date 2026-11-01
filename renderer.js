@@ -43,7 +43,7 @@
         choosePan: { x: 0, y: 0 }, // 放大后的拖动平移量(像素)
         normalCenter: null, // 原图模式画面中心对应的图片归一化坐标 {nu,nv}；null=图片正中
         dialogOpening: false, // 打开对话框是否正在显示（防止重复弹出）
-        shotPath: null,     // 截屏标注窗口对应的截图文件；关闭时把未保存的涂鸦写回该文件并更新剪贴板
+        shotPath: null,     // 截屏标注窗口对应的截图文件；关闭时把未保存的标注写回该文件并更新剪贴板
     }
 
     const API = window.electronAPI
@@ -245,7 +245,7 @@
         Watermark.sync()
         // 内容识别填充的遮罩 / 结果覆盖层也跟随图片几何
         Inpaint.sync()
-        // 内容编辑底图（已压平的涂鸦 / 填充）同样跟随图片几何
+        // 内容编辑底图（已压平的标注 / 填充）同样跟随图片几何
         ContentEdit.sync()
     }
 
@@ -968,9 +968,20 @@
         State.curTimes = Math.max(State.curTimes, 0.05)
         render()
     }
-    function turnRight() { State.curAngle++; render() }
-    function turnLeft() { State.curAngle--; render() }
+    // 内容编辑期间锁定画面朝向：所有编辑（框选 / 笔刷 / 导出）都按进入编辑时的角度处理，
+    // 旋转与「还原角度及缩放」不再响应；退出内容编辑后恢复正常。
+    function turnRight() {
+        if (ContentEdit.isActive()) return
+        State.curAngle++
+        render()
+    }
+    function turnLeft() {
+        if (ContentEdit.isActive()) return
+        State.curAngle--
+        render()
+    }
     function initPara() {
+        if (ContentEdit.isActive()) return
         State.curTimes = State.mode === 'CARTOON' ? 0.8 : 1.0
         State.curAngle = 0
         State.normalCenter = null   // 还原视角：画面中心回到图片正中
@@ -1057,7 +1068,7 @@
         })
     }
 
-    // ============ 涂鸦标注 ============
+    // ============ 标注 ============
     // 具体实现见 render/draw.js（操作条、颜色/粗细/字号、笔画与文字、参数记忆都在该模块内），
     // 这里只注入宿主回调：提示、整屏重绘、导出当前画面与视口尺寸。
     Draw.init({
@@ -1109,29 +1120,24 @@
     })
 
     // ============ 液化 ============
-    // 具体实现见 render/liquify.js（9 个手动工具、场、撤销、覆盖层都在模块内），
-    // 这里注入宿主回调：坐标换算、平移 / 缩放、全尺寸源图与操作条加宽窗口。
+    // 具体实现见 render/liquify.js（框选区域、9 个手动工具、场、撤销、覆盖层都在模块内）。
+    // 液化自己维护缩放 / 平移视图（框选后放大到窗口里），这里只注入坐标无关的宿主回调。
     // 源图由内容编辑在启动时直接传入已压平的底图，所以这里不需要 loadFull。
     Liquify.init({
         info,
         render,
         invoke: API.Invoke,
         currentFile,
-        normFromClient: imgNormFromClient,
         angle: () => fmtAngle(State.curAngle),
         viewW,
         viewH,
-        // 空格 / 中键拖动平移：与 renderer 的平移共用 panX / panY
-        panBy: (dx, dy) => panImg(dx, dy),
-        // 滚轮缩放：与 Ctrl+滚轮一致，以视口中心缩放，不会翻页
-        zoom: (dir) => { if (dir > 0) enlarge(); else narrow() },
         // 操作条内的 Enter / Esc 交给内容编辑统一处理（保存 / 退出）
         editKey: (e) => ContentEdit.editKey(e),
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
 
     // ============ 内容编辑 ============
-    // 把涂鸦 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
+    // 把标注 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
     // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
     ContentEdit.init({
         info,
@@ -1140,7 +1146,7 @@
         canUse: () => State.mode !== 'CARTOON' && State.mode !== 'CHOOSE',
         // 底图按原图分辨率加载（RAW 用全尺寸解码缓存）
         loadBase: () => loadFullImage(currentFile()),
-        // 把涂鸦按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
+        // 把标注按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
         paintDrawToBase: (ctx, bw, bh) => paintDrawToCanvas(ctx, bw, bh),
         save: saveContentEdit,
     })
@@ -1331,7 +1337,7 @@
         }
         if (note) info('已保存（' + note + '）: ' + p)
         // 截屏保存（clip）：图片数据与文件同时放入剪贴板（可直接 Ctrl+V 粘到其他应用），
-        // 再用新实例打开刚保存的截图并直接进入涂鸦标注。
+        // 再用新实例打开刚保存的截图并直接进入标注。
         // 开新窗口而不是替换当前画面，当前窗口的浏览位置、模式与缩放都不受影响。
         if (act.indexOf('clip') >= 0) {
             // 先等剪贴板写完再拉新窗口：新窗口会抢焦点，等它出现时图片已经能粘贴了
@@ -1350,7 +1356,7 @@
     // 将当前图片（原图分辨率）与标注合成为离屏 canvas。
     // 输出尺寸 = 原图像素尺寸，旋转后按当前显示方向交换宽高；
     // 不再整屏截图，因此不会带上视口灰底与相框模式的 5px 边距，缩小展示的图片也不会降分辨率。
-    // 把涂鸦标注按「当前缩放 / 旋转」反向映射到自然方向的底图：
+    // 把标注按「当前缩放 / 旋转」反向映射到自然方向的底图：
     // 屏幕上的标注是水平放置的，直接按自然方向画进去会被随后的旋转转歪，
     // 所以这里在映射里带上 -角度，显示 / 保存时再随图片转回来，标注仍然水平。
     function paintDrawToCanvas(ctx, bw, bh) {
@@ -1376,9 +1382,9 @@
         ctx.restore()
     }
 
-    // 内容编辑统一保存用的合成：底图（已压平的涂鸦 / 填充） + 水印 + 当前未压平的效果，
+    // 内容编辑统一保存用的合成：底图（已压平的标注 / 填充） + 水印 + 当前未压平的效果，
     // 再按当前手动旋转输出。返回原图分辨率的 canvas。
-    // 绘制顺序与屏幕层级一致：底图 → 填充预览 → 水印 → 涂鸦标注。
+    // 绘制顺序与屏幕层级一致：底图 → 填充预览 → 水印 → 标注。
     async function composeContentEdit() {
         const base = ContentEdit.getBaseCanvas()
         if (!base) return null
@@ -1399,7 +1405,7 @@
         if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
         // 水印始终实时叠加
         if (Watermark.isActive()) Watermark.paintOn(wctx)
-        // 当前子模式还没压平的涂鸦在水印上面
+        // 当前子模式还没压平的标注在水印上面
         if (sub === 'draw' && Draw.isActive()) paintDrawToCanvas(wctx, bw, bh)
         const angle = fmtAngle(State.curAngle)
         const outW = (angle % 2) ? bh : bw
@@ -1471,7 +1477,7 @@
         })
     }
 
-    // 关闭截屏标注窗口前，主进程请求把涂鸦结果写回截图文件并同步剪贴板。
+    // 关闭截屏标注窗口前，主进程请求把标注结果写回截图文件并同步剪贴板。
     // 截图本来就自动存到 picsee截图 的未标注版本：这里用标注后的画面覆盖它，
     // 再把「图片 + 文件」一起放进剪贴板，粘贴图片和粘贴文件拿到的都是标注后的效果。
     async function saveAndCopyShotDraft() {
@@ -2033,7 +2039,7 @@
         return await loadImg(p)
     }
 
-    // 内容编辑里填充的「全尺寸原图」是已经压平过涂鸦 / 填充结果的底图；
+    // 内容编辑里填充的「全尺寸原图」是已经压平过标注 / 填充结果的底图；
     // 底图还没准备好时退回磁盘原图（理论上不会发生：内容编辑先加载底图再启动子模块）。
     async function loadFullForEdit(file) {
         const base = ContentEdit.isActive() ? ContentEdit.getBaseCanvas() : null
@@ -2974,6 +2980,17 @@
         return cmd ? () => runCmd(cmd) : null
     }
 
+    // 内容编辑期间要屏蔽的浏览 / 文件类按键：Ctrl / Alt 组合（旋转、旋转保存、打开 / 复制 /
+    // 移动 / 标记 / 格式转换 / 截屏 / 浏览模式）、删除、空格（GIF）、方向键（翻页 / 平移）
+    function IsEditLockedKey(e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return true
+        if (e.key === 'Delete' || e.key === 'Backspace') return true
+        if (e.key === ' ' || e.code === 'Space') return true
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') return true
+        if (e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End') return true
+        return false
+    }
+
     document.addEventListener('keydown', (e) => {
         if (selMask.classList.contains('hidden') === false) {
             // 取屏尚未完成：屏蔽所有按键（包括 Esc），避免在画面就绪前退出后又被重新显示
@@ -3005,6 +3022,13 @@
             if (e.key === 'Escape') {
                 e.preventDefault()
                 ContentEdit.requestExit()
+                return
+            }
+            // 内容编辑期间只保留编辑键：子模式自己的按键已在捕获阶段 / 操作条里处理，
+            // 这里把旋转、旋转保存、打开 / 复制 / 移动 / 标记、删除、方向键等一并挡掉，
+            // 保证整段编辑始终使用进入时的朝向，也不会误操作跳到别的图片。
+            if (IsEditLockedKey(e)) {
+                e.preventDefault()
                 return
             }
         }
@@ -3103,7 +3127,7 @@
     }, { passive: true })
 
     // 拖拽平移（原图模式）
-    // 涂鸦标注期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
+    // 标注期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
@@ -3235,7 +3259,7 @@
         b.addEventListener('click', () => runAction(b.dataset.act))
         b.addEventListener('mousedown', (e) => e.preventDefault())
     })
-    // 涂鸦 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
+    // 标注 / 水印 / 内容填充 / 图标取景都有自己的顶部操作条：进入后底部工具栏不再自动弹出，
     // 否则鼠标移到画面下方涂抹时会挡住画笔区域，还容易误点前进 / 删除等按钮。
     function isModeWithOwnBar() {
         if (ContentEdit.isActive()) return true
@@ -3253,14 +3277,12 @@
             case 'turnright': turnRight(); break
             case 'init': initPara(); break
             case 'del': delCurFile(); break
-            // 底部工具栏的三个快捷入口，与右键菜单走同一套逻辑（含模式限制与互斥退出）
-            case 'drawline':
+            // 底部工具栏的快捷入口，与右键菜单走同一套逻辑（含模式限制与互斥退出）
             case 'watermark':
-            case 'inpaint':
-            case 'liquify': runCmd(act); break
+            case 'inpaint': runCmd(act); break
         }
         // 从工具栏 / 状态栏按钮进入模式后立刻收起工具栏，避免它停在画面底部
-        if (act === 'drawline' || act === 'watermark' || act === 'inpaint' || act === 'liquify') {
+        if (act === 'watermark' || act === 'inpaint') {
             if (isModeWithOwnBar()) toolbar.classList.remove('show')
         }
     }
@@ -3401,7 +3423,7 @@
 
     // 主进程事件：启动参数打开、对话框选择、保存完成
     // 注意：这些消息由主进程用各自频道下发，须用 preload 暴露的对应方法接收
-    // 截屏保存后拉起的新实例带 --draw（进入涂鸦标注）和 --shot（截屏标注窗口）
+    // 截屏保存后拉起的新实例带 --draw（进入标注）和 --shot（截屏标注窗口）
     API.OnStartupOpenImage(async (p, draw, shot) => {
         if (!p) return
         State.shotPath = shot ? p : null
@@ -3412,7 +3434,7 @@
             return
         }
         if (!draw || !State.hasImage) return
-        // 截屏标注窗口同样进入内容编辑的涂鸦子模式：关闭窗口时仍由
+        // 截屏标注窗口同样进入内容编辑的标注子模式：关闭窗口时仍由
         // saveAndCopyShotDraft 把标注写回截图文件并同步剪贴板。
         if (!ContentEdit.isActive()) ContentEdit.start('draw')
         // 操作条显示后再按最终视口尺寸对齐标注画布（窗口尺寸刚被 FitWindowToImage 调过）
@@ -3457,7 +3479,7 @@
                 info('保存失败: ' + (msg.data || '写入文件出错'))
                 break
             case 'finish-shot-draft':
-                // 主进程准备关闭截屏标注窗口：先把涂鸦写回截图并更新剪贴板，再放行关闭
+                // 主进程准备关闭截屏标注窗口：先把标注写回截图并更新剪贴板，再放行关闭
                 saveAndCopyShotDraft()
                 break
             case 'raw-cache-ready':
@@ -3550,7 +3572,7 @@
     VIEWPORT.addEventListener('mousemove', (e) => {
         // 截屏选择中不显示工具栏，避免遮挡选区与误点
         if (!selMask.classList.contains('hidden')) { toolbar.classList.remove('show'); return }
-        // 涂鸦 / 水印 / 内容填充 / 图标取景有自己的操作条，底部工具栏不再自动弹出
+        // 标注 / 水印 / 内容填充 / 图标取景有自己的操作条，底部工具栏不再自动弹出
         if (isModeWithOwnBar()) { toolbar.classList.remove('show'); return }
         const vr = VIEWPORT.getBoundingClientRect()
         const x = e.clientX - vr.left

@@ -1,26 +1,27 @@
-// 涂鸦标注模块（浏览器端，独立于 renderer.js）
+// 标注模块（浏览器端，独立于 renderer.js）
 //
-// 负责涂鸦标注模式的全部交互：左上角操作条（「设置」面板里的笔画颜色 / 线条粗细 / 字号、
+// 负责标注模式的全部交互：左上角操作条（「设置」面板里的笔画颜色 / 线条粗细 / 字号、
 // 文字输入与文字颜色、回退 / 清除 / 保存 / 退出）、标注画布上的自由笔画与文字放置、
 // 退出时清空标注并整屏重绘，以及参数记忆。标注数据也保存在本模块内，renderer 不再持有相关状态：
 //   { type: 'line', color, width, points: [{x, y}] }
 //   { type: 'rect', color, width, x1, y1, x2, y2 }      // 外接矩形的对角点
 //   { type: 'ellipse', color, width, x1, y1, x2, y2 }   // 外接矩形内切椭圆
 //   { type: 'segment', color, width, x1, y1, x2, y2 }   // 直线：起点到终点
+//   { type: 'arrow', color, width, x1, y1, x2, y2 }     // 箭头：起点（箭尾）指向终点（箭头）
 //   { type: 'text', x, y, text, color, size }            // color 为文字颜色，与笔画颜色互相独立
 // 坐标为标注画布坐标，标注画布与视口等大，因此也就是视口坐标。
 //
 // 交互约定：
 //   - 只有「按住鼠标」时才画：pointerdown 建一笔，pointerup / pointercancel /
 //     lostpointercapture 立即结束；用指针捕获，拖到画布外（甚至窗口外）也能连续画完这一笔。
-//   - 工具：自由绘制（默认）/ 方框 / 圆形 / 直线。点工具按钮切换，再点一次回到自由绘制；
+//   - 工具：自由绘制（默认）/ 方框 / 圆形 / 直线 / 箭头。点工具按钮切换，再点一次回到自由绘制；
 //     方框与圆形是按住拖动、以外接矩形为准，按住 Shift 约束为正方形 / 正圆；
-//     直线是按住拖动、从起点连到当前点，按住 Shift 约束为水平 / 垂直 / 45°，
+//     直线与箭头是按住拖动、从起点连到当前点，按住 Shift 约束为水平 / 垂直 / 45°，
 //     随手拖出的近水平、近垂直线段会自动吸附成水平 / 垂直线（画横线用）。
 //   - 只响应左键，右键留给菜单。
 //   - 文字输入框有内容时，点击画面即按当前字号与「文字颜色」放置文字，放完清空输入框回到自由绘制。
 //     文字颜色是输入框后面的取色器，与笔画颜色互相独立。
-//   - 「回退」撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 文字），可连续撤销；没有标注时按钮置灰。
+//   - 「回退」撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 箭头 / 文字），可连续撤销；没有标注时按钮置灰。
 //   - 退出模式会丢弃当前标注（需要保留请先「保存画面为图片」）。
 //     截屏后自动打开的这个窗口例外：直接关闭窗口会把标注写回截图并更新剪贴板。
 //
@@ -30,11 +31,11 @@
 //     render     按当前模式整屏重绘（退出时清掉画面上的残留）
 //     saveScreen 「保存画面为图片」回调（涉及保存对话框，实现留在 renderer）
 //     viewW/viewH 视口尺寸
-//   Draw.toggle()      开关涂鸦标注（右键菜单项）
-//   Draw.isActive()    是否处于涂鸦标注（renderer 用它屏蔽原图拖拽平移）
+//   Draw.toggle()      开关标注（右键菜单项）
+//   Draw.isActive()    是否处于标注（renderer 用它屏蔽原图拖拽平移）
 //   Draw.resize()      视口尺寸变化后重设标注画布（renderer 在 render / resize 时调用）
 //   Draw.paint(ctx)    把标注画到任意 2D 上下文（「保存画面」与屏幕共用同一套绘制）
-//   Draw.reset()       退出涂鸦标注并清空
+//   Draw.reset()       退出标注并清空
 (function (root) {
     'use strict'
 
@@ -59,6 +60,7 @@
     let rectEl = null
     let ellipseEl = null
     let segmentEl = null
+    let arrowEl = null
 
     let active = false
     // 内容编辑模式下三个子模块同时保持运行，只有当前子模式接收指针事件；
@@ -66,7 +68,7 @@
     let enabled = false
     let strokes = []
     let curStroke = null
-    // 当前绘制工具：line=自由绘制（默认）、rect=方框、ellipse=圆形、segment=直线
+    // 当前绘制工具：line=自由绘制（默认）、rect=方框、ellipse=圆形、segment=直线、arrow=箭头
     let tool = 'line'
 
     const info = (msg) => { if (hook && hook.info) hook.info(msg) }
@@ -108,8 +110,26 @@
     }
 
     // ===== 绘制 =====
+    // 箭头头部：从箭头尖往回画两条斜边。长度随线宽变化，短箭头时按线段长度收一收，
+    // 避免头比箭身还长；夹角约 26°，和常见截图标注工具的箭头接近。
+    function drawArrowHead(ctx, st) {
+        const dx = st.x2 - st.x1
+        const dy = st.y2 - st.y1
+        const len = Math.sqrt(dx * dx + dy * dy)
+        if (len < 1) return
+        const head = Math.min(Math.max(10, st.width * 4), len * 0.6)
+        const angle = Math.atan2(dy, dx)
+        const spread = Math.PI / 7
+        ctx.beginPath()
+        ctx.moveTo(st.x2, st.y2)
+        ctx.lineTo(st.x2 - Math.cos(angle - spread) * head, st.y2 - Math.sin(angle - spread) * head)
+        ctx.moveTo(st.x2, st.y2)
+        ctx.lineTo(st.x2 - Math.cos(angle + spread) * head, st.y2 - Math.sin(angle + spread) * head)
+        ctx.stroke()
+    }
+
     // 画一个标注元素：line 为自由笔画，rect / ellipse 为拖出的方框 / 圆形，
-    // segment 为拖出的直线，text 为文字。
+    // segment / arrow 为拖出的直线 / 箭头，text 为文字。
     // 标注画布、缓存层与「保存画面」共用，保证屏幕上看到的与导出的完全一致。
     function drawAnnotation(ctx, st) {
         ctx.save()
@@ -134,15 +154,17 @@
                 ctx.ellipse(x1 + w / 2, y1 + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
             }
             ctx.stroke()
-        } else if (st.type === 'segment') {
-            // 直线：起点直接连到终点（Shift 已在交互时约束好方向）
+        } else if (st.type === 'segment' || st.type === 'arrow') {
+            // 直线 / 箭头：起点直接连到终点（Shift 已在交互时约束好方向）
             ctx.strokeStyle = st.color
             ctx.lineWidth = st.width
             ctx.lineCap = 'round'
+            ctx.lineJoin = 'round'
             ctx.beginPath()
             ctx.moveTo(st.x1, st.y1)
             ctx.lineTo(st.x2, st.y2)
             ctx.stroke()
+            if (st.type === 'arrow') drawArrowHead(ctx, st)
         } else {
             const pts = st.points
             ctx.strokeStyle = st.color
@@ -280,14 +302,14 @@
         e.preventDefault()
     }
 
-    // 起点 + 终点结构的标注（方框 / 圆形 / 直线），文字与自由笔画没有这些字段
+    // 起点 + 终点结构的标注（方框 / 圆形 / 直线 / 箭头），文字与自由笔画没有这些字段
     function isShape(st) {
-        return st.type === 'rect' || st.type === 'ellipse' || st.type === 'segment'
+        return st.type === 'rect' || st.type === 'ellipse' || st.type === 'segment' || st.type === 'arrow'
     }
 
     // 方框 / 圆形：把指针位置写成外接矩形的另一个角；按住 Shift 约束成正方形 / 正圆
     function shapeTo(st, e) {
-        if (st.type === 'segment') {
+        if (st.type === 'segment' || st.type === 'arrow') {
             segmentTo(st, e)
             return
         }
@@ -304,7 +326,7 @@
         st.y2 = y
     }
 
-    // 直线：终点跟随指针。按住 Shift 吸附到 45° 的整数倍（水平 / 垂直 / 斜线）；
+    // 直线 / 箭头：终点跟随指针。按住 Shift 吸附到 45° 的整数倍（水平 / 垂直 / 斜线）；
     // 不按 Shift 时，近水平 / 近垂直的拖动也吸附成水平 / 垂直，方便当横线用。
     function segmentTo(st, e) {
         const r = canvas.getBoundingClientRect()
@@ -357,11 +379,11 @@
         const st = curStroke
         if (!st) return
         curStroke = null
-        // 松开处可能比最后一次 move 更远，补一次坐标，方框 / 圆形 / 直线才贴合指针
+        // 松开处可能比最后一次 move 更远，补一次坐标，方框 / 圆形 / 直线 / 箭头才贴合指针
         if (isShape(st) && e && e.clientX !== undefined) {
             shapeTo(st, e)
         }
-        // 方框 / 圆形 / 直线只点了一下（没有拖开）就不留空标注，否则「回退」会撤销一个看不见的东西
+        // 方框 / 圆形 / 直线 / 箭头只点了一下（没有拖开）就不留空标注，否则「回退」会撤销一个看不见的东西
         const isEmptyShape = isShape(st) &&
             Math.abs(st.x2 - st.x1) < 2 && Math.abs(st.y2 - st.y1) < 2
         if (isEmptyShape) {
@@ -394,12 +416,13 @@
         showPanel(false)
     }
 
-    // ===== 绘制工具（自由绘制 / 方框 / 圆形 / 直线）=====
+    // ===== 绘制工具（自由绘制 / 方框 / 圆形 / 直线 / 箭头）=====
     // 点工具按钮切到该工具，再点一次回到自由绘制；当前工具高亮，同一时间只有一个。
     function updateTools() {
         if (rectEl) rectEl.classList.toggle('on', tool === 'rect')
         if (ellipseEl) ellipseEl.classList.toggle('on', tool === 'ellipse')
         if (segmentEl) segmentEl.classList.toggle('on', tool === 'segment')
+        if (arrowEl) arrowEl.classList.toggle('on', tool === 'arrow')
     }
     function chooseTool(t) {
         if (!active) return
@@ -468,7 +491,7 @@
         showPanel(false)
         if (!silent) {
             if (hook && hook.render) hook.render()
-            info('已退出涂鸦标注，标注已清除')
+            info('已退出标注模式，标注已清除')
         }
     }
 
@@ -484,7 +507,7 @@
         redraw()
     }
 
-    // 回退：撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 文字），可连续回退
+    // 回退：撤销最后一次标注（笔画 / 方框 / 圆形 / 直线 / 箭头 / 文字），可连续回退
     function undo() {
         if (!strokes.length) return
         strokes.pop()
@@ -513,6 +536,7 @@
         rectEl = document.getElementById('draw-rect')
         ellipseEl = document.getElementById('draw-ellipse')
         segmentEl = document.getElementById('draw-line')
+        arrowEl = document.getElementById('draw-arrow')
 
         loadCfg()
         ;[colorEl, widthEl, fontEl, textColorEl].forEach((el) => {
@@ -539,6 +563,7 @@
         rectEl.addEventListener('click', () => chooseTool('rect'))
         ellipseEl.addEventListener('click', () => chooseTool('ellipse'))
         segmentEl.addEventListener('click', () => chooseTool('segment'))
+        arrowEl.addEventListener('click', () => chooseTool('arrow'))
         document.addEventListener('pointerdown', onDocPointerDown)
 
         updateTools()

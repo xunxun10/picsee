@@ -1,17 +1,17 @@
 // 内容编辑模式（浏览器端，独立于 renderer.js）
 //
-// 把涂鸦标注 / 添加水印 / 内容填充 / 液化四个子模式整合成一个「内容编辑」模式：
+// 把标注 / 添加水印 / 内容填充 / 液化四个子模式整合成一个「内容编辑」模式：
 //   - 左侧竖向图标列切换子模式；切换时把当前子模式已经产生的效果「压平」到
 //     #edit-base-canvas 底图上，再启动下一个子模式，所以切换不会丢失编辑效果。
 //   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和三个子模式图标连成一列；
 //     子模式自己的控件仍留在各自的操作条里。
-//   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前涂鸦」，输出到原图目录的
+//   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前标注」，输出到原图目录的
 //     edited 子文件夹（当前图片本身就在 edited 里时直接覆盖原文件）；具体合成与
 //     写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
 //   - 右键菜单的三个独立菜单项保持不变，点击后进入内容编辑并切到对应子模式。
 //
 // 压平策略：
-//   - 涂鸦：把标注按当前缩放 / 旋转反向映射到底图，然后清空标注。
+//   - 标注：把标注按当前缩放 / 旋转反向映射到底图，然后清空标注。
 //   - 填充：把已应用的结果贴到底图，然后退出填充（未应用的笔迹按填充原有规则
 //     记录到「最近一次遮罩」，下次进入同一张图时会恢复）。
 //   - 水印：保持实时叠加（不压平），避免重新进入水印子模式时同一份水印被重复
@@ -39,7 +39,7 @@
 
     const SUBS = ['draw', 'watermark', 'inpaint', 'liquify']
     const SUB_NAMES = {
-        draw: '涂鸦标注',
+        draw: '标注',
         watermark: '添加水印',
         inpaint: '内容填充',
         liquify: '液化',
@@ -64,7 +64,7 @@
     const imgEl = () => document.getElementById('img-single')
 
     // ===== 底图 =====
-    // 底图使用原图分辨率、自然方向；涂鸦压平时按当前缩放 / 旋转反向映射进去，
+    // 底图使用原图分辨率、自然方向；标注压平时按当前缩放 / 旋转反向映射进去，
     // 所以显示时仍跟随 #img-single 的 CSS 几何，旋转也不会把标注转歪。
     function initBase(img) {
         if (!base) base = document.getElementById('edit-base-canvas')
@@ -106,7 +106,7 @@
     }
 
     // ===== 压平当前子模式 =====
-    // 水印保持实时叠加，不压平；涂鸦 / 填充压平后退出子模块，下次进入时从新底图开始。
+    // 水印保持实时叠加，不压平；标注 / 填充压平后退出子模块，下次进入时从新底图开始。
     async function bakeCurrent() {
         if (!active || !base || base.width <= 0) return
         if (sub === 'draw' && started.draw && Draw.isActive()) {
@@ -119,12 +119,15 @@
             Inpaint.exit(true)
             started.inpaint = false
         } else if (sub === 'liquify' && started.liquify && Liquify.isActive()) {
-            // 全分辨率重绘（GPU 瓦片 / CPU 分块），需要等待
-            info('正在应用液化…')
-            const ok = await Liquify.paintResults(base.getContext('2d'))
+            // 还没落笔（例如停在框选阶段）时不用重绘整图
+            if (Liquify.hasUnsaved()) {
+                // 全分辨率重绘（GPU 瓦片 / CPU 分块），需要等待
+                info('正在应用液化…')
+                const ok = await Liquify.paintResults(base.getContext('2d'))
+                if (!ok) info('液化结果应用失败，本次变形已丢弃')
+            }
             Liquify.exit(true)
             started.liquify = false
-            if (!ok) info('液化结果应用失败，本次变形已丢弃')
         }
         sync()
     }
@@ -170,7 +173,7 @@
             if (!ok) {
                 started.liquify = false
                 if (active && sub === 'liquify') {
-                    info('液化不可用，已切换到涂鸦标注')
+                    info('液化不可用，已切换到标注')
                     // 可能在 switchTo 内部调用到这里，延迟一拍再切，避免被 switching 标记挡住
                     setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
                 }
@@ -186,7 +189,7 @@
                 if (!Inpaint.isActive()) {
                     started.inpaint = false
                     if (active && sub === 'inpaint') {
-                        info('内容填充不可用，已切换到涂鸦标注')
+                        info('内容填充不可用，已切换到标注')
                         switchTo('draw')
                     }
                 }
