@@ -73,6 +73,27 @@ html, body {
     z-index: 3;
     pointer-events: none;
 }
+/* 液化渲染画布：与视口等大，进入液化时由脚本隐藏底下的图片与内容编辑底图，
+   画面完全由这里绘制（放大到 800% 绘制量也不变） */
+#liquify-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 2;
+    pointer-events: none;
+    display: none;
+}
+body.content-edit #liquify-canvas { display: block; }
+/* 液化交互覆盖层：画笔圈 / 冻结蒙版 / 变形网格，只有液化时接收指针 */
+#liquify-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 5;
+    pointer-events: none;
+    display: none;
+}
+body.content-edit #liquify-overlay { display: block; }
 /* 水印画布：几何由脚本复制 #img-single（含缩放 / 旋转），在水印模式下接收拖动 */
 #wm-canvas {
     position: absolute;
@@ -221,13 +242,14 @@ body.cursor-none * { cursor: none !important; }
    避免遮住文字 / 位置 / 不透明度等控件 */
 #viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
 /* 内容识别填充操作条同样贴近顶部，提示信息下移，避免遮住笔刷 / 状态文字 */
-#viewport:has(#inpaint-bar:not(.hidden)) #toast { top: 76px; }
+#viewport:has(#inpaint-bar:not(.hidden)) #toast,
+#viewport:has(#liquify-bar:not(.hidden)) #toast { top: 76px; }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
    配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
-#draw-bar, #wm-bar, #inpaint-bar {
+#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar {
     position: absolute;
     /* 与窗口上边缘、左边缘各留一点空隙，不贴边更透气 */
     top: 14px;
@@ -250,11 +272,11 @@ body.cursor-none * { cursor: none !important; }
     /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
     touch-action: none;
 }
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint { margin-right: 4px; }
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status { cursor: move; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
-#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging {
+#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
 }
 
@@ -347,23 +369,23 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     width: max-content;
 }
 /* 操作条上的按钮：浅灰条上用白底 + 深灰描边，和条底色区分开 */
-#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn {
+#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn {
     padding: 4px 8px;
     background: rgba(255, 255, 255, 0.62);
     border-color: rgba(0, 0, 0, 0.16);
     color: #333;
     vertical-align: middle;
 }
-#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
+#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
 /* 主按钮（应用 / 保存）在浅色条上仍用强调色 */
-#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary {
+#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary {
     background: #e8a200;
     border-color: #d29100;
     color: #fff;
 }
-#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover { background: #d29100; }
+#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover { background: #d29100; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico {
+#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -374,8 +396,8 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     stroke-linejoin: round;
 }
 /* 回退按钮：没有可撤销的标注时置灰 */
-#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
+#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled { opacity: 0.45; cursor: default; }
+#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
 /* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
 #draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #draw-bar .btn.on:hover { background: #e8a200; }
@@ -557,6 +579,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
 body:has(#draw-bar:not(.hidden)) #toolbar,
 body:has(#wm-bar:not(.hidden)) #toolbar,
 body:has(#inpaint-bar:not(.hidden)) #toolbar,
+body:has(#liquify-bar:not(.hidden)) #toolbar,
 body:has(#icon-mask-layer:not(.hidden)) #toolbar { display: none !important; }
 
 /* 全屏时隐藏底部状态栏，视口占满整屏 */
@@ -1703,3 +1726,99 @@ body.fullscreen #viewport { bottom: 0; }
 .comp-qual-opt { display: block; cursor: pointer; }
 .comp-qual-opt:hover { color: #d29100; }
 .comp-qual-opt.on { color: #d29100; font-weight: bold; }
+
+/* ===== 液化操作条 ===== */
+#liquify-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    padding-right: 6px;
+}
+#liquify-bar-hint { margin-right: 8px; }
+/* 9 个工具按钮：成组排列，选中态沿用橙色高亮 */
+.liquify-tools {
+    display: inline-block;
+    margin-right: 6px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.liquify-tools .btn {
+    margin-left: 0;
+    margin-right: 2px;
+    padding: 4px 6px;
+}
+#liquify-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#liquify-bar .btn.on:hover { background: #e8a200; }
+/* 当前工具说明：固定宽度，切换工具时操作条不跳动；完整内容在 title 里 */
+#liquify-status {
+    display: inline-block;
+    width: 200px;
+    margin-right: 6px;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+/* 第二行：笔刷大小 / 压力 / 密度 / 速率 / 重建模式 + 网格 / 对比 */
+.liquify-row {
+    display: block;
+    margin-top: 5px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(0, 0, 0, 0.12);
+    white-space: normal;
+}
+.liquify-field {
+    display: inline-block;
+    margin-right: 8px;
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.liquify-field input[type="number"] {
+    width: 54px;
+    height: 24px;
+    margin-left: 4px;
+    padding: 0 3px;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+.liquify-field input[type="number"]::-webkit-outer-spin-button,
+.liquify-field input[type="number"]::-webkit-inner-spin-button {
+    margin: 0;
+    -webkit-appearance: none;
+}
+.liquify-field select {
+    height: 24px;
+    margin-left: 4px;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #333;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.liquify-tip {
+    margin-left: 4px;
+    color: #888;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
+
+/* 液化压平 / 子模式切换进行中：禁用左侧图标列，避免连点导致状态错乱 */
+#edit-rail.busy .edit-rail-btn {
+    pointer-events: none;
+    opacity: 0.5;
+}

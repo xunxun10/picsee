@@ -1,6 +1,6 @@
 // 内容编辑模式（浏览器端，独立于 renderer.js）
 //
-// 把涂鸦标注 / 添加水印 / 内容填充三个子模式整合成一个「内容编辑」模式：
+// 把涂鸦标注 / 添加水印 / 内容填充 / 液化四个子模式整合成一个「内容编辑」模式：
 //   - 左侧竖向图标列切换子模式；切换时把当前子模式已经产生的效果「压平」到
 //     #edit-base-canvas 底图上，再启动下一个子模式，所以切换不会丢失编辑效果。
 //   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和三个子模式图标连成一列；
@@ -16,6 +16,8 @@
 //     记录到「最近一次遮罩」，下次进入同一张图时会恢复）。
 //   - 水印：保持实时叠加（不压平），避免重新进入水印子模式时同一份水印被重复
 //     叠加；保存时再与底图一起合成。
+//   - 液化：把变形按原图分辨率渲染到底图（全分辨率重绘，异步），然后退出液化。
+//     这是压平里最慢的一步（12MP 约 0.3-1.5s），所以压平与子模式切换是 async。
 //
 // 子模块按需启动：第一次切到某个子模式时才调用它的 start()，压平后退出该子模块，
 // 下次再切回来时以新的底图重新开始。
@@ -35,11 +37,12 @@
 (function (root) {
     'use strict'
 
-    const SUBS = ['draw', 'watermark', 'inpaint']
+    const SUBS = ['draw', 'watermark', 'inpaint', 'liquify']
     const SUB_NAMES = {
         draw: '涂鸦标注',
         watermark: '添加水印',
         inpaint: '内容填充',
+        liquify: '液化',
     }
 
     let hook = null
@@ -47,9 +50,10 @@
     let starting = false
     let startToken = 0
     let sub = 'draw'
-    let started = { draw: false, watermark: false, inpaint: false }
+    let started = { draw: false, watermark: false, inpaint: false, liquify: false }
     let saveBusy = false
     let exiting = false
+    let switching = false
 
     let rail = null
     let saveEl = null
@@ -86,6 +90,8 @@
             base.style[k] = img.style[k]
         })
         base.style.display = img.style.display === 'none' ? 'none' : 'block'
+        // 液化的画布与视口等大，几何变化后要重算视图 / 重传源纹理
+        if (started.liquify && root.Liquify && Liquify.isActive()) Liquify.sync()
     }
 
     function clearBase() {
@@ -101,7 +107,7 @@
 
     // ===== 压平当前子模式 =====
     // 水印保持实时叠加，不压平；涂鸦 / 填充压平后退出子模块，下次进入时从新底图开始。
-    function bakeCurrent() {
+    async function bakeCurrent() {
         if (!active || !base || base.width <= 0) return
         if (sub === 'draw' && started.draw && Draw.isActive()) {
             const ctx = base.getContext('2d')
@@ -112,6 +118,13 @@
             Inpaint.paintResults(base.getContext('2d'))
             Inpaint.exit(true)
             started.inpaint = false
+        } else if (sub === 'liquify' && started.liquify && Liquify.isActive()) {
+            // 全分辨率重绘（GPU 瓦片 / CPU 分块），需要等待
+            info('正在应用液化…')
+            const ok = await Liquify.paintResults(base.getContext('2d'))
+            Liquify.exit(true)
+            started.liquify = false
+            if (!ok) info('液化结果应用失败，本次变形已丢弃')
         }
         sync()
     }
@@ -121,11 +134,13 @@
         if (name === 'draw') Draw.setEnabled(on)
         else if (name === 'watermark') Watermark.setEnabled(on)
         else if (name === 'inpaint') Inpaint.setEnabled(on)
+        else if (name === 'liquify') Liquify.setEnabled(on)
     }
     function showModuleBar(name, on) {
         if (name === 'draw') Draw.showBar(on)
         else if (name === 'watermark') Watermark.showBar(on)
         else if (name === 'inpaint') Inpaint.showBar(on)
+        else if (name === 'liquify') Liquify.showBar(on)
     }
     // 第一次进入某个子模式时启动它；之后切换只开关指针事件与操作条
     function ensureStarted(name) {
@@ -145,6 +160,21 @@
             Watermark.start()
             Watermark.setEnabled(name === sub)
             Watermark.showBar(name === sub)
+            return
+        }
+        if (name === 'liquify') {
+            // 以「已压平的底图」为源图（原图分辨率、自然方向）
+            const ok = Liquify.start(base)
+            Liquify.setEnabled(name === sub)
+            Liquify.showBar(name === sub)
+            if (!ok) {
+                started.liquify = false
+                if (active && sub === 'liquify') {
+                    info('液化不可用，已切换到涂鸦标注')
+                    // 可能在 switchTo 内部调用到这里，延迟一拍再切，避免被 switching 标记挡住
+                    setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
+                }
+            }
             return
         }
         // 内容填充需要异步加载底图；加载失败时模块会自行 exit，这里允许下次重试
@@ -177,7 +207,7 @@
     function start(target) {
         const next = SUBS.includes(target) ? target : 'draw'
         if (active) {
-            switchTo(next)
+            switchTo(next).catch(() => { /* 切换失败时保留当前子模式 */ })
             return true
         }
         if (starting) return false
@@ -194,7 +224,7 @@
         starting = true
         exiting = false
         sub = next
-        started = { draw: false, watermark: false, inpaint: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false }
         const token = ++startToken
         document.body.classList.add('content-edit')
         if (rail) rail.classList.remove('hidden')
@@ -222,26 +252,34 @@
         return true
     }
 
-    function switchTo(target) {
+    async function switchTo(target) {
         if (!SUBS.includes(target)) return
         if (!active) {
             start(target)
             return
         }
-        if (starting) return
+        if (starting || switching) return
         if (target === sub) {
             ensureStarted(target)
             updateUi()
             return
         }
         // 先结束当前子模式的落笔 / 拖动，再把已有效果压平到底图
-        setModuleEnabled(sub, false)
-        showModuleBar(sub, false)
-        bakeCurrent()
-        sub = target
-        ensureStarted(sub)
-        updateUi()
-        info('已切换到' + SUB_NAMES[sub])
+        switching = true
+        if (rail) rail.classList.add('busy')
+        try {
+            setModuleEnabled(sub, false)
+            showModuleBar(sub, false)
+            await bakeCurrent()
+            if (!active) return          // 压平期间用户退出了内容编辑
+            sub = target
+            ensureStarted(sub)
+            updateUi()
+            info('已切换到' + SUB_NAMES[sub])
+        } finally {
+            switching = false
+            if (rail) rail.classList.remove('busy')
+        }
     }
 
     // silent=true 时由调用方负责后续重绘（翻页 / 切模式等）
@@ -254,9 +292,10 @@
         document.body.classList.remove('content-edit')
         if (rail) rail.classList.add('hidden')
         if (started.inpaint && Inpaint.isActive()) Inpaint.exit(true)
+        if (started.liquify && Liquify.isActive()) Liquify.exit(true)
         if (started.draw && Draw.isActive()) Draw.exit(true)
         if (started.watermark && Watermark.isActive()) Watermark.exit(true)
-        started = { draw: false, watermark: false, inpaint: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false }
         clearBase()
         if (hook && hook.onExit) hook.onExit()
         if (!silent) {
@@ -274,6 +313,9 @@
             if (started.inpaint && Inpaint.isActive()) {
                 const ok = await Inpaint.requestExit({ silent: true })
                 if (!ok) return false
+            } else if (started.liquify && Liquify.isActive()) {
+                const ok = await Liquify.requestExit({ silent: true })
+                if (!ok) return false
             }
         } finally {
             exiting = false
@@ -284,7 +326,7 @@
 
     // ===== 保存 =====
     function save() {
-        if (!active || starting || saveBusy) return
+        if (!active || starting || switching || saveBusy) return
         if (!hook || !hook.save) return
         saveBusy = true
         Promise.resolve()

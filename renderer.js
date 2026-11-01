@@ -1108,8 +1108,30 @@
         reloadFile: reloadInpaintFile,
     })
 
+    // ============ 液化 ============
+    // 具体实现见 render/liquify.js（9 个手动工具、场、撤销、覆盖层都在模块内），
+    // 这里注入宿主回调：坐标换算、平移 / 缩放、全尺寸源图与操作条加宽窗口。
+    // 源图由内容编辑在启动时直接传入已压平的底图，所以这里不需要 loadFull。
+    Liquify.init({
+        info,
+        render,
+        invoke: API.Invoke,
+        currentFile,
+        normFromClient: imgNormFromClient,
+        angle: () => fmtAngle(State.curAngle),
+        viewW,
+        viewH,
+        // 空格 / 中键拖动平移：与 renderer 的平移共用 panX / panY
+        panBy: (dx, dy) => panImg(dx, dy),
+        // 滚轮缩放：与 Ctrl+滚轮一致，以视口中心缩放，不会翻页
+        zoom: (dir) => { if (dir > 0) enlarge(); else narrow() },
+        // 操作条内的 Enter / Esc 交给内容编辑统一处理（保存 / 退出）
+        editKey: (e) => ContentEdit.editKey(e),
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+    })
+
     // ============ 内容编辑 ============
-    // 把涂鸦 / 水印 / 填充整合为一个模式：左侧图标切换子模式，切换时把当前子模式
+    // 把涂鸦 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
     // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
     ContentEdit.init({
         info,
@@ -1208,7 +1230,7 @@
         }
         contentSaveBusy = true
         try {
-            const c = composeContentEdit()
+            const c = await composeContentEdit()
             if (!c) { info('内容编辑底图尚未准备好'); return }
             const ext = contentOutputExt(f)
             const mime = ext === 'jpg' ? 'image/jpeg' : (ext === 'webp' ? 'image/webp' : 'image/png')
@@ -1357,7 +1379,7 @@
     // 内容编辑统一保存用的合成：底图（已压平的涂鸦 / 填充） + 水印 + 当前未压平的效果，
     // 再按当前手动旋转输出。返回原图分辨率的 canvas。
     // 绘制顺序与屏幕层级一致：底图 → 填充预览 → 水印 → 涂鸦标注。
-    function composeContentEdit() {
+    async function composeContentEdit() {
         const base = ContentEdit.getBaseCanvas()
         if (!base) return null
         const bw = base.width
@@ -1368,6 +1390,11 @@
         const wctx = work.getContext('2d')
         wctx.drawImage(base, 0, 0)
         const sub = ContentEdit.currentSub()
+        // 液化还没压平时先按原图分辨率应用到底图上（异步，GPU 瓦片 / CPU 分块）
+        if (sub === 'liquify' && Liquify.isActive()) {
+            const ok = await Liquify.paintResults(wctx)
+            if (!ok) { info('液化结果应用失败，请稍后重试'); return null }
+        }
         // 填充预览在水印下面
         if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
         // 水印始终实时叠加
@@ -3055,6 +3082,8 @@
         // 内容识别填充期间滚轮整体失效：默认滚轮是翻页，一滚就会换图并丢弃遮罩与填充结果；
         // 这里不做缩放也不翻页，涂抹时不会误操作，需要缩放请用工具栏按钮
         if (Inpaint.isActive()) return
+        // 液化接管滚轮用于缩放（覆盖层自己处理并 stopPropagation，这里兜底）
+        if (Liquify.isActive()) return
         if (State.mode === 'CARTOON') {
             // 只累积目标偏移，由动画帧缓动逼近并统一做越界翻页判定
             const delta = Math.abs(e.deltaY) * 100 / 60
@@ -3078,9 +3107,9 @@
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive()) return
+        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive()) return
         // 操作条上的拖动（如不透明度滑块）不能带动图片平移
-        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar')) return
+        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar')) return
         if (State.mode === 'NORMAL' && !ctxmenu.classList.contains('hidden') === false) {
             dragStart = { x: e.clientX, y: e.clientY }
         }
@@ -3090,7 +3119,7 @@
             applyPanDrag(e)
             return
         }
-        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive()) {
+        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
@@ -3227,10 +3256,11 @@
             // 底部工具栏的三个快捷入口，与右键菜单走同一套逻辑（含模式限制与互斥退出）
             case 'drawline':
             case 'watermark':
-            case 'inpaint': runCmd(act); break
+            case 'inpaint':
+            case 'liquify': runCmd(act); break
         }
         // 从工具栏 / 状态栏按钮进入模式后立刻收起工具栏，避免它停在画面底部
-        if (act === 'drawline' || act === 'watermark' || act === 'inpaint') {
+        if (act === 'drawline' || act === 'watermark' || act === 'inpaint' || act === 'liquify') {
             if (isModeWithOwnBar()) toolbar.classList.remove('show')
         }
     }
@@ -3277,8 +3307,9 @@
             case 'savedel': goMark(); break
             case 'drawline':
             case 'watermark':
-            case 'inpaint': {
-                // 三个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
+            case 'inpaint':
+            case 'liquify': {
+                // 四个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容编辑仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 ContentEdit.start(cmd === 'drawline' ? 'draw' : cmd)
