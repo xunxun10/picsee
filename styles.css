@@ -764,7 +764,8 @@ body.fullscreen #viewport { bottom: 0; }
 
 /* 帮助对话框 */
 .modal-box.wide { width: 560px; max-width: 88vw; }
-#dlg-help .modal-box { width: 760px; max-width: 88vw; }
+/* 帮助窗口：占界面宽度 80%，内容较多时可在框内滚动 */
+#dlg-help .modal-box { width: 80vw; max-width: 80vw; max-height: 88vh; }
 /* 格式转换对话框：6 个格式选项 + 提示行，加宽避免换行拥挤 */
 #dlg-changetype .modal-box { width: 420px; max-width: 88vw; }
 
@@ -1672,21 +1673,38 @@ body.fullscreen #viewport { bottom: 0; }
 }
 #icon-mask-hint { margin-right: 6px; }
 #icon-mask-bar .btn { padding: 3px 14px; margin-left: 8px; }
-.help-body { max-height: 60vh; overflow-y: auto; line-height: 1.8; }
+/* 帮助正文：一级分类、二级功能标题不缩进，功能说明统一缩进 */
+.help-body { max-height: 64vh; overflow: auto; line-height: 1.75; padding-right: 6px; }
 .help-body p { margin: 0 0 6px; }
-.help-body b { color: #333; }
-.help-sec { margin-bottom: 14px; }
-.help-sec:last-child { margin-bottom: 0; }
-.help-sec-title {
-    font-size: 14px;
+.help-body p:last-child { margin-bottom: 0; }
+.help-cat { margin: 0 0 20px; }
+.help-cat:last-child { margin-bottom: 0; }
+.help-cat-title {
+    font-size: 15px;
     font-weight: bold;
     color: #d29100;
-    border-left: 3px solid #e8a200;
-    padding-left: 8px;
-    margin: 0 0 6px;
+    margin: 0 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 2px solid #f2dcb4;
+    line-height: 1.4;
 }
+.help-item {
+    margin: 0 0 14px;
+    padding: 0 0 12px;
+    border-bottom: 1px solid #f2f3f5;
+}
+.help-item:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
+.help-item-title {
+    font-size: 13.5px;
+    font-weight: bold;
+    color: #333;
+    margin: 0 0 6px;
+    line-height: 1.4;
+}
+.help-item p { padding-left: 18px; color: #555; }
+.help-item p b { color: #333; }
 .help-keys { width: 100%; border-collapse: collapse; margin: 0; line-height: 1.6; }
-.help-keys th, .help-keys td { border: 1px solid #e0e0e0; padding: 2px 10px; text-align: left; vertical-align: middle; }
+.help-keys th, .help-keys td { border: 1px solid #e0e0e0; padding: 3px 10px; text-align: left; vertical-align: middle; }
 .help-keys th { background: #f5f5f5; font-weight: bold; }
 .help-keys td:first-child, .help-keys td:nth-child(3) { white-space: nowrap; }
 .help-body kbd {
