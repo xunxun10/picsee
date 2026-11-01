@@ -42,6 +42,8 @@
         chooseCenter: null, // 放大后置于画面正中的归一化坐标 {nu,nv}(0~1)
         choosePan: { x: 0, y: 0 }, // 放大后的拖动平移量(像素)
         normalCenter: null, // 原图模式画面中心对应的图片归一化坐标 {nu,nv}；null=图片正中
+        frameZoom: 1.0,     // 相框模式相对适屏的缩放倍数：1=适应窗口，>1=放大后可拖动
+        frameCenter: null,  // 相框模式放大后画面锚点对应的图片归一化坐标 {nu,nv}；null=图片正中
         dialogOpening: false, // 打开对话框是否正在显示（防止重复弹出）
         shotPath: null,     // 截屏标注窗口对应的截图文件；关闭时把未保存的标注写回该文件并更新剪贴板
     }
@@ -187,39 +189,36 @@
     }
 
     // ============ 渲染：相框/原图模式（单张） ============
+    // 相框模式的适屏倍率：按旋转后的显示方向取整幅图刚好放下的比例，小图不自动放大。
+    // 返回的是「图片像素 -> 屏幕像素」的绝对倍率；相框模式的用户缩放再乘在它上面。
+    function singleFitScale() {
+        const angle = fmtAngle(State.curAngle)
+        const effNw = (angle % 2) ? natH : natW
+        const effNh = (angle % 2) ? natW : natH
+        if (!(effNw > 0) || !(effNh > 0)) return 1
+        const availW = viewW() - margin * 2
+        const availH = viewH() - margin * 2
+        return Math.min(availW / effNw, availH / effNh, 1)
+    }
+
     function drawSingle() {
         const file = currentFile()
         if (!file) { showPlaceholder(); return }
         // 隐藏其余模式
         chooseStage.style.display = 'none'
         cartoonStage.style.display = 'none'
-        const useFull = State.mode === 'NORMAL'
-        const availW = viewW() - (useFull ? 0 : margin * 2)
-        const availH = viewH() - (useFull ? 0 : margin * 2)
         const angle = fmtAngle(State.curAngle)
-        const effNw = (angle % 2) ? natH : natW
-        const effNh = (angle % 2) ? natW : natH
 
-        let f = State.mode === 'NORMAL' ? State.curTimes : State.curTimes
-        if (State.mode === 'NOT_OVERFLOW') {
-            // 适应窗口
-            f = Math.min(availW / natW, availH / natH)
-            if (f > 1) f = 1 // 原图较小不放大
-            State.curTimes = f
-        }
-        let w = natW * f
-        let h = natH * f
-        if (State.mode === 'NOT_OVERFLOW') {
-            // 旋转后再适应
-            if (w > availW || h > availH) {
-                const rf = Math.min(availW / effNw, availH / effNh) / f
-                w *= rf; h *= rf
-                State.curTimes = f * rf
-            }
-        }
+        // NORMAL 用绝对倍率；相框模式用「适屏倍率 × 用户缩放」，
+        // 这样窗口尺寸变化、旋转后仍能保持整幅图刚好放下，Ctrl+滚轮放大后也能保留缩放
+        let f = State.curTimes
+        if (State.mode === 'NOT_OVERFLOW') f = singleFitScale() * State.frameZoom
+        State.curTimes = f
+        const w = natW * f
+        const h = natH * f
 
-        // 位置（中心 + 平移）：原图模式把 normalCenter 指向的图片内容点对准视口中心，
-        // 其余模式固定视口居中（见 singleCenter）
+        // 位置（中心 + 平移）：相框模式放大后和原图模式都把锚点指向的图片内容点
+        // 对准视口中心 + 平移；相框模式未放大时锚点为 null，固定视口居中（见 singleCenter）
         const cpos = singleCenter(w, h)
         // 单图模式不使用 90% 限幅，否则原图模式放大到超过窗口 90% 后无法继续变大
         imgSingle.style.maxWidth = 'none'
@@ -259,14 +258,17 @@
         focusBorders.classList.remove('hidden')
     }
 
-    // #img-single 的显示中心：原图模式把 normalCenter 指向的内容点对准视口中心，
-    // 并叠加拖拽/方向键平移 panX/panY；其余模式固定视口居中。
+    // #img-single 的显示中心：相框模式（放大后）和原图模式都把锚点指向的内容点
+    // 对准视口中心 + 平移 panX/panY；相框模式未放大时锚点为 null，固定视口居中。
     // 旋转会改变内容点相对元素中心的屏幕偏移，按 90° 步进正向换算
     // （CSS rotate 正角为顺时针、屏幕 y 向下：(lx,ly) -> (-ly,lx)）。
     // drawSingle 与 applyPan 共用，保证渲染与拖拽平移用同一套定位
     function singleCenter(w, h) {
-        if (State.mode !== 'NORMAL') return { x: viewW() / 2, y: viewH() / 2 }
-        const c = State.normalCenter || { nu: 0.5, nv: 0.5 }
+        if (State.mode !== 'NORMAL' && State.mode !== 'NOT_OVERFLOW') {
+            return { x: viewW() / 2, y: viewH() / 2 }
+        }
+        const anchor = State.mode === 'NORMAL' ? State.normalCenter : State.frameCenter
+        const c = anchor || { nu: 0.5, nv: 0.5 }
         const lx = (c.nu - 0.5) * w
         const ly = (c.nv - 0.5) * h
         const ang = fmtAngle(State.curAngle)
@@ -321,6 +323,7 @@
         natW = 0
         natH = 0
         State.hasImage = false
+        syncPanCursor()
     }
 
     function hasAnyImage() { return State.files.length > 0 }
@@ -333,6 +336,7 @@
     const cartoonEls = []   // 复用的 <img> 元素池（按需增长，通常 4 个）
     let cartoonSlots = []   // 当前槽位对应的元素，顺序与显示序列一致
     const CARTOON_GAP = 5   // 图片之间的间距（对应原版 poorM）
+    const CARTOON_DEFAULT_ZOOM = 0.8   // 漫画模式默认显示宽度（占窗口宽度的比例）
 
     function acquireCartoonEl(path, taken) {
         // 优先复用已在显示同一路径的元素，避免重设 src 造成闪烁
@@ -390,7 +394,11 @@
     }
 
     function layoutCartoon() {
-        const availW = viewW() - 160   // 宽度预留边距（对应原版 poorX=80 两侧）
+        const zoom = cartoonZoom()
+        // 缩放控制「显示区域宽度」：始终以窗口宽度为基准，最大铺满窗口，
+        // 图片按比例整幅宽度显示，不会被左右裁掉。
+        const availW = Math.max(1, viewW() * zoom)
+        const left = (viewW() - availW) / 2
         let y = 0                      // 静态连排位置；滚动偏移交给舞台 transform，不反复改布局
         for (let k = 0; k < cartoonSlots.length; k++) {
             const im = cartoonSlots[k]
@@ -401,12 +409,19 @@
             im.style.display = 'block'
             im.style.width = availW + 'px'
             im.style.height = dispH + 'px'
-            im.style.left = ((viewW() - availW) / 2) + 'px'
+            im.style.left = left + 'px'
             im.style.top = y + 'px'
             if (k === 0) curPicHeight = dispH
             y += dispH + CARTOON_GAP
         }
         applyCartoonScroll()
+    }
+
+    // 漫画模式缩放倍数：沿用 State.curTimes（状态栏 / 标题栏显示的倍率），
+    // 1 = 图片宽度铺满窗口；0.8 为默认宽度；不允许超过 1，保证图片始终完整显示。
+    function cartoonZoom() {
+        const z = Number(State.curTimes)
+        return Number.isFinite(z) && z > 0 ? Math.max(0.1, Math.min(1, z)) : CARTOON_DEFAULT_ZOOM
     }
 
     // 滚动只平移整个舞台（合成器动画），不触发布局，保证顺滑
@@ -421,7 +436,7 @@
         if (!el) return 0
         const w = el.naturalWidth, h = el.naturalHeight
         if (!w || !h) return 0
-        return h * (viewW() - 160) / w
+        return h * Math.max(1, viewW() * cartoonZoom()) / w
     }
 
     function cartoonHeightByPath(path) {
@@ -677,6 +692,7 @@
             syncGif()
             updateStatus()
             syncChooseRestoreBtn()
+            syncPanCursor()
             return
         }
         imgSingle.style.display = State.mode === 'NOT_OVERFLOW' || State.mode === 'NORMAL' ? 'block' : 'none'
@@ -696,6 +712,7 @@
         updateStatus()
         updateTitle()
         syncChooseRestoreBtn()
+        syncPanCursor()
     }
 
     // 与占位显示一致：都按视口贴合显示默认索引图
@@ -720,9 +737,11 @@
         // 打开新文件夹时清空翻页队列，避免残留请求作用到新序列
         navBusy = false
         pendingNav = 0
-        State.curTimes = 1.0
+        State.curTimes = State.mode === 'CARTOON' ? CARTOON_DEFAULT_ZOOM : 1.0
         State.overHeight = 0
         State.normalCenter = null
+        State.frameZoom = 1.0
+        State.frameCenter = null
         panX = 0; panY = 0
         cartoonSyncScroll()
         State.chooseLarge = null
@@ -780,6 +799,9 @@
         if (State.mode !== 'NORMAL') {
             panX = 0; panY = 0
             State.normalCenter = null
+            // 相框模式每张图都从「适应窗口」开始，不继承上一张的放大与拖动
+            State.frameZoom = 1.0
+            State.frameCenter = null
         }
         return loadImage(imgSingle, srcUrl(f)).then(async () => {
             natW = imgSingle.naturalWidth
@@ -830,6 +852,7 @@
         }
         State.hasImage = false
         zoom_dummy = true
+        syncPanCursor()
     }
 
     // 供状态刷新
@@ -956,16 +979,84 @@
     function cartoonPre() { requestNav(-1) }
 
     // ============ 放大/缩小/旋转/还原 ============
-    function enlarge() {
-        if (State.mode === 'CHOOSE' || State.mode === 'CARTOON') return
-        State.curTimes *= 1.1
-        if (State.mode === 'NORMAL') State.hasImage && render()
-        else State.curTimes = Math.min(State.curTimes, 20)
-        render()
+    // 以指针为中心缩放：放大 / 缩小各一格滚轮约 10%。
+    // px/py 为客户端坐标；工具栏按钮没有指针位置时传 undefined，按视口中心处理。
+    // 相框模式：frameZoom 是相对适屏的倍数，放大后把指针下的内容点设为锚点，
+    // 并让该点停在指针处；缩回适屏以内时恢复居中（相框模式应完整显示整幅图）。
+    // 原图模式：curTimes 仍是绝对倍率，同样保持指针下的内容点不动。
+    function enlarge(px, py) { zoomAt(1.1, px, py) }
+    function narrow(px, py) { zoomAt(1 / 1.1, px, py) }
+
+    // 漫画模式缩放：控制显示区域宽度（图片始终完整显示），
+    // 纵向按指针处的内容位置补偿滚动偏移，缩放时画面不会向上/向下跳。
+    function cartoonZoomAt(factor, px, py) {
+        if (!State.hasImage || State.mode !== 'CARTOON') return
+        const z0 = cartoonZoom()
+        const z = Math.max(0.1, Math.min(1, z0 * factor))
+        if (Math.abs(z - z0) < 1e-6) return
+        const vr = VIEWPORT.getBoundingClientRect()
+        const oldH = curPicHeight
+        // 纵向锚点：指针落在当前图上的位置（没有指针时用视口中心）
+        const anchorY = Number.isFinite(py) ? py - vr.top : viewH() / 2
+        const v = oldH > 0 ? Math.max(0, Math.min(1, (anchorY - State.overHeight) / oldH)) : 0
+        State.curTimes = z
+        layoutCartoon()
+        // 保持指针处的内容点不动：图片变高/变矮后同步修正滚动偏移
+        const newH = curPicHeight
+        if (oldH > 0 && newH > 0) {
+            const next = State.overHeight + v * oldH - v * newH
+            State.overHeight = Math.max(-newH + 1, Math.min(-1, next))
+            applyCartoonScroll()
+        }
+        cartoonSyncScroll()
+        updateStatus()
+        updateTitle()
     }
-    function narrow() {
-        State.curTimes /= 1.1
-        State.curTimes = Math.max(State.curTimes, 0.05)
+
+    function zoomAt(factor, px, py) {
+        if (State.mode === 'CHOOSE') return
+        if (State.mode === 'CARTOON') { cartoonZoomAt(factor, px, py); return }
+        if (!State.hasImage || !natW || !natH) return
+        const vr = VIEWPORT.getBoundingClientRect()
+        if (!Number.isFinite(px) || !Number.isFinite(py)) {
+            px = vr.left + viewW() / 2
+            py = vr.top + viewH() / 2
+        }
+        // 缩放前指针下的图片内容点：缩放后把这个点固定在指针处
+        const n = imgNormFromClient(px, py)
+        const panToPointer = () => {
+            panX = (px - vr.left) - viewW() / 2
+            panY = (py - vr.top) - viewH() / 2
+        }
+
+        if (State.mode === 'NOT_OVERFLOW') {
+            // 实际倍率上限 20 倍：相框模式按适屏倍率换算成相对倍率
+            const fit = singleFitScale()
+            const maxZoom = Math.max(1, 20 / Math.max(fit, 0.0001))
+            const z = Math.min(maxZoom, Math.max(0.05, State.frameZoom * factor))
+            if (z === State.frameZoom) return
+            State.frameZoom = z
+            if (z <= 1 + 1e-6) {
+                // 整幅图能完整放下，恢复相框模式的居中展示
+                State.frameZoom = 1
+                State.frameCenter = null
+                panX = 0; panY = 0
+            } else if (n) {
+                State.frameCenter = n
+                panToPointer()
+            }
+            render()
+            return
+        }
+
+        // 原图模式保持原有的绝对倍率语义（最小 0.05，不额外限制上限）
+        const s = Math.max(0.05, State.curTimes * factor)
+        if (!(s > 0) || s === State.curTimes) return
+        State.curTimes = s
+        if (n) {
+            State.normalCenter = n
+            panToPointer()
+        }
         render()
     }
     // 内容编辑期间锁定画面朝向：所有编辑（框选 / 笔刷 / 导出）都按进入编辑时的角度处理，
@@ -982,9 +1073,11 @@
     }
     function initPara() {
         if (ContentEdit.isActive()) return
-        State.curTimes = State.mode === 'CARTOON' ? 0.8 : 1.0
+        State.curTimes = State.mode === 'CARTOON' ? CARTOON_DEFAULT_ZOOM : 1.0
         State.curAngle = 0
         State.normalCenter = null   // 还原视角：画面中心回到图片正中
+        State.frameZoom = 1.0       // 相框模式回到适应窗口
+        State.frameCenter = null
         panX = 0; panY = 0
         render()
     }
@@ -1055,6 +1148,8 @@
             if (!ex) { info('标记已失效！该图片不存在！'); return }
             State.curTimes = 1.0; State.curAngle = 0
             State.normalCenter = null
+            State.frameZoom = 1.0
+            State.frameCenter = null
             panX = 0; panY = 0
             // 需重新扫描
             API.Invoke({ type: 'scan-folder', path: p }).then(res => {
@@ -2684,7 +2779,7 @@
         })
     })
 
-    // 浏览模式切换菜单（点击状态栏模式信息弹出，复用右键菜单的模式项逻辑）
+    // 浏览模式切换菜单（右键状态栏筛选图标弹出，复用右键菜单的模式项逻辑）
     const modemenu = document.getElementById('modemenu')
     function showModeMenu(x, y) {
         hideCtxMenu()
@@ -2702,14 +2797,20 @@
     function hideModeMenu() { modemenu.classList.add('hidden') }
 
     // ============ 模式切换 ============
-    const MODE_NAMES = { NOT_OVERFLOW: '相框', NORMAL: '原图', CARTOON: '漫画', CHOOSE: '筛选' }
-    // 模式切换已移入右键菜单：在菜单项上打勾，并在状态栏显示当前模式
+    // 模式切换已移入右键菜单：在菜单项上打勾；状态栏最左侧的图标表示是否处于筛选模式
     function updateModeIndicator() {
         document.querySelectorAll('#ctxmenu .cm-item[data-mode], #modemenu .cm-item[data-mode]').forEach(it => {
             it.classList.toggle('mode-active', it.dataset.mode === State.mode)
         })
         const stMode = document.getElementById('st-mode')
-        if (stMode) stMode.textContent = (MODE_NAMES[State.mode] || State.mode) + '模式'
+        if (stMode) {
+            const inChoose = State.mode === 'CHOOSE'
+            stMode.classList.toggle('st-act-on', inChoose)
+            stMode.setAttribute('aria-pressed', inChoose ? 'true' : 'false')
+            stMode.title = inChoose
+                ? '筛选模式：再点一次返回相框模式（右键可切换其它浏览模式）'
+                : '筛选模式：并排对比两张图片（右键可切换其它浏览模式）'
+        }
     }
     // 菜单切模式：内容编辑里还有没保存的填充结果时先确认，确认后才真正切模式
     function requestSetMode(m, anchor) {
@@ -2726,8 +2827,17 @@
         resetChooseZoom()
         updateModeIndicator()
         switch (m) {
-            case 'NOT_OVERFLOW': State.curTimes = 1.0; focusBorders.classList.remove('hidden'); break
-            case 'CARTOON': State.curTimes = 1.0; break
+            case 'NOT_OVERFLOW':
+                // 相框模式每次进入都从「适应窗口」开始，并清掉原图模式留下的平移
+                State.curTimes = 1.0
+                State.frameZoom = 1.0
+                State.frameCenter = null
+                panX = 0; panY = 0
+                focusBorders.classList.remove('hidden')
+                break
+            case 'CARTOON':
+                State.curTimes = CARTOON_DEFAULT_ZOOM   // 进入漫画模式恢复默认显示宽度
+                break
             case 'NORMAL':
                 // 原图模式固定按 1 倍展示；画面中心锚在 anchor 指向的内容点
                 //（右键菜单进入时为右键点击处，快捷键/状态栏进入时为图片正中），并清掉残留平移
@@ -3037,10 +3147,15 @@
         if (act) { e.preventDefault(); act(); return }
         switch (State.mode) {
             case 'NOT_OVERFLOW':
-            case 'CHOOSE':
                 if (e.key === 'ArrowLeft') { toPre(); e.preventDefault() }
                 else if (e.key === 'ArrowRight') { toNext(); e.preventDefault() }
                 else if (e.key === 'Escape') API.CallSys({ type: 'fullscreen', on: false })
+                break
+            case 'CHOOSE':
+                if (e.key === 'ArrowLeft') { toPre(); e.preventDefault() }
+                else if (e.key === 'ArrowRight') { toNext(); e.preventDefault() }
+                // 筛选模式下 Esc 直接退出筛选，回到相框模式（全屏时再按一次 Esc 退出全屏）
+                else if (e.key === 'Escape') { e.preventDefault(); setMode('NOT_OVERFLOW') }
                 break
             case 'CARTOON':
                 if (e.key === 'ArrowLeft') { cartoonPre(); e.preventDefault() }
@@ -3087,8 +3202,12 @@
         const c = singleCenter(w, h)
         img.style.left = (c.x - w / 2) + 'px'
         img.style.top = (c.y - h / 2) + 'px'
+        // 相框模式放大后拖动时，焦点边框也要跟着图片走（原图模式下边框是隐藏的）
+        if (State.mode === 'NOT_OVERFLOW') {
+            showFocusBorder(c.x, c.y, w, h, fmtAngle(State.curAngle))
+        }
         gifSyncGeom()
-        // 原图模式下方向键平移同样要带动水印画布，否则水印会留在原位
+        // 单图平移同样要带动水印画布，否则水印会留在原位
         Watermark.sync()
         // 填充遮罩 / 结果预览同样跟随平移
         Inpaint.sync()
@@ -3108,15 +3227,15 @@
         if (Inpaint.isActive()) return
         // 液化接管滚轮用于缩放（覆盖层自己处理并 stopPropagation，这里兜底）
         if (Liquify.isActive()) return
-        if (State.mode === 'CARTOON') {
+        if (e.ctrlKey) {
+            // 以指针为中心缩放（相框 / 原图 / 漫画模式都支持）
+            if (e.deltaY < 0) enlarge(e.clientX, e.clientY)
+            else if (e.deltaY > 0) narrow(e.clientX, e.clientY)
+        } else if (State.mode === 'CARTOON') {
             // 只累积目标偏移，由动画帧缓动逼近并统一做越界翻页判定
             const delta = Math.abs(e.deltaY) * 100 / 60
             if (e.deltaY) cartoonScrollBy(e.deltaY < 0 ? delta : -delta)
             return
-        }
-        if (e.ctrlKey) {
-            if (e.deltaY < 0) enlarge()
-            else narrow()
         } else {
             const now = Date.now()
             if (now - lastWheelNav < WHEEL_NAV_INTERVAL) return
@@ -3126,7 +3245,16 @@
         }
     }, { passive: true })
 
-    // 拖拽平移（原图模式）
+    // 拖拽平移（原图模式；相框模式放大后也可拖动查看局部）
+    function canPanSingle() {
+        return !!State.hasImage && (State.mode === 'NORMAL' || (State.mode === 'NOT_OVERFLOW' && State.frameZoom > 1))
+    }
+    // 抓手光标：仅在单图可拖动平移时启用，拖动过程中换成抓紧的手
+    function syncPanCursor() {
+        const ready = canPanSingle()
+        VIEWPORT.classList.toggle('pan-ready', ready)
+        if (!ready) VIEWPORT.classList.remove('pan-active')
+    }
     // 标注期间不参与平移：按下即开始画标注，避免拖动画出线条的同时图片跟着跑
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
@@ -3134,8 +3262,9 @@
         if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive()) return
         // 操作条上的拖动（如不透明度滑块）不能带动图片平移
         if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar')) return
-        if (State.mode === 'NORMAL' && !ctxmenu.classList.contains('hidden') === false) {
+        if (e.button === 0 && canPanSingle() && ctxmenu.classList.contains('hidden')) {
             dragStart = { x: e.clientX, y: e.clientY }
+            VIEWPORT.classList.add('pan-active')
         }
     })
     document.addEventListener('mousemove', (e) => {
@@ -3143,14 +3272,14 @@
             applyPanDrag(e)
             return
         }
-        if (State.mode === 'NORMAL' && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive()) {
+        if (canPanSingle() && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
             applyPan()
         }
     })
-    document.addEventListener('mouseup', () => { dragStart = null; cartoonDragY = null })
+    document.addEventListener('mouseup', () => { dragStart = null; cartoonDragY = null; VIEWPORT.classList.remove('pan-active') })
 
     // 漫画模式上下拖动滚动（对应原 OnMouseMove 的 CARTOON 分支，位移放大 2 倍）
     let cartoonDragY = null
@@ -3255,7 +3384,7 @@
     API.CallSys({ type: 'fullscreen-check' })
 
     // ============ 事件绑定 ============
-    document.querySelectorAll('.tb-btn, .st-act').forEach(b => {
+    document.querySelectorAll('.tb-btn, .st-act[data-act]').forEach(b => {
         b.addEventListener('click', () => runAction(b.dataset.act))
         b.addEventListener('mousedown', (e) => e.preventDefault())
     })
@@ -3297,8 +3426,14 @@
             hideCtxMenu()
         })
     })
-    // 状态栏模式信息：点击弹出浏览模式切换菜单
+    // 状态栏最左侧图标：相框 / 筛选快速切换；完整模式列表仍可从右键菜单或右键该图标打开
     document.getElementById('st-mode').addEventListener('click', (e) => {
+        e.stopPropagation()
+        requestSetMode(State.mode === 'CHOOSE' ? 'NOT_OVERFLOW' : 'CHOOSE')
+    })
+    // 右键该图标：弹出浏览模式菜单（相框 / 原图 / 漫画 / 筛选）
+    document.getElementById('st-mode').addEventListener('contextmenu', (e) => {
+        e.preventDefault()
         e.stopPropagation()
         if (!modemenu.classList.contains('hidden')) { hideModeMenu(); return }
         showModeMenu(e.clientX, e.clientY)

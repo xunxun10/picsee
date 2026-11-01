@@ -24,7 +24,7 @@
         { id: 'reconstruct', name: '重建', key: 'KeyE', hint: '把笔刷内恢复到未变形（按模式）' },
         { id: 'freeze', name: '冻结', key: 'KeyF', hint: '把区域保护起来，之后的工具不影响它' },
         { id: 'thaw', name: '解冻', key: 'KeyD', hint: '解除冻结保护' },
-        { id: 'hand', name: '抓手', key: 'KeyH', hint: '按住拖动平移画面（空格 + 拖动 / 中键拖动同效）' },
+        { id: 'hand', name: '抓手', key: 'KeyH', hint: '按住拖动平移画面；再点一次 / 按 H / Esc 回到上一个工具' },
     ]
     const TOOL_IDS = TOOL_DEFS.map((t) => t.id)
     const GLYPH = {
@@ -76,6 +76,7 @@
     let viewKey = ''
 
     let tool = 'forward'
+    let lastBrushTool = 'forward'   // 进入抓手前的笔刷工具：再点一次抓手 / 按 H / Esc 取消时回到它
     let brushSize = F.CFG.BRUSH_DEF * 2   // 直径（图像像素）
     let pressure = 100
     let density = 50
@@ -474,7 +475,7 @@
             drawSelection(ctx)
             const hasSel = selRect && (selRect.x1 - selRect.x0) > 0.5 && (selRect.y1 - selRect.y0) > 0.5
             if (!hasSel) drawStageHint(ctx, tool === 'hand'
-                ? '抓手：拖动平移画面；按 W / S 等工具键回到涂抹与框选'
+                ? '抓手：拖动平移画面；再按 H / 点抓手 / 按 W 等工具键取消'
                 : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
         } else if (region) drawRegionBorder(ctx)
         // 人脸模式只调滑块、抓手只平移：都不显示笔刷圈，避免误以为还能涂抹
@@ -1621,14 +1622,21 @@
         if (!TOOL_IDS.includes(id)) return
         // 人脸模式下只能切到抓手（平移看画面），其余工具仍然锁住
         if (faceMode() && id !== 'hand') return
+        // 抓手是临时模式：再点一次抓手 / 再按 H 就回到进入抓手前的笔刷工具
+        const togglingOff = id === 'hand' && tool === 'hand'
+        let next = id
+        if (id === 'hand') {
+            if (togglingOff) next = lastBrushTool
+            else if (tool !== 'hand') lastBrushTool = tool
+        }
         // 落笔中途切换工具（含用键盘切到抓手）：先把当前笔迹收尾，避免用新工具继续同一笔
         if (stroke) endStroke()
-        tool = id
+        tool = next
         saveCfg()
         updateToolUi()
         syncCursor()
         drawOverlay()
-        const d = TOOL_DEFS.find((t) => t.id === id)
+        const d = TOOL_DEFS.find((t) => t.id === next)
         if (d) setStatus(d.name + '：' + d.hint)
     }
 
@@ -2168,6 +2176,13 @@
                 confirmSelection()
                 return
             }
+        }
+        if (e.key === 'Escape' && tool === 'hand') {
+            // 抓手是临时模式：Esc 先退出抓手（回到上一个笔刷工具），再按一次才退出液化
+            e.preventDefault()
+            e.stopPropagation()
+            setTool('hand')
+            return
         }
         if (e.key === '\\') {
             e.preventDefault()

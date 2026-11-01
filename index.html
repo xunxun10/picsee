@@ -117,6 +117,12 @@
         <path d="M15.5 3.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" />
         <path d="M19.5 12.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z" />
       </symbol>
+      <!-- 筛选模式：两张图并排对比，右边一张打勾，16px 下也能和相邻的水印 / 填充图标区分 -->
+      <symbol id="ico-choose" viewBox="0 0 24 24">
+        <rect x="2.5" y="4.5" width="8.2" height="15" rx="1.2" />
+        <rect x="13.3" y="4.5" width="8.2" height="15" rx="1.2" />
+        <path d="M15.6 12.1l1.8 1.8 2.9-3.5" />
+      </symbol>
       <!-- 液化：左侧图标列入口 + 9 个手动工具 -->
       <symbol id="ico-liquify" viewBox="0 0 24 24">
         <path d="M12 3.5c3.1 3.7 5.5 6.7 5.5 10a5.5 5.5 0 0 1-11 0c0-3.3 2.4-6.3 5.5-10z" />
@@ -333,7 +339,7 @@
       <button class="btn" id="liquify-discard" title="丢弃本轮：恢复到本次框选之前的状态（之前轮次的调整保留）" aria-label="丢弃本轮" disabled><svg class="ico"><use href="#ico-restart" /></svg></button>
       <span class="liquify-sep" aria-hidden="true"></span>
       <button class="btn" id="liquify-region" title="框选要液化的区域（拖框松手即开始）；「重新框选」可随时换一块" aria-label="重新框选"><svg class="ico"><use href="#ico-liq-region" /></svg></button>
-      <button class="btn liquify-tool" data-tool="hand" title="抓手（H）：选中后按住左键拖动平移画面；空格 + 拖动 / 中键拖动同效" aria-label="抓手"><svg class="ico"><use href="#ico-liq-hand" /></svg></button>
+      <button class="btn liquify-tool" data-tool="hand" title="抓手（H）：选中后按住左键拖动平移画面；再点一次 / 再按 H / 按 Esc 回到上一个工具；空格 + 拖动 / 中键拖动同效" aria-label="抓手"><svg class="ico"><use href="#ico-liq-hand" /></svg></button>
       <button class="btn" id="liquify-fit" aria-pressed="false" title="缩小到整张图，检查整体效果（0）" aria-label="全图" disabled><svg class="ico"><use href="#ico-liq-fit" /></svg></button>
       <button class="btn" id="liquify-compare" title="按住查看液化前的原图（也可以按住 \ 键），松开回到当前效果" aria-label="对比原图"><svg class="ico"><use href="#ico-view" /></svg></button>
       <span id="liquify-status" title="当前工具说明">推：沿拖动方向推动像素</span>
@@ -403,7 +409,8 @@
 
   <!-- 状态栏 -->
   <div id="statusbar">
-    <span id="st-mode" class="st-item">相框模式</span>
+    <!-- 最左侧：进入 / 返回筛选模式的图标按钮（右键弹出完整浏览模式菜单） -->
+    <span id="st-mode" class="st-act st-act-first" role="button" aria-pressed="false" title="筛选模式：并排对比两张图片（右键可切换其它浏览模式）"><svg class="ico"><use href="#ico-choose" /></svg></span>
     <span class="st-act st-act-first" data-act="watermark" role="button" title="添加水印：在图片上添加日期或文字水印"><svg class="ico"><use href="#ico-watermark" /></svg></span>
     <span class="st-act" data-act="inpaint" role="button" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全"><svg class="ico"><use href="#ico-fill" /></svg></span>
     <span id="st-info" class="st-item stretch"></span>
@@ -421,9 +428,9 @@
     <div class="cm-item cm-parent">浏览模式<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
         <div class="cm-item" data-mode="NOT_OVERFLOW">相框模式</div>
-        <div class="cm-item" data-mode="NORMAL">原图模式</div>
         <div class="cm-item" data-mode="CARTOON">漫画模式</div>
         <div class="cm-item" data-mode="CHOOSE">筛选模式</div>
+        <div class="cm-item" data-mode="NORMAL">原图模式</div>
       </div>
     </div>
     <div class="cm-sep"></div>
@@ -458,11 +465,7 @@
     <div class="cm-sep"></div>
     <div class="cm-item" data-cmd="screenshot">截屏</div>
     <div class="cm-item" data-cmd="fullscreen">全屏</div>
-    <div class="cm-item cm-parent">显示<span class="cm-arrow">&gt;</span>
-      <div class="cm-sub">
-        <div class="cm-item" data-cmd="gifswitch">GIF播放/暂停</div>
-      </div>
-    </div>
+    <div class="cm-item" data-cmd="gifswitch">GIF播放/暂停</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">数据<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -482,12 +485,12 @@
     </div>
   </div>
 
-  <!-- 浏览模式切换菜单（点击状态栏模式信息弹出，与右键菜单共用 data-mode 逻辑） -->
+  <!-- 浏览模式切换菜单（右键状态栏筛选图标弹出，与右键菜单共用 data-mode 逻辑） -->
   <div id="modemenu" class="hidden">
     <div class="cm-item" data-mode="NOT_OVERFLOW">相框模式</div>
-    <div class="cm-item" data-mode="NORMAL">原图模式</div>
     <div class="cm-item" data-mode="CARTOON">漫画模式</div>
     <div class="cm-item" data-mode="CHOOSE">筛选模式</div>
+    <div class="cm-item" data-mode="NORMAL">原图模式</div>
   </div>
 
   <!-- 压缩对话框 -->
@@ -954,10 +957,10 @@
       <div class="modal-body help-body">
         <div class="help-sec">
           <div class="help-sec-title">浏览与查看</div>
-          <p><b>浏览模式</b>：右键「浏览模式」或点状态栏左侧切换：相框（等比完整显示）、原图（可拖动 / 缩放）、漫画（多图纵向连排）、筛选（并排对比两张）</p>
-          <p><b>筛选模式</b>：单击放大 2 倍（之后每次再翻倍）并以点击处居中，拖动平移，双击单张放大、再次双击还原；点右上角「删除」（或 <kbd>Ctrl</kbd>+点击图片）移除，点「还原大小」复位</p>
+          <p><b>浏览模式</b>：右键「浏览模式」切换，或点状态栏最左侧的筛选图标在相框 / 筛选之间快速切换（右键该图标也能弹出全部模式）：相框（等比完整显示，可缩放、放大后拖动平移）、原图（可拖动 / 缩放）、漫画（多图纵向连排，缩放控制显示宽度）、筛选（并排对比两张）</p>
+          <p><b>筛选模式</b>：单击放大 2 倍（之后每次再翻倍）并以点击处居中，拖动平移，双击单张放大、再次双击还原；点右上角「删除」（或 <kbd>Ctrl</kbd>+点击图片）移除，点「还原大小」复位；按 <kbd>Esc</kbd> 退出筛选模式，回到相框模式</p>
           <p><b>翻页</b>：<kbd>←</kbd> / <kbd>→</kbd> 上一张、下一张；漫画模式下 <kbd>↑</kbd> / <kbd>↓</kbd> 或滚轮翻一整屏</p>
-          <p><b>缩放</b>：滚轮或工具栏放大 / 缩小，也可 <kbd>Ctrl</kbd>+滚轮；「还原」恢复角度与缩放</p>
+          <p><b>缩放</b>：<kbd>Ctrl</kbd>+滚轮（以指针为中心）或工具栏放大 / 缩小，相框模式放大后也可拖动平移；漫画模式缩放控制图片的显示宽度（最大铺满窗口，图片始终完整显示）；「还原」恢复角度与缩放</p>
           <p><b>底部工具栏</b>：鼠标移到窗口底部、且横向位于工具栏按钮上方时自动出现，移开隐藏；触发区域只覆盖按钮所在的一段，从底部左右两侧划过不会弹出。进入内容编辑（标注 / 水印 / 填充）或图标取景后不再自动弹出，避免遮挡画笔区域和误点翻页 / 删除，退出对应模式后恢复</p>
           <p><b>RAW 支持</b>：可预览 CR2/CRW/NEF/ARW/RW2/DNG/ORF/RAF 等格式，后台自动解码并缓存（首次需等待数秒），按 EXIF 自动摆正</p>
         </div>
@@ -979,7 +982,7 @@
         </div>
         <div class="help-sec">
           <div class="help-sec-title">内容编辑（标注 / 水印 / 填充）</div>
-          <p><b>进入</b>：右键「添加标注」「添加水印」「内容填充」「液化修复」，或点底部状态栏「相框模式」右侧的相框波纹 / 魔法棒图标（也可用窗口底部工具栏），都会进入同一个「内容编辑」模式，并切到对应的子模式；仅相框 / 原图模式可用</p>
+          <p><b>进入</b>：右键「添加标注」「添加水印」「内容填充」「液化修复」，或点底部状态栏左侧的相框波纹 / 魔法棒图标（也可用窗口底部工具栏），都会进入同一个「内容编辑」模式，并切到对应的子模式；仅相框 / 原图模式可用</p>
           <p><b>子模式切换</b>：左侧竖向图标列从上到下为标注、水印、填充，点图标即可互相切换。切换时会把当前子模式已经产生的效果合并到底图上（水印保持实时叠加），所以来回切换不会丢失编辑效果；切换后原效果成为底图的一部分，不能再单独撤销</p>
           <p><b>统一保存 / 退出</b>：左侧竖向图标列下方是统一的「保存」和「退出」，三个子模式共用；各子模式自己的按钮在窗口顶部居中显示。按 <kbd>Enter</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」），按 <kbd>Esc</kbd> 退出内容编辑</p>
           <p><b>保存</b>：按原图分辨率把「底图 + 当前效果 + 水印」合成为一张图，输出到原图目录的 <code>edited</code> 子文件夹；当前图片本身就在 <code>edited</code> 里时直接覆盖原文件。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG</p>
@@ -991,10 +994,10 @@
 
         <div class="help-sec">
           <div class="help-sec-title">图片处理</div>
-          <p><b>添加水印</b>：右键「添加水印」，或点「相框模式」右侧的相框波纹图标（也可用底部工具栏的「水印」）进入内容编辑的水印子模式，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义</p>
+          <p><b>添加水印</b>：右键「添加水印」，或点状态栏左侧的相框波纹图标（也可用底部工具栏的「水印」）进入内容编辑的水印子模式，按住水印文字才能拖动，位置可选下中 / 下左 / 下右 / 全屏重复 / 自定义</p>
           <p><b>水印操作条</b>：居中，可按住标题（或空白处）拖动到任意位置，双击标题 / 空白处回到居中，窗口不够宽时自动加宽；可调文字（<code>\n</code> 换行、每行居中）、日期、不透明度、粗细与颜色。水印在子模式切换时保持实时叠加，保存由左侧图标列下方的统一「保存」完成（输出到 <code>edited</code> 子文件夹），按 <kbd>Enter</kbd> 等同「保存」；按 <kbd>Esc</kbd> 退出内容编辑</p>
           <p><b>日期</b>：优先 EXIF，其次文件名，最后修改时间；文字中用 <code>{date}</code> 指定位置，没有占位符就不显示日期；勾选会补上 <code>{date}</code>，取消会移除，手动增删时复选框自动同步；推测日期在底部状态栏提示</p>
-          <p><b>内容填充</b>：右键「内容填充」，或点「相框模式」右侧的魔法棒图标（也可用底部工具栏的「填充」）进入内容编辑的填充子模式，仅相框 / 原图模式可用；用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全（本机算法已用固定调优参数，无需选质量档）。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积）；点左侧图标列下方的统一「保存」才按原图分辨率输出到源目录的 <code>edited</code> 子文件夹（当前图片本身就在 <code>edited</code> 里时，直接覆盖原文件，不再嵌套子目录）；从其他目录打开的图片原图不会被修改</p>
+          <p><b>内容填充</b>：右键「内容填充」，或点状态栏左侧的魔法棒图标（也可用底部工具栏的「填充」）进入内容编辑的填充子模式，仅相框 / 原图模式可用；用笔刷涂抹要移除的物体或水印，点「应用」后用周围纹理自动补全（本机算法已用固定调优参数，无需选质量档）。结果先以预览形式显示，可继续涂抹其他区域再次应用（结果会累积）；点左侧图标列下方的统一「保存」才按原图分辨率输出到源目录的 <code>edited</code> 子文件夹（当前图片本身就在 <code>edited</code> 里时，直接覆盖原文件，不再嵌套子目录）；从其他目录打开的图片原图不会被修改</p>
           <p><b>遮罩与笔刷</b>：遮罩会记住最近一次（同一张图再次进入时自动恢复，换一张图会覆盖）；已应用但没保存的结果，关闭窗口、按 <kbd>Esc</kbd>、切换浏览模式或翻页时会先确认。笔刷大小按屏幕像素计，<kbd>Ctrl</kbd>+滚轮可快速调整；操作条可按住标题（或空白处）拖动到任意位置（本次运行内有效，重开回到居中），双击回到居中</p>
           <p><b>移除 / 参考</b>：涂了参考区域后只从蓝色区域找纹理（红色区域始终是孔洞，不会被当作参考），不涂参考区域则自动从遮罩周围取样；普通填充下<b>按住 Alt 涂抹</b>也会按参考笔刷处理，每次都会先清掉之前的蓝色参考区域再换成新涂的范围（不必先切换到「参考」笔刷；擦除开关开启时不生效；多次应用下同样有效，Alt 参考笔迹不会触发自动应用）；应用后参考区域会保留，下一次应用仍从同一区域取样，不需要时开启「擦除」涂抹即可清理（擦除会同时擦掉参考和移除笔迹），或用「清除」全部清空</p>
           <p><b>颜色范围</b>：点吸管图标启用后在画面上点一下取色，之后只有相近颜色的像素会被涂上（移除 / 参考 / AI 模式都适用）；右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭</p>

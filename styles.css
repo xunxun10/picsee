@@ -25,6 +25,12 @@ html, body {
     background: #f4f5f7;
     overflow: hidden;
 }
+/* 单图可拖动平移时（原图模式 / 相框模式放大后）显示抓手；拖动中变成抓紧的手 */
+#viewport.pan-ready { cursor: grab; }
+#viewport.pan-ready.pan-active { cursor: grabbing; }
+/* 内容编辑期间画面不参与平移，保留各子模式自己的光标（标注十字、水印拖动等） */
+body.content-edit #viewport.pan-ready,
+body.content-edit #viewport.pan-ready.pan-active { cursor: default; }
 #stage-single, #stage-cartoon, #stage-choose {
     position: absolute;
     top: 0;
@@ -461,14 +467,10 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     margin-left: 6px;
 }
 
-/* 当前浏览模式（状态栏显示，点击可弹出切换菜单） */
-#st-mode {
-    color: #7a4b00;
-    font-weight: bold;
-    cursor: pointer;
-    user-select: none;
-}
-#st-mode:hover { background: #d5d5d5; }
+/* 状态栏最左侧的筛选模式按钮：进入筛选模式后保持橙色高亮，再点返回相框模式 */
+#st-mode { user-select: none; }
+#st-mode.st-act-on,
+#st-mode.st-act-on:hover { background: #e8a200; color: #fff; }
 
 /* 底部工具栏 */
 #toolbar {
@@ -550,7 +552,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
 /* st-info 无内容时隐藏，避免分隔线+内边距的空占位形成大片空白 */
 #st-info:empty { display: none; }
 
-/* 状态栏快捷入口：紧挨浏览模式，图标按钮，悬停显示文字说明 */
+/* 状态栏快捷入口：图标按钮，悬停显示文字说明 */
 .st-act {
     display: inline-block;
     width: 26px;
@@ -562,7 +564,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
 }
 .st-act:hover { background: #d5d5d5; color: #222; }
 .st-act:active { background: #e8a200; color: #fff; }
-/* 与「相框模式」之间加一条竖向分割线，和状态栏其它项保持一致 */
+/* 与左侧图标之间加一条竖向分割线，和状态栏其它项保持一致 */
 .st-act-first { border-left: 1px solid #cfcfcf; }
 .st-act .ico {
     display: inline-block;
