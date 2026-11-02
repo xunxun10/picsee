@@ -5401,6 +5401,28 @@
     // 是否有已应用但还没写入文件的结果（renderer / 主进程关闭窗口时用来确认）
     function hasUnsaved() { return !!(active && unsavedResults) }
 
+    // Ctrl+Z 撤销上一次填充 / 笔迹。数字参数框里的 Ctrl+Z 同样撤销动作；
+    // 文本输入框（AI 提示词）保留浏览器自己的文字撤销。
+    function isTextInput() {
+        const ae = document.activeElement
+        if (!ae) return false
+        if (ae.isContentEditable || ae.tagName === 'TEXTAREA') return true
+        if (ae.tagName !== 'INPUT') return false
+        const t = (ae.type || 'text').toLowerCase()
+        return t === 'text' || t === 'search' || t === 'url' ||
+            t === 'email' || t === 'password' || t === 'tel'
+    }
+
+    function onKeyDown(e) {
+        if (!active || !enabled) return
+        if (document.querySelector('.modal:not(.hidden)')) return
+        if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.code !== 'KeyZ') return
+        if (isTextInput()) return
+        e.preventDefault()
+        e.stopPropagation()
+        undo()
+    }
+
     // ===== 初始化 =====
     function init(h) {
         hook = h || {}
@@ -5959,6 +5981,7 @@
             }
         })
         // Alt 状态只用于提示和画笔圈颜色，不拦截按键：真正落笔时还会读 pointerdown 的 altKey
+        window.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('keydown', (e) => {
             if (!active || !enabled || e.key !== 'Alt') return
             if (document.querySelector('.modal:not(.hidden)')) return

@@ -1,14 +1,14 @@
 // 内容编辑模式（浏览器端，独立于 renderer.js）
 //
-// 把标注 / 添加水印 / 内容填充 / 液化四个子模式整合成一个「内容编辑」模式：
+// 把标注 / 添加水印 / 内容填充 / 液化 / 磨皮 / 调色整合成一个「内容编辑」模式：
 //   - 左侧竖向图标列切换子模式；切换时把当前子模式已经产生的效果「压平」到
 //     #edit-base-canvas 底图上，再启动下一个子模式，所以切换不会丢失编辑效果。
-//   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和三个子模式图标连成一列；
+//   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和各子模式图标连成一列；
 //     子模式自己的控件仍留在各自的操作条里。
 //   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前标注」，输出到原图目录的
 //     edited 子文件夹（当前图片本身就在 edited 里时直接覆盖原文件）；具体合成与
 //     写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
-//   - 右键菜单的三个独立菜单项保持不变，点击后进入内容编辑并切到对应子模式。
+//   - 右键菜单的入口保持不变，点击后进入内容编辑并切到对应子模式。
 //
 // 压平策略：
 //   - 标注：把标注按当前缩放 / 旋转反向映射到底图，然后清空标注。
@@ -16,7 +16,7 @@
 //     记录到「最近一次遮罩」，下次进入同一张图时会恢复）。
 //   - 水印：保持实时叠加（不压平），避免重新进入水印子模式时同一份水印被重复
 //     叠加；保存时再与底图一起合成。
-//   - 液化：把变形按原图分辨率渲染到底图（全分辨率重绘，异步），然后退出液化。
+//   - 液化 / 磨皮 / 调色：把当前效果按原图分辨率渲染到底图，然后退出子模块。
 //     这是压平里最慢的一步（12MP 约 0.3-1.5s），所以压平与子模式切换是 async。
 //
 // 子模块按需启动：第一次切到某个子模式时才调用它的 start()，压平后退出该子模块，
@@ -27,7 +27,7 @@
 //   ContentEdit.start(sub)         进入内容编辑并切到 sub（已在该模式时只切换子模式）
 //   ContentEdit.switchTo(sub)      切换子模式（会先把当前子模式的效果压平到底图）
 //   ContentEdit.isActive()         是否处于内容编辑模式
-//   ContentEdit.currentSub()       当前子模式：'draw' / 'watermark' / 'inpaint'
+//   ContentEdit.currentSub()       当前子模式：'draw' / 'watermark' / 'inpaint' / 'liquify' / 'retouch' / 'grade'
 //   ContentEdit.getBaseCanvas()    已提交效果的底图（原图分辨率）
 //   ContentEdit.sync()             图片几何变化后同步底图画布位置
 //   ContentEdit.editKey(e)         操作条内的 Enter / Ctrl+S / Esc 统一交给内容编辑处理
@@ -37,13 +37,14 @@
 (function (root) {
     'use strict'
 
-    const SUBS = ['draw', 'watermark', 'inpaint', 'liquify', 'retouch']
+    const SUBS = ['draw', 'watermark', 'inpaint', 'liquify', 'retouch', 'grade']
     const SUB_NAMES = {
         draw: '标注',
         watermark: '添加水印',
         inpaint: '内容填充',
         liquify: '液化',
         retouch: '磨皮',
+        grade: '调色',
     }
 
     let hook = null
@@ -51,7 +52,7 @@
     let starting = false
     let startToken = 0
     let sub = 'draw'
-    let started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
+    let started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false, grade: false }
     let saveBusy = false
     let exiting = false
     let switching = false
@@ -94,6 +95,7 @@
         // 液化的画布与视口等大，几何变化后要重算视图 / 重传源纹理
         if (started.liquify && root.Liquify && Liquify.isActive()) Liquify.sync()
         if (started.retouch && root.Retouch && Retouch.isActive()) Retouch.sync()
+        if (started.grade && root.Grade && Grade.isActive()) Grade.sync()
     }
 
     function clearBase() {
@@ -139,6 +141,14 @@
             }
             Retouch.exit(true)
             started.retouch = false
+        } else if (sub === 'grade' && started.grade && Grade.isActive()) {
+            if (Grade.hasEffect()) {
+                const ok = await Grade.paintResults(base.getContext('2d'))
+                if (!ok) info('调色结果应用失败，本次调整已丢弃')
+                else if (Grade.markCommitted) Grade.markCommitted()
+            }
+            Grade.exit(true)
+            started.grade = false
         }
         sync()
     }
@@ -150,6 +160,7 @@
         else if (name === 'inpaint') Inpaint.setEnabled(on)
         else if (name === 'liquify') Liquify.setEnabled(on)
         else if (name === 'retouch') Retouch.setEnabled(on)
+        else if (name === 'grade') Grade.setEnabled(on)
     }
     function showModuleBar(name, on) {
         if (name === 'draw') Draw.showBar(on)
@@ -157,6 +168,7 @@
         else if (name === 'inpaint') Inpaint.showBar(on)
         else if (name === 'liquify') Liquify.showBar(on)
         else if (name === 'retouch') Retouch.showBar(on)
+        else if (name === 'grade') Grade.showBar(on)
     }
     // 第一次进入某个子模式时启动它；之后切换只开关指针事件与操作条
     function ensureStarted(name) {
@@ -202,6 +214,20 @@
                 started.retouch = false
                 if (active && sub === 'retouch') {
                     info('磨皮不可用，已切换到标注')
+                    setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
+                }
+            }
+            return
+        }
+        if (name === 'grade') {
+            // 调色不依赖额外模块；以已压平的底图为源图，start 同步完成预热
+            const ok = Grade.start(base)
+            Grade.setEnabled(name === sub)
+            Grade.showBar(name === sub)
+            if (!ok) {
+                started.grade = false
+                if (active && sub === 'grade') {
+                    info('调色不可用，已切换到标注')
                     setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
                 }
             }
@@ -254,7 +280,7 @@
         starting = true
         exiting = false
         sub = next
-        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false, grade: false }
         const token = ++startToken
         document.body.classList.add('content-edit')
         if (rail) rail.classList.remove('hidden')
@@ -324,11 +350,13 @@
         if (started.inpaint && Inpaint.isActive()) Inpaint.exit(true)
         if (started.liquify && Liquify.isActive()) Liquify.exit(true)
         if (started.retouch && Retouch.isActive()) Retouch.exit(true)
+        if (started.grade && Grade.isActive()) Grade.exit(true)
         if (started.draw && Draw.isActive()) Draw.exit(true)
         if (started.watermark && Watermark.isActive()) Watermark.exit(true)
-        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false, grade: false }
         clearBase()
         if (Retouch.resetCommitted) Retouch.resetCommitted()
+        if (Grade.resetCommitted) Grade.resetCommitted()
         if (hook && hook.onExit) hook.onExit()
         if (!silent) {
             if (hook && hook.render) hook.render()
@@ -350,6 +378,9 @@
                 if (!ok) return false
             } else if (started.retouch && Retouch.isActive()) {
                 const ok = await Retouch.requestExit({ silent: true })
+                if (!ok) return false
+            } else if (started.grade && Grade.isActive()) {
+                const ok = await Grade.requestExit({ silent: true })
                 if (!ok) return false
             }
         } finally {

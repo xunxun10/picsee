@@ -38,7 +38,7 @@ uniform vec2  uSrcOrigin;      // 源纹理左上角（图像像素）
 uniform vec2  uSrcSize;        // 源纹理覆盖的图像像素尺寸
 uniform vec2  uImageSize;      // (W, H)
 uniform int   uQuality;        // 0=双线性（拖动中） 1=Catmull-Rom（松手/导出）
-uniform int   uIdentity;       // 1=直接采样原图（按住 \ 对比原图）
+uniform int   uIdentity;       // 1=直接采样原图（按住空格看原图）
 uniform int   uSuper;          // 1=压缩区超采样（导出）
 uniform int   uMode;           // 0=预览 1=瓦片导出
 uniform vec2  uViewCenter;     // 预览：图像中心在画布上的位置
@@ -371,14 +371,19 @@ void main() {
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.viewport(0, 0, vw, vh)
             const rect = opts && opts.rect
-            if (rect) {
-                const x = Math.max(0, Math.floor(rect.x))
-                const y = Math.max(0, Math.floor(rect.y))
-                const w = Math.min(vw - x, Math.ceil(rect.w + (rect.x - x)))
-                const h = Math.min(vh - y, Math.ceil(rect.h + (rect.y - y)))
-                if (w <= 0 || h <= 0) return true
+            let useScissor = false
+            let sx = 0, sy = 0, sw = 0, sh = 0
+            // 脏矩形换算后可能是 NaN（坐标异常）：这时退回整屏重绘，绝不静默跳过。
+            // 之前 NaN 会传进 gl.scissor，裁剪区域为空，拖动中整帧都不刷新。
+            if (rect && isFinite(rect.x) && isFinite(rect.y) && isFinite(rect.w) && isFinite(rect.h)) {
+                sx = Math.max(0, Math.floor(rect.x))
+                sy = Math.max(0, Math.floor(rect.y))
+                sw = Math.min(vw - sx, Math.ceil(rect.w + (rect.x - sx)))
+                sh = Math.min(vh - sy, Math.ceil(rect.h + (rect.y - sy)))
+                if (sw <= 0 || sh <= 0) return true
+                useScissor = true
                 gl.enable(gl.SCISSOR_TEST)
-                gl.scissor(x, vh - (y + h), w, h)
+                gl.scissor(sx, vh - (sy + sh), sw, sh)
             }
             gl.clearColor(0, 0, 0, 0)
             gl.clear(gl.COLOR_BUFFER_BIT)
@@ -391,7 +396,7 @@ void main() {
                 flipH: vh,
             })
             gl.drawArrays(gl.TRIANGLES, 0, 3)
-            if (rect) gl.disable(gl.SCISSOR_TEST)
+            if (useScissor) gl.disable(gl.SCISSOR_TEST)
             return true
         }
 

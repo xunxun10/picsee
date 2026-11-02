@@ -22,6 +22,8 @@
 //   Watermark.sync()        drawSingle 之后调用：同步画布几何并重绘
 //   Watermark.save()        保存水印图片（操作条「保存」与 Enter 共用）
 //   Watermark.exit()        退出水印模式
+//   取消水印：操作条「取消水印」或 Ctrl+Z 只隐藏叠加层并跳过保存，
+//   文字 / 位置 / 不透明度等参数保留；再按一次或改任一参数即可恢复。
 (function (root) {
     'use strict'
 
@@ -55,6 +57,9 @@
     let customY = 0.92
     let drag = null          // 拖动中：指针到水印中心的归一化偏移
     let hover = false        // 指针是否停在水印文字上（只有这时才显示抓手并允许拖动）
+    // 取消水印：只隐藏当前画面里的水印并跳过保存，文字 / 位置 / 参数都保留；
+    // 改任一参数、点「恢复水印」或再按一次 Ctrl+Z 就会重新显示。
+    let visible = true
 
     let canvas = null
     let bar = null
@@ -65,6 +70,7 @@
     let opacityEl = null
     let weightEl = null
     let colorEl = null
+    let cancelEl = null
 
     const el = (id) => document.getElementById(id)
     const info = (msg) => { if (hook && hook.info) hook.info(msg) }
@@ -356,7 +362,7 @@
         if (!active || !canvas) return
         const w = canvas.clientWidth
         const h = canvas.clientHeight
-        if (!w || !h) return
+        if (!w || !h) { updateCancel(); return }
         const dpr = window.devicePixelRatio || 1
         let bw = Math.max(1, Math.round(w * dpr))
         let bh = Math.max(1, Math.round(h * dpr))
@@ -371,9 +377,65 @@
         // 改过 width/height 会重置变换；按 CSS 像素坐标绘制（位图被缩小时同样按比例映射）
         ctx.setTransform(bw / w, 0, 0, bh / h, 0, 0)
         ctx.clearRect(0, 0, w, h)
+        if (!visible) {
+            updateCancel()
+            updateCursor()
+            return
+        }
         const o = watermarkOptions()
         paint(ctx, 0, 0, w, h, o)
+        updateCancel()
         updateCursor()
+    }
+
+    // 用户改了文字 / 日期 / 位置 / 透明度 / 粗细 / 颜色或拖动水印时，
+    // 说明又想显示水印了：先恢复可见再重绘。
+    function refresh() {
+        visible = true
+        draw()
+    }
+
+    // 取消水印按钮的文案与可用状态：没有文字时没有水印可取消；
+    // 隐藏后按钮变成「恢复水印」，再点一次或按 Ctrl+Z 恢复。
+    function updateCancel() {
+        if (!cancelEl) return
+        // 已取消时始终可以恢复（即使当前图片的日期还没解析出来）
+        if (!visible) {
+            cancelEl.disabled = false
+            cancelEl.textContent = '恢复水印'
+            cancelEl.title = '恢复水印：重新显示已取消的水印（Ctrl+Z）'
+            cancelEl.setAttribute('aria-label', '恢复水印')
+            return
+        }
+        const hasText = !!watermarkOptions().text
+        if (!hasText) {
+            cancelEl.disabled = true
+            cancelEl.textContent = '取消水印'
+            cancelEl.title = '当前没有水印文字'
+            cancelEl.setAttribute('aria-label', '取消水印')
+            return
+        }
+        cancelEl.disabled = false
+        cancelEl.textContent = '取消水印'
+        cancelEl.title = '取消水印：从当前画面移除水印并跳过保存，保留文字与参数（Ctrl+Z）'
+        cancelEl.setAttribute('aria-label', '取消水印')
+    }
+
+    // 取消 / 恢复水印：只切换叠加层的可见性，不修改配置。
+    function toggleVisible() {
+        if (!active) return
+        // 只有已经显示水印时才需要「取消」；隐藏状态下直接恢复
+        if (visible && !watermarkOptions().text) {
+            info('当前没有水印文字，无需取消')
+            return
+        }
+        visible = !visible
+        draw()
+        if (visible) {
+            info('已恢复水印')
+        } else {
+            info('已取消水印：保存时不再叠加，文字与参数已保留（再按 Ctrl+Z 可恢复）')
+        }
     }
 
     function updateCursor() {
@@ -459,7 +521,7 @@
             ly >= b.cy - b.h / 2 - pad && ly <= b.cy + b.h / 2 + pad
     }
     function onPointerDown(e) {
-        if (!active || !enabled || e.button !== 0) return
+        if (!active || !enabled || !visible || e.button !== 0) return
         const o = watermarkOptions()
         if (o.position === 'full') {
             info('全屏重复模式不能拖动，可先在「位置」里换成其它选项')
@@ -488,6 +550,10 @@
     }
     function onPointerMove(e) {
         if (!active || !enabled) return
+        if (!visible) {
+            if (hover) { hover = false; updateCursor() }
+            return
+        }
         if (!drag) {
             // 未拖动时只更新抓手状态：指针在水印上才显示 grab
             const o = watermarkOptions()
@@ -551,6 +617,7 @@
             else info('请输入水印文字（日期位置用 {date} 表示）')
             return
         }
+        if (!visible) { info('水印已取消，保存时不会叠加水印'); return }
         if (!hook.invoke || !hook.loadFull) return
         busy = true
         try {
@@ -604,6 +671,7 @@
         if (!f) { info('请先打开一张图片'); return }
         active = true
         enabled = true
+        visible = true
         file = f
         dateInfo = null
         drag = null
@@ -636,6 +704,7 @@
         if (!active) return
         active = false
         enabled = false
+        visible = true
         drag = null
         hover = false
         dateSeq++
@@ -652,6 +721,7 @@
     // 把当前水印按原图分辨率画到任意 2D 上下文（内容编辑保存时与底图合成）
     function paintOn(ctx) {
         if (!ctx || !ctx.canvas) return false
+        if (!visible) return false
         const o = watermarkOptions()
         if (!o.text) return false
         paint(ctx, 0, 0, ctx.canvas.width, ctx.canvas.height, o)
@@ -662,6 +732,27 @@
         else start()
     }
     function isActive() { return active }
+
+    // 文本输入框里的 Ctrl+Z 保留浏览器自己的文字撤销（与标注 / 填充一致）；
+    // 数字框、下拉框和画面上的 Ctrl+Z 用来取消 / 恢复水印。
+    function isTextInput() {
+        const ae = document.activeElement
+        if (!ae) return false
+        if (ae.isContentEditable || ae.tagName === 'TEXTAREA') return true
+        if (ae.tagName !== 'INPUT') return false
+        const t = (ae.type || 'text').toLowerCase()
+        return t === 'text' || t === 'search' || t === 'url' ||
+            t === 'email' || t === 'password' || t === 'tel'
+    }
+    function onKeyDown(e) {
+        if (!active || !enabled) return
+        if (document.querySelector('.modal:not(.hidden)')) return
+        if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.code !== 'KeyZ') return
+        if (isTextInput()) return
+        e.preventDefault()
+        e.stopPropagation()
+        toggleVisible()
+    }
 
     // ===== 初始化 =====
     function init(h) {
@@ -675,12 +766,13 @@
         opacityEl = el('wm-opacity')
         weightEl = el('wm-weight')
         colorEl = el('wm-color')
+        cancelEl = el('wm-cancel')
 
         loadCfg()
 
         textEl.addEventListener('input', () => {
             syncDateCheckbox()
-            draw()
+            refresh()
         })
         textEl.addEventListener('change', () => {
             syncDateCheckbox()
@@ -693,18 +785,23 @@
             else removeDateToken()
             saveCfg()
             updateDateNote()
-            draw()
+            refresh()
         })
         posEl.addEventListener('change', () => {
             saveCfg()
-            draw()
+            refresh()
         })
-        opacityEl.addEventListener('input', draw)
+        opacityEl.addEventListener('input', refresh)
         opacityEl.addEventListener('change', saveCfg)
-        weightEl.addEventListener('input', draw)
+        weightEl.addEventListener('input', refresh)
         weightEl.addEventListener('change', saveCfg)
-        colorEl.addEventListener('input', draw)
+        colorEl.addEventListener('input', refresh)
         colorEl.addEventListener('change', saveCfg)
+        if (cancelEl) {
+            cancelEl.addEventListener('click', toggleVisible)
+            // 避免点完按钮后焦点留在按钮上，Enter / 空格误触
+            cancelEl.addEventListener('mousedown', (e) => e.preventDefault())
+        }
         // 保存按钮已移到内容编辑统一操作条（render/edit.js）
 
         // 操作条里的输入不触发全局快捷键（翻页 / 删除等）；Esc / Enter 交给
@@ -725,6 +822,8 @@
         canvas.addEventListener('pointercancel', onPointerUp)
         canvas.addEventListener('pointerleave', onPointerLeave)
         canvas.addEventListener('lostpointercapture', () => onPointerUp(null))
+        window.addEventListener('keydown', onKeyDown, true)
+        updateCancel()
     }
 
     root.Watermark = { init, start, toggle, isActive, sync, save, exit, setEnabled, showBar, paintOn }

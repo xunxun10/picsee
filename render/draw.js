@@ -515,6 +515,28 @@
         redraw()
     }
 
+    // Ctrl+Z 撤销最后一笔。参数数字框里的 Ctrl+Z 也撤销标注；
+    // 文字输入框（draw-text）保留浏览器自己的文字撤销。
+    function isTextInput() {
+        const ae = document.activeElement
+        if (!ae) return false
+        if (ae.isContentEditable || ae.tagName === 'TEXTAREA') return true
+        if (ae.tagName !== 'INPUT') return false
+        const t = (ae.type || 'text').toLowerCase()
+        return t === 'text' || t === 'search' || t === 'url' ||
+            t === 'email' || t === 'password' || t === 'tel'
+    }
+
+    function onKeyDown(e) {
+        if (!active || !enabled) return
+        if (document.querySelector('.modal:not(.hidden)')) return
+        if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.code !== 'KeyZ') return
+        if (isTextInput()) return
+        e.preventDefault()
+        e.stopPropagation()
+        undo()
+    }
+
     function isActive() { return active }
     // 是否有标注内容（截屏标注窗口关闭前据此判断是否需要保存并更新剪贴板）
     function hasStrokes() { return strokes.length > 0 }
@@ -565,6 +587,7 @@
         segmentEl.addEventListener('click', () => chooseTool('segment'))
         arrowEl.addEventListener('click', () => chooseTool('arrow'))
         document.addEventListener('pointerdown', onDocPointerDown)
+        window.addEventListener('keydown', onKeyDown, true)
 
         updateTools()
         updateUndo()

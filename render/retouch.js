@@ -1,12 +1,13 @@
 // 人像磨皮（双曲线磨皮的自动化版本）
 //
-// 交互层：自动识别人脸 -> 生成皮肤蒙版 -> 实时预览 -> 只修例外（补涂 / 恢复）。
+// 交互层：自动识别人脸 -> 生成皮肤蒙版 -> 实时预览 -> 只修例外（补涂 / 恢复 / 去斑）。
+// 阴影 / 高光不满意时用「提亮 / 压暗」笔刷重塑，明暗单独成层，不依赖皮肤蒙版。
 // 渲染层见 render/retouch-gl.js，蒙版生成见 render/skin-mask.js。
 //
 // 默认只暴露两个滑块：
 //   磨皮 = 压掉「斑块层」的强度（相当于 PS 的双曲线提亮 / 压暗）
 //   质感 = 毛孔层保留多少（避免磨成塑料）
-// 「更多」里才是匀肤、去油光、笔刷大小。
+// 「更多」里才是匀肤、去油光、明暗力度、笔刷大小。
 //
 // 坐标约定：笔刷大小、笔迹、视图全部按原图像素；预览半径再乘当前缩放，
 // 所以同一笔在不同缩放下结果一致，导出也走同一套算法。
@@ -14,7 +15,9 @@
     'use strict'
 
     const CFG_KEY = 'picsee.retouch-cfg'
-    const DEFAULTS = { strength: 35, texture: 65, chroma: 25, oil: 0, blobScale: 1 }
+    // 2：提亮 / 压暗默认力度从 50 调到 35；旧配置里的 50 不再沿用（其余参数保留）
+    const CFG_VER = 2
+    const DEFAULTS = { strength: 35, texture: 65, chroma: 25, oil: 0, tone: 35, blobScale: 1 }
     // 斑块尺度三档 -> 相对 R_LARGE(5% 脸宽) 的倍率：小 = 只压细碎不均，大 = 连大片淡色沉也匀
     const BLOB_FACTORS = [0.6, 1, 1.6]
     const PRESETS = {
@@ -24,6 +27,8 @@
     }
     const BRUSH_MIN = 20
     const BRUSH_MAX = 1200
+    const TONE_MAX_EDGE = 2048   // 提亮 / 压暗笔迹纹理长边上限（只是一层平滑的明暗场，不需要原图分辨率）
+    const TONE_NEUTRAL = 128     // 128 = 不变，<128 = 压暗，>128 = 提亮
 
     let hook = null
     let active = false
@@ -39,8 +44,9 @@
     let cmpBtn = null, splitBtn = null, maskBtn = null
     let addBtn = null, protectBtn = null, healBtn = null, scanBtn = null
     let healSizeEl = null, blobEl = null
-    let strengthEl = null, textureEl = null, chromaEl = null, oilEl = null
-    let strengthVal = null, textureVal = null, chromaVal = null, oilVal = null
+    let strengthEl = null, textureEl = null, chromaEl = null, oilEl = null, toneEl = null
+    let strengthVal = null, textureVal = null, chromaVal = null, oilVal = null, toneVal = null
+    let lightenBtn = null, darkenBtn = null
     let sizeEl = null, moreBtn = null, moreRow = null, detectStateEl = null
     let redetectBtn = null
     let presetBtns = []
@@ -62,6 +68,13 @@
     let faceHintUntil = 0
     let faceHintTimer = 0
     let detecting = false
+
+    // 自动识别不到人脸时进入框选重试：拖出矩形后只在这块范围内重新识别。
+    const PICK_MIN = 64          // 框选短边下限（原图像素），与 FaceLiquify 的区域下限一致
+    let facePick = false         // 等待 / 正在框选人脸区域
+    let pickDragging = false
+    let pickStart = null
+    let pickRect = null          // 图像像素坐标 { x0, y0, x1, y1 }
 
     let maskData = null
     let maskW = 0, maskH = 0
@@ -85,8 +98,10 @@
     let brushMode = 'add'
     let brushSize = 200
     let healSize = 36
-    let altDown = false
+    let shiftDown = false   // 反向修饰键统一用 Shift（与液化一致），不再占用 Alt
+    let altDown = false     // 按住 Alt：临时抓手，左键拖动平移画面
     let spaceDown = false
+    let cmpBtnDown = false
     let cursor = null
     let stroke = null
     let lastPoint = null
@@ -103,6 +118,14 @@
     let healFlashTimer = 0
     let spotScan = false
     let spotMarks = []
+
+    // 提亮 / 压暗：一层独立的明暗笔迹，不依赖皮肤蒙版。
+    // 渲染时按线性光亮度做幂次塑形（RGB 同比缩放），只改明暗、不改颜色。
+    let toneData = null
+    let toneW = 0, toneH = 0
+    let toneHasAny = false
+    let toneDirty = null
+    let toneStrokes = []
 
     let viewC = { centerX: 0, centerY: 0, scale: 0 }
     let view = null
@@ -121,6 +144,11 @@
     const el = (id) => document.getElementById(id)
     const imgEl = () => document.getElementById('img-single')
     const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v))
+    function smooth01(a, b, x) {
+        if (!(b > a)) return x >= b ? 1 : 0
+        let t = clamp((x - a) / (b - a), 0, 1)
+        return t * t * (3 - 2 * t)
+    }
 
     // ===== 参数记忆 =====
     function loadCfg() {
@@ -133,6 +161,11 @@
                 const v = Number(o[k])
                 if (isFinite(v)) params[k] = clamp(v, 0, 100)
             }
+            // 旧版本的 tone 可能是 50：只有新版本写过的配置才沿用
+            if (o.ver === CFG_VER) {
+                const v = Number(o.tone)
+                if (isFinite(v)) params.tone = clamp(v, 0, 100)
+            }
             if (o.healSize >= 8 && o.healSize <= 400) healSize = Math.round(o.healSize)
             const b = Number(o.blobScale)
             if (b === 0 || b === 1 || b === 2) params.blobScale = b
@@ -142,6 +175,7 @@
     function saveCfg() {
         try {
             localStorage.setItem(CFG_KEY, JSON.stringify({
+                ver: CFG_VER,
                 brushSize: Math.round(brushSize),
                 healSize: Math.round(healSize),
                 blobScale: params.blobScale,
@@ -149,6 +183,7 @@
                 texture: Math.round(params.texture),
                 chroma: Math.round(params.chroma),
                 oil: Math.round(params.oil),
+                tone: Math.round(params.tone),
             }))
         } catch (e) { /* 忽略 */ }
     }
@@ -264,6 +299,14 @@
         return imageFromScreen(clientX - o.x, clientY - o.y)
     }
 
+    // 框选用：拖到画布外也夹到图片边缘，方便贴着边拖
+    function imagePointClamped(clientX, clientY) {
+        if (!(viewC.scale > 0)) return null
+        const o = overlayOffset()
+        const p = screenToImage(clientX - o.x, clientY - o.y)
+        return { x: clamp(p.x, 0, W), y: clamp(p.y, 0, H) }
+    }
+
     function clampViewCenter() {
         if (!canvas || !(viewC.scale > 0)) return
         const cw = canvas.width, ch = canvas.height
@@ -281,6 +324,16 @@
         clampViewCenter()
         needRender = true
         scheduleFrame()
+    }
+
+    // 画布光标：抓手 / 临时抓手（Alt / 空格）/ 分屏 / 框选互相切换时统一在这里决定
+    function syncCursor() {
+        if (!overlay) return
+        if (!active || !enabled) { overlay.style.cursor = ''; return }
+        if (panning) { overlay.style.cursor = 'grabbing'; return }
+        if (altDown || spaceDown) { overlay.style.cursor = 'grab'; return }
+        if (split) { overlay.style.cursor = 'default'; return }
+        overlay.style.cursor = 'crosshair'
     }
 
     function wholeFitScale() {
@@ -347,6 +400,100 @@
         }
     }
 
+    // ===== 提亮 / 压暗（重塑阴影） =====
+    function anyTone(data) {
+        if (!data) return false
+        for (let i = 0; i < data.length; i++) {
+            const d = data[i] - TONE_NEUTRAL
+            if (d > 2 || d < -2) return true
+        }
+        return false
+    }
+
+    // 单次笔刷点：在明暗图上叠加一个带符号的柔和圆，重复涂抹会累积。
+    // 纹理单位是 0-255，128 为中性，所以这里只改明暗，不直接写颜色。
+    function toneDab(data, w, h, stroke, px, py, sx, sy) {
+        if (!data || !w || !h || !stroke) return null
+        const r = Math.max(1, (stroke.size * (sx + sy) / 2) / 2)
+        const cx = px * sx, cy = py * sy
+        const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(w - 1, Math.ceil(cx + r))
+        const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(h - 1, Math.ceil(cy + r))
+        if (x0 > x1 || y0 > y1) return null
+        const dir = stroke.mode === 'lighten' ? 1 : -1
+        // 力度在落笔时固化到笔迹里，之后拖滑杆只影响新笔迹，
+        // 保证撤销 / 重做 / 导出重建出来的明暗和当时看到的完全一致
+        const flow = stroke.flow != null ? stroke.flow : 5
+        const step = r > 70 ? 2 : 1
+        const r2 = r * r
+        let dirty = null
+        for (let y = y0; y <= y1; y += step) {
+            for (let x = x0; x <= x1; x += step) {
+                const dx = x - cx, dy = y - cy
+                const d2 = dx * dx + dy * dy
+                if (d2 >= r2) continue
+                const q = Math.sqrt(d2) / r
+                const a = 1 - smooth01(0.30, 1, q)
+                if (a <= 0) continue
+                const idx = y * w + x
+                const v = clamp(Math.round(data[idx] + dir * a * flow), 0, 255)
+                if (v === data[idx]) continue
+                data[idx] = v
+                if (step > 1) {
+                    for (let oy = 0; oy < 2 && y + oy <= y1; oy++) {
+                        for (let ox = 0; ox < 2 && x + ox <= x1; ox++) {
+                            data[(y + oy) * w + (x + ox)] = v
+                        }
+                    }
+                }
+                if (!dirty) dirty = { x0: x, y0: y, x1: x + step, y1: y + step }
+                else {
+                    if (x < dirty.x0) dirty.x0 = x
+                    if (y < dirty.y0) dirty.y0 = y
+                    if (x + step > dirty.x1) dirty.x1 = x + step
+                    if (y + step > dirty.y1) dirty.y1 = y + step
+                }
+            }
+        }
+        return dirty
+    }
+
+    function rebuildTone() {
+        if (!W || !H) return
+        const size = root.SkinMask
+            ? root.SkinMask.maskSize(W, H, TONE_MAX_EDGE)
+            : { w: Math.min(W, TONE_MAX_EDGE), h: Math.min(H, TONE_MAX_EDGE) }
+        const w = Math.max(1, size.w), h = Math.max(1, size.h)
+        const data = new Uint8Array(w * h)
+        data.fill(TONE_NEUTRAL)
+        const sx = w / Math.max(1, W), sy = h / Math.max(1, H)
+        for (const s of toneStrokes) {
+            if (!s || !s.points) continue
+            for (const p of s.points) toneDab(data, w, h, s, p.x, p.y, sx, sy)
+        }
+        toneData = data
+        toneW = w
+        toneH = h
+        toneHasAny = toneStrokes.length ? anyTone(data) : false
+        toneDirty = null
+        if (gl) gl.uploadTone(data, w, h, null)
+        needRender = true
+        updateButtons()
+    }
+
+    function applyTonePoint(px, py) {
+        if (!stroke || !toneData) return
+        const sx = toneW / Math.max(1, W), sy = toneH / Math.max(1, H)
+        const r = toneDab(toneData, toneW, toneH, stroke, px, py, sx, sy)
+        if (!r) return
+        toneDirty = mergeRect(toneDirty, r)
+        toneHasAny = true
+        touched = true
+        saved = false
+        notifyUnsaved()
+        needRender = true
+        scheduleFrame()
+    }
+
     // ===== 渲染 =====
     function ensureRenderer() {
         if (glTried) return !!gl
@@ -372,6 +519,8 @@
             showMask: showMask,
             split: split,
             splitX: splitX,
+            // 看原图 / 分屏左半边用的未修补底图（去斑补丁之前的原图）
+            raw: baseSource || null,
         }
         const ok = gl.render(source, view, p)
         if (!ok && !glWarned) {
@@ -395,6 +544,11 @@
         if (maskDirty && gl && maskData) {
             gl.uploadMask(maskData, maskW, maskH, maskDirty)
             maskDirty = null
+            needRender = true
+        }
+        if (toneDirty && gl && toneData) {
+            gl.uploadTone(toneData, toneW, toneH, toneDirty)
+            toneDirty = null
             needRender = true
         }
         const v = computeView()
@@ -424,6 +578,52 @@
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)'
             ctx.lineWidth = 1
             ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, vh); ctx.stroke()
+            ctx.restore()
+        }
+
+        // 框选人脸区域：框外压暗 + 绿色虚线，松手后按这块范围重新识别
+        if (pickRect) {
+            const pts = [[pickRect.x0, pickRect.y0], [pickRect.x1, pickRect.y0],
+                [pickRect.x1, pickRect.y1], [pickRect.x0, pickRect.y1]]
+                .map((q) => imageToScreen(q[0], q[1]))
+            ctx.save()
+            ctx.beginPath()
+            ctx.rect(0, 0, vw, vh)
+            ctx.moveTo(pts[0][0], pts[0][1])
+            for (let i = 1; i < 4; i++) ctx.lineTo(pts[i][0], pts[i][1])
+            ctx.closePath()
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.35)'
+            ctx.fill('evenodd')
+            ctx.strokeStyle = 'rgba(120, 255, 160, 0.95)'
+            ctx.lineWidth = 2
+            ctx.setLineDash([6, 4])
+            ctx.beginPath()
+            ctx.moveTo(pts[0][0], pts[0][1])
+            for (let i = 1; i < 4; i++) ctx.lineTo(pts[i][0], pts[i][1])
+            ctx.closePath()
+            ctx.stroke()
+            ctx.restore()
+        }
+
+        // 等待框选时的画面提示：操作条可能离画布很远，这里再提醒一次
+        if (facePick && !pickDragging && !pickRect) {
+            const text = '在画面上拖出人脸区域，松手后按框选范围重新识别'
+            ctx.save()
+            ctx.font = '13px "Microsoft YaHei", system-ui, sans-serif'
+            const tw = ctx.measureText(text).width
+            const bx = Math.round((vw - tw) / 2) - 14
+            const by = 14
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.62)'
+            if (ctx.roundRect) {
+                ctx.beginPath()
+                ctx.roundRect(bx, by, tw + 28, 30, 6)
+                ctx.fill()
+            } else {
+                ctx.fillRect(bx, by, tw + 28, 30)
+            }
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+            ctx.textBaseline = 'middle'
+            ctx.fillText(text, bx + 14, by + 15)
             ctx.restore()
         }
 
@@ -486,17 +686,20 @@
             }
         }
 
-        // 笔刷圈（分屏对比时鼠标只用来拖分界线，不再显示补涂 / 恢复笔刷）
-        if (cursor && !comparing && !panning && !split) {
+        // 笔刷圈（分屏对比时鼠标只用来拖分界线，不再显示补涂 / 恢复笔刷；
+        // 框选人脸时同样不显示，避免以为在涂抹）
+        if (cursor && !comparing && !panning && !altDown && !spaceDown && !split && !facePick) {
             const radius = Math.max(2, (activeBrushSize() / 2) * viewC.scale)
-            const effectiveMode = brushMode === 'heal'
-                ? 'heal'
-                : (altDown ? (brushMode === 'add' ? 'protect' : 'add') : brushMode)
+            const effectiveMode = blendModeForStroke()
             const color = effectiveMode === 'protect'
                 ? 'rgba(255, 84, 84, 0.95)'
                 : (effectiveMode === 'heal'
                     ? 'rgba(120, 180, 255, 0.95)'
-                    : 'rgba(120, 255, 160, 0.95)')
+                    : (effectiveMode === 'lighten'
+                        ? 'rgba(255, 224, 120, 0.95)'
+                        : (effectiveMode === 'darken'
+                            ? 'rgba(140, 170, 255, 0.95)'
+                            : 'rgba(120, 255, 160, 0.95)')))
             ctx.save()
             ctx.beginPath()
             ctx.arc(cursor.x, cursor.y, radius, 0, Math.PI * 2)
@@ -534,15 +737,27 @@
         scheduleFrame()
     }
 
+    // 两个来源能触发「看原图」：空格、对比按钮。任何一个还按着就保持原图
+    function refreshCompare() {
+        setComparing(spaceDown || cmpBtnDown)
+    }
+
     // ===== 笔刷 =====
     function setBrushMode(mode) {
-        brushMode = mode === 'protect' ? 'protect' : (mode === 'heal' ? 'heal' : 'add')
+        // 点了补涂 / 恢复 / 去斑 / 提亮 / 压暗就说明要手动处理了，收起框选重试
+        if (facePick) cancelFacePick()
+        brushMode = (mode === 'protect' || mode === 'heal' ||
+            mode === 'lighten' || mode === 'darken') ? mode : 'add'
         if (brushMode === 'add') {
             setStatus('补涂：在皮肤上涂，只把颜色接近的像素加进磨皮范围')
         } else if (brushMode === 'protect') {
             setStatus('恢复：涂出不想磨的地方（头发、痣、衣领、背景），这块保持原样')
+        } else if (brushMode === 'lighten') {
+            setStatus('提亮：在阴影 / 暗部轻涂提亮（按住 Shift 反向压暗）')
+        } else if (brushMode === 'darken') {
+            setStatus('压暗：在需要加深的阴影轻涂（按住 Shift 反向提亮）')
         } else {
-            setStatus('修复：在斑点上点一下，自动圈范围并做内容填充；[ / ] 调范围')
+            setStatus('去斑：在斑点上点一下，自动圈范围并做内容填充；[ / ] 调范围')
         }
         updateButtons()
         scheduleFrame()
@@ -559,7 +774,7 @@
             healSize = next
             if (healSizeEl) healSizeEl.value = next
             saveCfg()
-            setStatus('修复范围 ' + next + ' px')
+            setStatus('去斑范围 ' + next + ' px')
             scheduleFrame()
             return
         }
@@ -573,12 +788,21 @@
     }
 
     function blendModeForStroke() {
-        if (!altDown) return brushMode
+        if (!shiftDown) return brushMode
+        // Shift 临时反向：提亮 <-> 压暗、补涂 <-> 恢复；去斑不受影响
+        if (brushMode === 'lighten') return 'darken'
+        if (brushMode === 'darken') return 'lighten'
+        if (brushMode === 'heal') return 'heal'
         return brushMode === 'add' ? 'protect' : 'add'
     }
 
     function applyStrokePoint(px, py) {
-        if (!stroke || !maskData || !maskSrc) return
+        if (!stroke) return
+        if (stroke.mode === 'lighten' || stroke.mode === 'darken') {
+            applyTonePoint(px, py)
+            return
+        }
+        if (!maskData || !maskSrc) return
         const sx = maskW / W, sy = maskH / H
         const r = root.SkinMask.applyDab(maskData, maskW, maskH, maskSrc, stroke, px, py, sx, sy)
         if (!r) return
@@ -625,6 +849,20 @@
         if (!p) return false
         const mode = blendModeForStroke()
         pushHistory()
+        if (mode === 'lighten' || mode === 'darken') {
+            stroke = {
+                mode: mode, size: brushSize, points: [],
+                flow: clamp(params.tone, 0, 100) / 100 * 10,
+            }
+            toneStrokes.push(stroke)
+            lastPoint = null
+            addStrokePoint(p.x, p.y)
+            touched = true
+            saved = false
+            notifyUnsaved()
+            updateButtons()
+            return true
+        }
         let ref = null
         if (mode === 'add' && maskSrc) {
             const sx = maskW / W, sy = maskH / H
@@ -984,12 +1222,12 @@
         if (!active || !enabled || healing) return
         healing = true
         const my = session
-        setStatus('正在修复…')
+        setStatus('正在去斑…')
         try {
             const op = await buildHealPatch(px, py)
             if (!active || session !== my) return
             if (!op) {
-                setStatus('这里没找到斑点：可以调大「修复」范围，或用「内容填充」')
+                setStatus('这里没找到斑点：可以调大「去斑」范围，或用「内容填充」')
                 return
             }
             pushHistory()
@@ -1003,7 +1241,7 @@
             scheduleFrame()
             setStatus(op.fallback
                 ? '内容填充插件不可用，已用简化方式修平这一处'
-                : '已修复一处（Ctrl+Z 可撤销）')
+                : '已去斑一处（Ctrl+Z 可撤销）')
         } catch (e) {
             setStatus('点修失败：' + ((e && e.message) || '未知错误'))
         } finally {
@@ -1082,8 +1320,8 @@
         if (spotScan) {
             const cnt = scanSpots()
             setStatus(cnt
-                ? ('标出 ' + cnt + ' 处斑点：用「修复」逐个点掉，或直接看磨皮效果')
-                : '没找到明显斑点（点不明显的可以用「修复」手动点）')
+                ? ('标出 ' + cnt + ' 处斑点：用「去斑」逐个点掉，或直接看磨皮效果')
+                : '没找到明显斑点（点不明显的可以用「去斑」手动点）')
         } else {
             spotMarks = []
             setStatus('已关闭斑点标记')
@@ -1097,6 +1335,7 @@
         return {
             params: Object.assign({}, params),
             strokes: strokes.slice(),
+            tones: toneStrokes.slice(),
             heals: healOps.slice(),
         }
     }
@@ -1112,6 +1351,7 @@
         if (!s) return
         params = Object.assign({}, DEFAULTS, s.params)
         strokes = s.strokes.slice()
+        toneStrokes = (s.tones || []).slice()
         healOps = (s.heals || []).slice()
         rebuildHeal()
         touched = true
@@ -1119,6 +1359,7 @@
         notifyUnsaved()
         syncUi()
         rebuildMask()
+        rebuildTone()
         needRender = true
         scheduleFrame()
     }
@@ -1155,21 +1396,74 @@
         }, 2300)
     }
 
-    async function detectFacesAsync() {
+    function syncDetectState() {
+        if (!detectStateEl) return
+        detectStateEl.textContent = faces.length
+            ? ('已识别 ' + faces.length + ' 张人脸')
+            : (facePick ? '未识别到人脸 · 可框选重试' : '未识别到人脸')
+    }
+
+    function boxAreaOf(b) {
+        return b ? Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0) : 0
+    }
+
+    function boxOverlapRatio(a, b) {
+        if (!a || !b) return 0
+        const w = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)
+        const h = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)
+        if (w <= 0 || h <= 0) return 0
+        const small = Math.min(boxAreaOf(a), boxAreaOf(b))
+        return small > 0 ? (w * h) / small : 0
+    }
+
+    // 框选重试检出的人脸可能和已有的重复：包围盒重叠超过一半的算同一张，不重复添加
+    function mergeFaces(list) {
+        let added = 0
+        for (const f of list) {
+            if (!f || !f.box) continue
+            let dup = false
+            for (const old of faces) {
+                if (old && old.box && boxOverlapRatio(f.box, old.box) >= 0.5) { dup = true; break }
+            }
+            if (dup) continue
+            faces.push(f)
+            added++
+        }
+        if (added) syncFaceSummary()
+        return added
+    }
+
+    function syncFaceSummary() {
+        faces = faces.filter((f) => !!(f && f.box))
+        faces.sort((a, b) => boxAreaOf(b.box) - boxAreaOf(a.box))
+        faceW = 0
+        faceBox = null
+        for (const f of faces) {
+            if (f.faceW > faceW) faceW = f.faceW
+            if (!faceBox) faceBox = f.box
+        }
+    }
+
+    async function detectFacesAsync(opts) {
         if (!active || !source || detecting) return
+        const region = (opts && opts.region) || null
         const my = session
         detecting = true
-        setStatus('正在识别人脸…')
+        setStatus(region ? '正在识别框选区域…' : '正在识别人脸…')
         let list = []
+        let supported = true
+        let failed = false
         if (!root.FaceLiquify || !root.FaceLiquify.isSupported()) {
+            supported = false
             setStatus('当前设备不支持人脸识别：请用「补涂」涂抹皮肤')
         } else {
             try {
                 list = await root.FaceLiquify.detectAll(source, (msg) => {
                     if (active && session === my) setStatus(msg)
-                })
+                }, region ? { region: region } : null)
                 if (!active || session !== my) return
             } catch (e) {
+                failed = true
                 if (active && session === my) {
                     setStatus('人脸识别失败：' + ((e && e.message) || '未知错误') + '，可用补涂笔刷')
                 }
@@ -1178,35 +1472,91 @@
         }
         if (!active || session !== my) return
         detecting = false
-        faces = Array.isArray(list) ? list : []
-        faceW = 0
-        faceBox = null
-        for (const f of faces) {
-            if (!f) continue
-            if (f.faceW > faceW) faceW = f.faceW
-            if (!faceBox) faceBox = f.box
-        }
-        rebuildMask()
-        if (faces.length) {
-            const effective = maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0)
+        const found = Array.isArray(list) ? list : []
+
+        // 框选重试：只换掉 / 追加框内的识别结果，框外已有的脸保持不变
+        if (region) {
+            const added = mergeFaces(found)
+            if (!found.length) {
+                // 清掉这次框，回到「重新框一次」的等待状态（画面不再整体压暗）
+                pickRect = null
+                pickStart = null
+                pickDragging = false
+                if (!failed) {
+                    setStatus(supported
+                        ? '框选内没识别到人脸：请框大一点再试'
+                        : '当前设备不支持人脸识别：请用「补涂」涂抹皮肤')
+                }
+                info(failed
+                    ? '框选区域内识别失败：可以换个范围再试，或用「补涂」涂抹皮肤'
+                    : (supported
+                        ? '框选区域内没有识别到人脸：可以把区域框大一点，把人脸整个包进去再试'
+                        : '当前设备不支持人脸识别，已保留手动补涂'))
+                syncDetectState()
+                updateButtons()
+                scheduleFrame()
+                return
+            }
+            facePick = false
+            pickDragging = false
+            pickStart = null
+            pickRect = null
+            rebuildMask()
+            const effective = toneHasAny ||
+                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0))
             touched = touched || effective
             saved = false
+            notifyUnsaved()
+            wholeView = false
+            viewKey = ''
+            fitRectToStage(region, 4)
+            viewC.scale = Math.max(0.02, viewC.scale)
+            showFaceHint()
+            setStatus(added
+                ? '框选内识别到 ' + added + ' 张人脸 · 拖「磨皮」'
+                : '框选内的人脸已在范围里 · 拖「磨皮」')
+            info(added
+                ? '已按框选区域识别到 ' + added + ' 张人脸'
+                : '框选区域内的人脸已经识别过，跳过重复添加')
+            syncDetectState()
+            updateButtons()
+            needRender = true
+            scheduleFrame()
+            return
+        }
+
+        faces = found
+        syncFaceSummary()
+        rebuildMask()
+        if (faces.length) {
+            facePick = false
+            pickDragging = false
+            pickStart = null
+            pickRect = null
+            const effective = toneHasAny ||
+                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0))
+            touched = touched || effective
+            saved = false
+            notifyUnsaved()
             wholeView = false
             viewKey = ''
             refitView()
             showFaceHint()
             setStatus(committed
                 ? '上次磨皮已合并到底图 · 继续加效果请拖「磨皮」'
-                : '已识别 ' + faces.length + ' 张人脸 · 拖「磨皮」调整强度 · 按住 \\ 对比原图')
+                : '已识别 ' + faces.length + ' 张人脸 · 拖「磨皮」调整强度 · 按住空格看原图')
         } else {
             wholeView = true
             viewKey = ''
             refitView()
-            setStatus('未检测到人脸：用「补涂」涂抹皮肤；「恢复」把头发 / 衣领涂回原样')
+            if (supported && !failed) {
+                startFacePick(true)
+                info('未检测到人脸：拖出人脸区域后会自动按框选范围重新识别；也可以用「补涂」涂抹皮肤')
+            } else if (!failed) {
+                setStatus('未检测到人脸：用「补涂」涂抹皮肤；「恢复」把头发 / 衣领涂回原样')
+            }
         }
-        if (detectStateEl) {
-            detectStateEl.textContent = faces.length ? ('已识别 ' + faces.length + ' 张人脸') : '未识别到人脸'
-        }
+        syncDetectState()
         updateButtons()
         needRender = true
         scheduleFrame()
@@ -1233,8 +1583,9 @@
     }
 
     function hasEffect() {
-        return !!(active && maskHasAny &&
-            (params.strength > 0 || params.chroma > 0 || params.oil > 0))
+        if (!active) return false
+        return !!(toneHasAny || (maskHasAny &&
+            (params.strength > 0 || params.chroma > 0 || params.oil > 0)))
     }
 
     function currentPreset() {
@@ -1254,6 +1605,7 @@
             [textureEl, textureVal, 'texture'],
             [chromaEl, chromaVal, 'chroma'],
             [oilEl, oilVal, 'oil'],
+            [toneEl, toneVal, 'tone'],
         ]
         for (const [node, valNode, key] of pairs) {
             if (node) node.value = Math.round(params[key])
@@ -1270,7 +1622,7 @@
     function updateButtons() {
         if (undoEl) undoEl.disabled = !history.length
         if (redoEl) redoEl.disabled = !redoStack.length
-        if (resetEl) resetEl.disabled = !hasEffect() && !strokes.length
+        if (resetEl) resetEl.disabled = !hasEffect() && !strokes.length && !toneStrokes.length
         if (fitEl) {
             fitEl.classList.toggle('on', wholeView)
             fitEl.title = wholeView ? '回到面部 / 当前区域' : '缩小到整张图，检查整体效果（0）'
@@ -1295,9 +1647,26 @@
             healBtn.classList.toggle('on', brushMode === 'heal')
             healBtn.setAttribute('aria-pressed', brushMode === 'heal' ? 'true' : 'false')
         }
+        if (lightenBtn) {
+            lightenBtn.classList.toggle('on', brushMode === 'lighten')
+            lightenBtn.setAttribute('aria-pressed', brushMode === 'lighten' ? 'true' : 'false')
+        }
+        if (darkenBtn) {
+            darkenBtn.classList.toggle('on', brushMode === 'darken')
+            darkenBtn.setAttribute('aria-pressed', brushMode === 'darken' ? 'true' : 'false')
+        }
         if (scanBtn) {
             scanBtn.classList.toggle('on', spotScan)
             scanBtn.setAttribute('aria-pressed', spotScan ? 'true' : 'false')
+        }
+        if (redetectBtn) {
+            redetectBtn.classList.toggle('on', facePick)
+            redetectBtn.title = facePick
+                ? '正在框选人脸：拖出人脸区域后松手重新识别；点这里按整张图重新识别'
+                : (faces.length
+                    ? '重新识别人脸（模型只在第一次时加载；换图或液化后再进来会自动重识）'
+                    : '未识别到人脸：点这里框选人脸区域再识别')
+            redetectBtn.setAttribute('aria-label', facePick ? '框选人脸区域' : '重新识别人脸')
         }
     }
 
@@ -1322,10 +1691,12 @@
         pushHistory()
         params = Object.assign({}, DEFAULTS)
         strokes = []
+        toneStrokes = []
         touched = false
         saved = false
         rebuildMask()
-        touched = maskHasAny
+        rebuildTone()
+        touched = maskHasAny || toneHasAny
         notifyUnsaved()
         syncUi()
         saveCfg()
@@ -1345,13 +1716,89 @@
         scheduleFrame()
     }
 
+    // ===== 框选人脸区域重试 =====
+    // 自动识别不到人脸时不要求用户直接上手补涂，先让他在画面上框一下脸，
+    // 松手就去掉框外像素按区域重新识别，成功后自动放大到这块。
+    function startFacePick(auto) {
+        if (!active) return
+        facePick = true
+        pickDragging = false
+        pickStart = null
+        pickRect = null
+        cursor = null
+        if (overlay) overlay.style.cursor = 'crosshair'
+        setStatus(auto
+            ? '未检测到人脸：请框选人脸区域重试'
+            : '框选人脸：画出人脸区域后松手重试')
+        syncDetectState()
+        updateButtons()
+        scheduleFrame()
+    }
+
+    function cancelFacePick() {
+        if (!facePick && !pickDragging && !pickRect) return
+        facePick = false
+        pickDragging = false
+        pickStart = null
+        pickRect = null
+        if (overlay) overlay.style.cursor = split ? 'default' : 'crosshair'
+        setStatus('已取消框选：点「重新识别」可再框')
+        syncDetectState()
+        updateButtons()
+        scheduleFrame()
+    }
+
+    function beginPick(clientX, clientY) {
+        if (detecting) return
+        const p = imagePointClamped(clientX, clientY)
+        if (!p) return
+        pickStart = p
+        pickRect = { x0: p.x, y0: p.y, x1: p.x, y1: p.y }
+        pickDragging = true
+        cursor = null
+        scheduleFrame()
+    }
+
+    function movePick(clientX, clientY) {
+        if (!pickDragging || !pickStart) return
+        const p = imagePointClamped(clientX, clientY)
+        if (!p) return
+        pickRect = {
+            x0: Math.min(pickStart.x, p.x), y0: Math.min(pickStart.y, p.y),
+            x1: Math.max(pickStart.x, p.x), y1: Math.max(pickStart.y, p.y),
+        }
+        scheduleFrame()
+    }
+
+    function endPick() {
+        if (!pickDragging) return
+        pickDragging = false
+        const r = pickRect
+        const rw = r ? r.x1 - r.x0 : 0
+        const rh = r ? r.y1 - r.y0 : 0
+        if (!r || rw < PICK_MIN || rh < PICK_MIN) {
+            pickRect = null
+            pickStart = null
+            setStatus('框选太小：短边至少 ' + PICK_MIN + ' px，请框住整张脸')
+            scheduleFrame()
+            return
+        }
+        pickStart = null
+        setStatus('正在识别框选区域…')
+        detectFacesAsync({ region: { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 } })
+        scheduleFrame()
+    }
+
     // ===== 指针 =====
     function onPointerDown(e) {
         if (!active || !enabled) return
-        if (e.button === 1 || (e.button === 0 && (spaceDown || panning))) {
+        // 反向键 / 抓手键以指针事件为准，避免焦点在操作条 / 输入框时漏掉键盘状态
+        shiftDown = !!e.shiftKey
+        altDown = !!e.altKey
+        if (e.button === 1 || (e.button === 0 && (spaceDown || altDown || panning))) {
             e.preventDefault()
             panning = { x: e.clientX, y: e.clientY }
-            if (overlay) overlay.style.cursor = 'grabbing'
+            syncCursor()
             try { overlay.setPointerCapture(e.pointerId) } catch (er) { /* 忽略 */ }
             return
         }
@@ -1359,6 +1806,11 @@
         if (comparing) return
         e.preventDefault()
         try { overlay.setPointerCapture(e.pointerId) } catch (er) { /* 忽略 */ }
+
+        if (facePick) {
+            beginPick(e.clientX, e.clientY)
+            return
+        }
 
         if (split) {
             const r = overlay.getBoundingClientRect()
@@ -1381,6 +1833,9 @@
 
     function onPointerMove(e) {
         if (!active || !enabled) return
+        // 按住 Shift 时笔刷圈要立刻变成反向颜色，拖动中也要实时生效
+        shiftDown = !!e.shiftKey
+        if (e.altKey !== altDown) { altDown = !!e.altKey; syncCursor() }
         const cr = overlay.getBoundingClientRect()
         cursor = { x: e.clientX - cr.left, y: e.clientY - cr.top }
         if (panning) {
@@ -1388,6 +1843,10 @@
             panning.x = e.clientX
             panning.y = e.clientY
             panBy(dx, dy)
+            return
+        }
+        if (pickDragging) {
+            movePick(e.clientX, e.clientY)
             return
         }
         if (splitDrag) {
@@ -1409,16 +1868,17 @@
                 if (p) moveStroke(p.x, p.y)
                 else lastPoint = null
             }
-        } else if (split && overlay) {
+        } else if (split && overlay && !facePick && !altDown && !spaceDown) {
             // 分屏模式下光标只在分界线附近变成左右拖拽
             const near = Math.abs((e.clientX - cr.left) - splitX * overlay.width) <= 12
             overlay.style.cursor = near ? 'ew-resize' : 'default'
         }
+        if ((altDown || spaceDown) && !panning) syncCursor()
         scheduleFrame()
     }
 
     function onPointerLeave() {
-        if (!stroke && !panning && !splitDrag) {
+        if (!stroke && !panning && !splitDrag && !pickDragging) {
             cursor = null
             scheduleFrame()
         }
@@ -1427,8 +1887,17 @@
     function onPointerUp(e) {
         if (panning) {
             panning = null
-            if (overlay) {
-                overlay.style.cursor = spaceDown ? 'grab' : (split ? 'default' : 'crosshair')
+            syncCursor()
+            return
+        }
+        if (pickDragging) {
+            if (e && e.type === 'pointerup') endPick()
+            else {
+                // 指针被系统取消 / 捕获丢失：放弃这次框选，不要拿半截矩形去识别
+                pickDragging = false
+                pickStart = null
+                pickRect = null
+                scheduleFrame()
             }
             return
         }
@@ -1468,10 +1937,11 @@
     function onKeyDown(e) {
         if (!active || !enabled) return
         if (document.querySelector('.modal:not(.hidden)')) return
-        if (e.key === '\\') {
+        // 框选重试时 Esc 先取消框选，再按一次才退出磨皮
+        if (e.code === 'Escape' && facePick) {
             e.preventDefault()
             e.stopPropagation()
-            setComparing(true)
+            cancelFacePick()
             return
         }
         const cmd = e.ctrlKey || e.metaKey
@@ -1486,6 +1956,21 @@
             e.preventDefault()
             e.stopPropagation()
             redo()
+            return
+        }
+        // 空格看原图不受焦点影响：拖过滑杆 / 改过数字后焦点还在参数框里时也生效，
+        // 并顺手释放焦点，之后工具键可以直接用。文本类输入框和下拉框保留自己的空格。
+        if (e.code === 'Space' && !cmd && !e.altKey) {
+            const ae = document.activeElement
+            const typing = ae && (ae.isContentEditable || ae.tagName === 'TEXTAREA' ||
+                (ae.tagName === 'INPUT' && /^(text|search|url|email|password|tel)$/i.test(ae.type || 'text')))
+            if (typing || (ae && ae.tagName === 'SELECT')) return
+            e.preventDefault(); e.stopPropagation()
+            if (ae && ae !== document.body && typeof ae.blur === 'function') ae.blur()
+            // 按住空格 = 看原图（同时仍可按住左键拖动平移）
+            spaceDown = true
+            refreshCompare()
+            syncCursor()
             return
         }
         if (isTyping(e)) return
@@ -1534,12 +2019,6 @@
             setBrushMode(brushMode === 'heal' ? 'add' : 'heal')
             return
         }
-        if (e.code === 'Space') {
-            e.preventDefault(); e.stopPropagation()
-            spaceDown = true
-            if (overlay && !panning) overlay.style.cursor = 'grab'
-            return
-        }
         if (e.key === 'Delete' || e.key === 'Backspace') {
             e.preventDefault(); e.stopPropagation()
         }
@@ -1547,10 +2026,10 @@
 
     function onKeyUp(e) {
         if (!active) return
-        if (e.key === '\\') setComparing(false)
         if (e.code === 'Space') {
             spaceDown = false
-            if (overlay && !panning) overlay.style.cursor = split ? 'default' : 'crosshair'
+            refreshCompare()
+            syncCursor()
         }
     }
 
@@ -1593,6 +2072,10 @@
         detecting = false
         clearFaceHintTimer()
         faceHintUntil = 0
+        facePick = false
+        pickDragging = false
+        pickStart = null
+        pickRect = null
         strokes = []
         history = []
         redoStack = []
@@ -1603,10 +2086,18 @@
         healing = false
         spotScan = false
         spotMarks = []
+        toneStrokes = []
+        toneData = null
+        toneW = toneH = 0
+        toneHasAny = false
+        toneDirty = null
         touched = false
         saved = false
         unsavedReported = false
         comparing = false
+        spaceDown = false
+        shiftDown = false
+        cmpBtnDown = false
         split = false
         splitX = 0.5
         showMask = false
@@ -1659,6 +2150,7 @@
         if (detectStateEl) detectStateEl.textContent = '正在识别…'
         gl.invalidateSource()
         rebuildMask()
+        rebuildTone()
         refitView()
         updateButtons()
         updateBarMetrics()
@@ -1679,6 +2171,10 @@
         session++
         detecting = false
         clearFaceHintTimer()
+        facePick = false
+        pickDragging = false
+        pickStart = null
+        pickRect = null
         if (stroke) endStroke()
         stroke = null
         lastPoint = null
@@ -1686,6 +2182,9 @@
         splitDrag = false
         cursor = null
         comparing = false
+        spaceDown = false
+        shiftDown = false
+        cmpBtnDown = false
         split = false
         showMask = false
         statusBeforeCompare = ''
@@ -1722,6 +2221,11 @@
         maskHasAny = false
         maskDirty = null
         strokes = []
+        toneStrokes = []
+        toneData = null
+        toneW = toneH = 0
+        toneHasAny = false
+        toneDirty = null
         history = []
         redoStack = []
         viewC.scale = 0
@@ -1767,9 +2271,23 @@
                 strokes: strokes,
                 maxEdge: root.SkinMask.EXPORT_MASK_MAX,
             })
+            // 导出时按同一套笔迹重建一份（分辨率更高，保证大图不生硬）
+            let tone = null
+            if (toneStrokes.length) {
+                const ts = root.SkinMask.maskSize(W, H, root.SkinMask.EXPORT_MASK_MAX)
+                const tw = Math.max(1, ts.w), th = Math.max(1, ts.h)
+                const td = new Uint8Array(tw * th)
+                td.fill(TONE_NEUTRAL)
+                const tsx = tw / Math.max(1, W), tsy = th / Math.max(1, H)
+                for (const s of toneStrokes) {
+                    if (!s || !s.points) continue
+                    for (const p of s.points) toneDab(td, tw, th, s, p.x, p.y, tsx, tsy)
+                }
+                tone = { data: td, width: tw, height: th }
+            }
             let out = null
             if (gl) {
-                out = await gl.exportFull(source, m.data, m.width, m.height, {
+                out = await gl.exportFull(source, m.data, m.width, m.height, tone, {
                     strength: params.strength / 100,
                     texture: params.texture / 100,
                     chroma: params.chroma / 100,
@@ -1816,12 +2334,11 @@
             if (stroke) endStroke()
             panning = null
             splitDrag = false
+            pickDragging = false
             cursor = null
         }
         if (overlay) overlay.style.pointerEvents = (active && enabled) ? 'auto' : 'none'
-        if (overlay) {
-            overlay.style.cursor = !(active && enabled) ? '' : (split ? 'default' : 'crosshair')
-        }
+        syncCursor()
         scheduleFrame()
     }
 
@@ -1938,6 +2455,8 @@
         addBtn = el('retouch-add')
         protectBtn = el('retouch-protect')
         healBtn = el('retouch-heal')
+        lightenBtn = el('retouch-lighten')
+        darkenBtn = el('retouch-darken')
         scanBtn = el('retouch-scan')
         healSizeEl = el('retouch-heal-size')
         blobEl = el('retouch-blob')
@@ -1950,10 +2469,12 @@
         textureEl = bindRange('retouch-texture', 'retouch-texture-val', 'texture')
         chromaEl = bindRange('retouch-chroma', 'retouch-chroma-val', 'chroma')
         oilEl = bindRange('retouch-oil', 'retouch-oil-val', 'oil')
+        toneEl = bindRange('retouch-tone', 'retouch-tone-val', 'tone')
         strengthVal = el('retouch-strength-val')
         textureVal = el('retouch-texture-val')
         chromaVal = el('retouch-chroma-val')
         oilVal = el('retouch-oil-val')
+        toneVal = el('retouch-tone-val')
         presetBtns = Array.from(bar ? bar.querySelectorAll('[data-preset]') : [])
 
         if (!canvas || !overlay || !bar) return
@@ -2007,6 +2528,14 @@
             healBtn.addEventListener('click', () => setBrushMode(brushMode === 'heal' ? 'add' : 'heal'))
             healBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
+        if (lightenBtn) {
+            lightenBtn.addEventListener('click', () => setBrushMode('lighten'))
+            lightenBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (darkenBtn) {
+            darkenBtn.addEventListener('click', () => setBrushMode('darken'))
+            darkenBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
         if (scanBtn) {
             scanBtn.addEventListener('click', toggleScan)
             scanBtn.addEventListener('mousedown', (e) => e.preventDefault())
@@ -2016,7 +2545,20 @@
             moreBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (redetectBtn) {
-            redetectBtn.addEventListener('click', () => detectFacesAsync())
+            redetectBtn.addEventListener('click', () => {
+                if (!active || detecting) return
+                if (facePick) {
+                    // 再点一次 = 放弃框选，按整张图重新识别
+                    cancelFacePick()
+                    detectFacesAsync()
+                    return
+                }
+                if (!faces.length) {
+                    startFacePick(false)
+                    return
+                }
+                detectFacesAsync()
+            })
             redetectBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (sizeEl) {
@@ -2032,7 +2574,7 @@
                 if (isFinite(v)) {
                     healSize = clamp(Math.round(v), 8, 400)
                     saveCfg()
-                    setStatus('修复范围 ' + healSize + ' px')
+                    setStatus('去斑范围 ' + healSize + ' px')
                     scheduleFrame()
                 }
                 healSizeEl.value = Math.round(healSize)
@@ -2049,13 +2591,17 @@
             })
         }
         if (cmpBtn) {
-            cmpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); setComparing(true) })
-            cmpBtn.addEventListener('pointerup', () => setComparing(false))
-            cmpBtn.addEventListener('pointerleave', () => setComparing(false))
-            cmpBtn.addEventListener('pointercancel', () => setComparing(false))
-            window.addEventListener('pointerup', () => { if (comparing) setComparing(false); paramEditActive = false })
+            cmpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); cmpBtnDown = true; refreshCompare() })
+            cmpBtn.addEventListener('pointerup', () => { cmpBtnDown = false; refreshCompare() })
+            cmpBtn.addEventListener('pointerleave', () => { cmpBtnDown = false; refreshCompare() })
+            cmpBtn.addEventListener('pointercancel', () => { cmpBtnDown = false; refreshCompare() })
+            window.addEventListener('pointerup', () => { cmpBtnDown = false; refreshCompare(); paramEditActive = false })
             window.addEventListener('pointercancel', () => { paramEditActive = false })
-            window.addEventListener('blur', () => { if (comparing) setComparing(false) })
+            window.addEventListener('blur', () => {
+                spaceDown = false
+                cmpBtnDown = false
+                refreshCompare()
+            })
         }
 
         overlay.addEventListener('pointerdown', onPointerDown)
@@ -2070,21 +2616,39 @@
         window.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('keyup', onKeyUp, true)
         window.addEventListener('keydown', (e) => {
-            if (!active || e.key !== 'Alt') return
+            if (!active) return
             if (document.querySelector('.modal:not(.hidden)')) return
-            altDown = true
+            if (e.key === 'Alt') {
+                // Alt 临时抓手：左键拖动平移画面；顺手阻止 Windows 激活窗口菜单
+                e.preventDefault()
+                if (!altDown) { altDown = true; syncCursor() }
+            } else if (e.key === 'Shift') {
+                if (!shiftDown) { shiftDown = true; scheduleFrame() }
+            }
         })
         window.addEventListener('keyup', (e) => {
-            if (e.key === 'Alt') altDown = false
+            if (e.key === 'Alt') {
+                e.preventDefault()
+                altDown = false
+                syncCursor()
+            } else if (e.key === 'Shift') {
+                if (!shiftDown) return
+                shiftDown = false
+                scheduleFrame()
+            }
         })
         window.addEventListener('blur', () => {
             spaceDown = false
+            cmpBtnDown = false
+            refreshCompare()
+            shiftDown = false
             altDown = false
             paramEditActive = false
             if (stroke) endStroke()
             panning = null
             splitDrag = false
-            if (overlay) overlay.style.cursor = split ? 'default' : 'crosshair'
+            pickDragging = false
+            syncCursor()
         })
         bar.addEventListener('keydown', (e) => {
             e.stopPropagation()
@@ -2110,6 +2674,7 @@
             scale: viewC.scale, wholeView, comparing, split, showMask,
             brushSize, brushMode, touched, useGL: !!gl,
             healSize, heals: healOps.length, healing, spotScan, spots: spotMarks.length,
+            facePick, pickRect, tone: params.tone, toneHasAny, tones: toneStrokes.length,
         }
     }
 

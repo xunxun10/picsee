@@ -63,6 +63,24 @@ body.content-edit #viewport.pan-ready.pan-active { cursor: default; }
     pointer-events: none;
     display: none;
 }
+/* 调色画布：几何由脚本复制 #img-single（含缩放 / 旋转），只在调色子模式显示 */
+#grade-canvas {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 1;
+    pointer-events: none;
+    display: none;
+}
+/* 打光 / 减弱蒙版交互层：跟随 #img-single；平时也接收指针用于空格拖动平移，
+   打光 / 涂抹时在这里画范围与笔刷圈 */
+#grade-overlay {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 4;
+    pointer-events: none;
+    display: none;
+    touch-action: none;
+}
 #annot-canvas {
     position: absolute;
     top: 0;
@@ -245,6 +263,11 @@ body.cursor-none * { cursor: none !important; }
     pointer-events: none;
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18) inset;
 }
+/* 内容编辑期间去掉相框模式最外侧的焦点边框：编辑时画面只保留图片本身，
+   避免边框与标注 / 水印 / 填充的边界混淆；退出内容编辑后恢复 */
+body.content-edit #focus-borders {
+    box-shadow: none;
+}
 
 /* Toast 提示 */
 #toast {
@@ -272,12 +295,13 @@ body.cursor-none * { cursor: none !important; }
    写到 --liq-bar-h（已含 12px 间距），提示信息始终落在操作条下方 */
 #viewport:has(#liquify-bar:not(.hidden)) #toast { top: var(--liq-bar-h, 132px); }
 #viewport:has(#retouch-bar:not(.hidden)) #toast { top: var(--retouch-bar-h, 108px); }
+#viewport:has(#grade-bar:not(.hidden)) #toast { top: var(--grade-bar-h, 108px); }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
    配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
-#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar {
+#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar {
     position: absolute;
     /* 与窗口上边缘、左边缘各留一点空隙，不贴边更透气 */
     top: 14px;
@@ -300,11 +324,11 @@ body.cursor-none * { cursor: none !important; }
     /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
     touch-action: none;
 }
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint, #grade-bar-hint { margin-right: 4px; }
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status { cursor: move; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
-#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging {
+#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging, #grade-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
 }
 
@@ -397,14 +421,14 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     width: max-content;
 }
 /* 操作条上的按钮：浅灰条上用白底 + 深灰描边，和条底色区分开 */
-#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn, #retouch-bar .btn {
+#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn, #retouch-bar .btn, #grade-bar .btn {
     padding: 4px 8px;
     background: rgba(255, 255, 255, 0.62);
     border-color: rgba(0, 0, 0, 0.16);
     color: #333;
     vertical-align: middle;
 }
-#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
+#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover, #grade-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
 /* 主按钮（应用 / 保存）在浅色条上仍用强调色 */
 #draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary, #retouch-bar .btn.primary {
     background: #e8a200;
@@ -413,7 +437,7 @@ body.content-edit #inpaint-canvas { z-index: 1; }
 }
 #draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover, #retouch-bar .btn.primary:hover { background: #d29100; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico, #retouch-bar .ico {
+#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico, #retouch-bar .ico, #grade-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -424,13 +448,13 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     stroke-linejoin: round;
 }
 /* 回退按钮：没有可撤销的标注时置灰 */
-#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled, #retouch-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover, #retouch-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
+#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled, #retouch-bar .btn:disabled, #grade-bar .btn:disabled { opacity: 0.45; cursor: default; }
+#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover, #retouch-bar .btn:disabled:hover, #grade-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
 /* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
 #draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #draw-bar .btn.on:hover { background: #e8a200; }
-#retouch-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
-#retouch-bar .btn.on:hover { background: #e8a200; }
+#retouch-bar .btn.on, #grade-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#retouch-bar .btn.on:hover, #grade-bar .btn.on:hover { background: #e8a200; }
 /* 设置面板：挂在操作条下方，颜色 / 粗细 / 字号逐行排列（block，不用 flex） */
 #draw-set-panel {
     position: absolute;
@@ -911,6 +935,8 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     cursor: pointer;
 }
+/* 取消 / 恢复水印：与前面的颜色控件留一点间距，文字按钮比图标更直观 */
+#wm-cancel { margin-left: 6px; }
 
 /* 内容识别填充操作条：笔刷 / 质量 / 状态 + 回退 / 清除 / 应用 / 保存 / 退出 */
 #inpaint-bar {
@@ -2104,4 +2130,41 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 11px;
     line-height: 24px;
     vertical-align: middle;
+}
+
+/* ===== 调色操作条 ===== */
+#grade-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    padding-right: 6px;
+}
+#grade-bar-hint { margin-right: 8px; }
+/* 笔刷大小可以到 1200，数值框比通用的 28px 稍宽 */
+#grade-mask-size-val { width: 38px; }
+#grade-status {
+    display: inline-block;
+    width: 260px;
+    margin-right: 6px;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#grade-light-hint,
+#grade-mask-hint {
+    display: inline-block;
+    max-width: 420px;
+    margin-right: 8px;
+    overflow: hidden;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
 }

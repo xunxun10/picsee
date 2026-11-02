@@ -429,8 +429,10 @@
     }
 
     // 全部人脸（磨皮 / 批量美化用）：不裁剪、不挑一张，直接返回所有检出结果。
-    async function detectAll(src, onStatus) {
-        return detectFaces(src, null, onStatus)
+    // opts.region = { x0, y0, x1, y1 }（图像像素）时只识别框选区域（自动外扩 10%），
+    // 用于整图识别不到人脸时，按用户框出的范围重试。
+    async function detectAll(src, onStatus, opts) {
+        return detectFaces(src, opts || null, onStatus)
     }
 
     function dispose() {

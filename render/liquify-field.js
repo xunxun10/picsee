@@ -36,6 +36,7 @@
         PUCKER_STEP: 0.02,      // 收缩
         BLOAT_STEP: 0.02,       // 膨胀
         SMOOTH_BETA: 0.8,       // 平滑
+        SOFT_BETA: 0.55,        // 柔化：每次落笔把位移往邻域平滑场拉的比例（再乘柔化参数）
         RECON_BETA: 0.35,       // 重建
         MAX_DISP_RATIO: 0.5,    // 最大位移，相对 max(W,H)
         STROKE_SMOOTH: 0.25,    // 笔画结束 3×3 平滑权重
@@ -316,6 +317,10 @@
         if (!b) return null
         const i0 = b.i0, i1 = b.i1, j0 = b.j0, j1 = b.j1
         const R2 = R * R
+        // 内圈 70% 半径保持满强度，外圈 30% 平滑羽化。
+        // 之前用 t*t 衰减，强度从中心往下掉得太快：涂出来的红圈只有正中间明显，
+        // 外层保护也几乎为零，看起来像「只冻结了笔刷中心」。
+        const tEdge = 1 - 0.7 * 0.7
         for (let j = j0; j <= j1; j++) {
             const py = j * f.g
             const dy = py - cy
@@ -325,14 +330,16 @@
                 const d2 = dx * dx + dy * dy
                 if (d2 >= R2) continue
                 const t = 1 - d2 / R2
-                const w = t * t
+                let w = t / tEdge
+                w = w <= 0 ? 0 : (w >= 1 ? 1 : w * w * (3 - 2 * w))
                 const k = j * f.gw + i
                 const v = Math.round(w * 255 * strength)
                 if (freeze) {
                     if (v > f.mask[k]) f.mask[k] = v
                 } else {
-                    const nv = 255 - v
-                    if (nv < f.mask[k]) f.mask[k] = nv
+                    // 解冻按笔刷权重乘性衰减：重复涂抹能逐渐清零，
+                    // 羽化边缘也不会像 min(255 - v, mask) 那样永远残留一截
+                    f.mask[k] = Math.round(f.mask[k] * (1 - v / 255))
                 }
             }
         }
@@ -475,12 +482,27 @@
         const R2 = R * R
         const bw = i1 - i0 + 1
 
+        // 柔化：推 / 左推 / 旋转 / 收缩 / 膨胀落笔时，先取一份「邻域平滑后的场」，
+        // 再把每个格点的位移往它拉一点。效果是把笔刷中心堆出来的尖角抹圆，
+        // 拉拽时不再容易出现局部凹陷 / 尖凸，连续落笔后整体轮廓也更顺。
+        // 平滑场与「平滑」工具用的是同一套盒式模糊，只是半径固定得小一些、
+        // 混合比例由「柔化」参数控制（0 = 完全不做，保持原来的锐利笔迹）。
+        const soft = clamp(opts.soft == null ? 0 : opts.soft, 0, 1)
+        const softTool = tool === 'forward' || tool === 'pushleft' || tool === 'twirl' ||
+            tool === 'pucker' || tool === 'bloat'
         let blurred = null
+        let softScale = 0
         if (tool === 'smooth' || (tool === 'reconstruct' && opts.mode === 'smooth')) {
             const rc = tool === 'smooth'
                 ? Math.max(1, Math.min(4, Math.round(R / (f.g * 6))))
                 : Math.max(1, Math.min(12, Math.round(R / (f.g * 2))))
             blurred = boxBlurRect(f, i0, j0, i1, j1, rc)
+        } else if (soft > 0 && softTool) {
+            // 半径跟着笔刷走（≈ 半径的 1/6，最多 6 格点）：抹平的是笔刷尺度上的
+            // 折角 / 尖点，而不是整块形变，所以不会把已经推好的轮廓抹平
+            const rc = Math.max(1, Math.min(6, Math.round(R / (f.g * 6))))
+            blurred = boxBlurRect(f, i0, j0, i1, j1, rc)
+            softScale = soft * CFG.SOFT_BETA
         }
         let rigid = null
         if (tool === 'reconstruct' && opts.mode === 'rigid') {
@@ -563,6 +585,14 @@
                         sy += a * CFG.RECON_BETA * (ty - sy)
                         break
                     }
+                }
+
+                // 柔化：只作用于本笔刷内（权重 a 已经带了笔刷衰减与冻结蒙版），
+                // 把位移向邻域平滑场靠拢，削掉尖角 / 孤立凸起。
+                if (softScale > 0 && blurred) {
+                    const lk = ((j - j0) * bw + (i - i0)) * 2
+                    sx += a * softScale * (blurred[lk] - sx)
+                    sy += a * softScale * (blurred[lk + 1] - sy)
                 }
 
                 // 数值护栏：位移限幅 + 坐标范围 + NaN 回退
@@ -661,7 +691,9 @@
         return rect
     }
 
-    // 区域盒式模糊（分离式），返回与 bbox 等大的交错数组
+    // 区域盒式模糊（分离式），返回与 bbox 等大的交错数组。
+    // 用滑动窗口累加，单像素只做「减一头 + 加一头」，耗时与半径无关；
+    // 柔化 / 平滑每次落笔都要调用，大笔刷下比逐点求和快一个数量级。
     function boxBlurRect(f, i0, j0, i1, j1, radius) {
         const w = i1 - i0 + 1, h = j1 - j0 + 1
         const src = new Float32Array(w * h * 2)
@@ -672,30 +704,39 @@
         const tmp = new Float32Array(w * h * 2)
         const out = new Float32Array(w * h * 2)
         const r = Math.max(1, radius | 0)
+        const n = 2 * r + 1
         // 横向
         for (let y = 0; y < h; y++) {
+            const base = y * w * 2
+            let sx = 0, sy = 0
+            for (let k = -r; k <= r; k++) {
+                const o = base + clamp(k, 0, w - 1) * 2
+                sx += src[o]; sy += src[o + 1]
+            }
             for (let x = 0; x < w; x++) {
-                let sx = 0, sy = 0, n = 0
-                for (let k = -r; k <= r; k++) {
-                    const xx = clamp(x + k, 0, w - 1)
-                    const o = (y * w + xx) * 2
-                    sx += src[o]; sy += src[o + 1]; n++
-                }
-                const o = (y * w + x) * 2
+                const o = base + x * 2
                 tmp[o] = sx / n; tmp[o + 1] = sy / n
+                // 窗口右移：去掉左边一格，补进右边一格（越界按边缘像素算）
+                const lo = base + clamp(x - r, 0, w - 1) * 2
+                const hi = base + clamp(x + r + 1, 0, w - 1) * 2
+                sx += src[hi] - src[lo]
+                sy += src[hi + 1] - src[lo + 1]
             }
         }
         // 纵向
-        for (let y = 0; y < h; y++) {
-            for (let x = 0; x < w; x++) {
-                let sx = 0, sy = 0, n = 0
-                for (let k = -r; k <= r; k++) {
-                    const yy = clamp(y + k, 0, h - 1)
-                    const o = (yy * w + x) * 2
-                    sx += tmp[o]; sy += tmp[o + 1]; n++
-                }
+        for (let x = 0; x < w; x++) {
+            let sx = 0, sy = 0
+            for (let k = -r; k <= r; k++) {
+                const o = (clamp(k, 0, h - 1) * w + x) * 2
+                sx += tmp[o]; sy += tmp[o + 1]
+            }
+            for (let y = 0; y < h; y++) {
                 const o = (y * w + x) * 2
                 out[o] = sx / n; out[o + 1] = sy / n
+                const lo = (clamp(y - r, 0, h - 1) * w + x) * 2
+                const hi = (clamp(y + r + 1, 0, h - 1) * w + x) * 2
+                sx += tmp[hi] - tmp[lo]
+                sy += tmp[hi + 1] - tmp[lo + 1]
             }
         }
         return out

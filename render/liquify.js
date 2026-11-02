@@ -17,7 +17,7 @@
     const TOOL_DEFS = [
         { id: 'forward', name: '推', key: 'KeyW', hint: '沿拖动方向推动像素（最常用）' },
         { id: 'smooth', name: '平滑', key: 'KeyS', hint: '抹平局部的扭曲与锯齿' },
-        { id: 'twirl', name: '旋转', key: 'KeyR', hint: '绕笔刷中心旋转；按住 Alt 反向' },
+        { id: 'twirl', name: '旋转', key: 'KeyR', hint: '绕笔刷中心旋转；按住 Shift 反向' },
         { id: 'pucker', name: '收缩', key: 'KeyC', hint: '向笔刷中心收缩（放大眼白、收窄鼻子）' },
         { id: 'bloat', name: '膨胀', key: 'KeyB', hint: '向外膨胀（放大眼睛、加宽形状）' },
         { id: 'pushleft', name: '左推', key: 'KeyL', hint: '垂直笔迹方向推动（瘦脸、改嘴角）' },
@@ -79,6 +79,7 @@
     let lastBrushTool = 'forward'   // 进入抓手前的笔刷工具：再点一次抓手 / 按 H / Esc 取消时回到它
     let brushSize = F.CFG.BRUSH_DEF * 2   // 直径（图像像素）
     let pressure = 100
+    let soft = 30            // 柔化：落笔时把变形场往邻域平滑场靠拢的比例，越大越圆滑
     let density = 50
     let rate = 50
     let reconMode = 'revert'
@@ -93,8 +94,10 @@
     let resetBusy = false
 
     let cursor = null
-    let altDown = false
+    let altDown = false      // 按住 Alt：临时抓手，左键拖动平移画面
+    let shiftDown = false    // 按住 Shift：旋转工具临时反向
     let spaceDown = false
+    let cmpBtnDown = false
     let lastPt = null
     let stroke = null
     let panning = null
@@ -137,6 +140,7 @@
             // 工具不记忆：每次进入都从「推」开始（旧配置里的 tool 字段忽略）
             if (o.brushSize >= F.CFG.BRUSH_MIN * 2 && o.brushSize <= F.CFG.BRUSH_MAX * 2) brushSize = o.brushSize
             if (o.pressure >= 1 && o.pressure <= 100) pressure = o.pressure
+            if (o.soft >= 0 && o.soft <= 100) soft = o.soft
             if (o.density >= 0 && o.density <= 100) density = o.density
             if (o.rate >= 1 && o.rate <= 100) rate = o.rate
             if (['revert', 'rigid', 'smooth'].includes(o.reconMode)) reconMode = o.reconMode
@@ -147,7 +151,7 @@
     function saveCfg() {
         try {
             localStorage.setItem(CFG_KEY, JSON.stringify({
-                brushSize, pressure, density, rate, reconMode, showGrid,
+                brushSize, pressure, soft, density, rate, reconMode, showGrid,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
     }
@@ -289,6 +293,20 @@
         cpu.preview(canvas.getContext('2d'), field, source, view, { fast: false, identity: comparing })
     }
 
+    // 图像坐标矩形并集（x0/y0/x1/y1）。
+    // 注意不能直接用 LiquifyField.rectUnion：那个按格点下标 i0/j0/i1/j1 合并，
+    // 一帧里落了两笔以上就会把图像矩形并成 undefined（脏矩形变 NaN，画面整帧不刷新）。
+    function unionImageRect(a, b) {
+        if (!a) return b
+        if (!b) return a
+        return {
+            x0: Math.min(a.x0, b.x0),
+            y0: Math.min(a.y0, b.y0),
+            x1: Math.max(a.x1, b.x1),
+            y1: Math.max(a.y1, b.y1),
+        }
+    }
+
     // 把图像空间的矩形换算成屏幕包围盒，并按位移外扩
     function imageRectToScreen(r) {
         const cosA = Math.cos(view.angle), sinA = Math.sin(view.angle)
@@ -330,6 +348,8 @@
 
     function flush() {
         if (!active) return
+        // 上一帧之后积攒的指针采样在这里落笔：本帧画到的就是鼠标最新位置
+        if (stroke) drainStrokeSamples()
         // 几何可能被 renderer 改过（缩放 / 平移 / 旋转）
         const v = computeView()
         if (!v) return
@@ -428,7 +448,7 @@
     }
 
     // ===== 对比原图 =====
-    // 按住「对比」按钮或 `\` 键：把位移场当成恒等场渲染，看到的就是未液化（未调整）的原图，
+    // 按住「对比」按钮或空格键：把位移场当成恒等场渲染，看到的就是未液化（未调整）的原图，
     // 松开立刻回到当前效果。只重绘一次全屏，不碰场数据，所以对比后撤销栈 / 滑块值都不变。
     let statusBeforeCompare = ''
     function setComparing(on) {
@@ -438,12 +458,17 @@
         if (cmpBtn) cmpBtn.classList.toggle('on', next)
         if (next) {
             statusBeforeCompare = statusEl ? statusEl.textContent : ''
-            setStatus('对比原图：按住时显示液化前的样子（拖动、缩放都可用），松开回到当前效果')
+            setStatus('对比原图：按住时显示液化前的样子（缩放仍可用），松开回到当前效果')
         } else {
             if (statusBeforeCompare) setStatus(statusBeforeCompare)
             statusBeforeCompare = ''
         }
         if (active) renderFull(true)     // 内部会重画覆盖层
+    }
+
+    // 两个来源都能触发「看原图」：空格、对比按钮。任何一个还按着就保持原图
+    function refreshCompare() {
+        setComparing(spaceDown || cmpBtnDown)
     }
 
     function drawOverlay() {
@@ -765,15 +790,16 @@
         const opts = {
             cx: px, cy: py, r: brushRadius(), amount: amount,
             dx: dx || 0, dy: dy || 0,
-            dir: altDown ? -1 : 1,
+            dir: shiftDown ? -1 : 1,
             mode: reconMode,
+            soft: soft / 100,
         }
         const rect = field.applyDab(toolId, opts)
         if (!rect) return null
         touched = true
         pendingFieldRect = F.rectUnion(pendingFieldRect, rect)
         const R = brushRadius()
-        pendingImage = F.rectUnion(pendingImage, {
+        pendingImage = unionImageRect(pendingImage, {
             x0: px - R, y0: py - R, x1: px + R, y1: py + R,
         })
         if (toolId === 'freeze' || toolId === 'thaw') maskDirty = F.rectUnion(maskDirty, rect)
@@ -781,7 +807,10 @@
         return rect
     }
 
-    function strokeDabMove(x, y, amount, ev) {
+    // 一笔中的一个指针采样：换算到图像坐标后落点。
+    // 沿路径按「密度」间距补点，最后再在指针当前位置补一笔（位移用剩下的一小段），
+    // 这样画面始终贴着鼠标，不会因为要等攒够一个间距而落后半拍。
+    function strokeDabMove(x, y, amount, pen) {
         if (!stroke) return
         const n = imageFromClient(x, y)
         if (!n) {
@@ -797,19 +826,42 @@
         }
         const dx = px - stroke.last.x, dy = py - stroke.last.y
         const dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < 0.75) return
         const spacing = spacingPx()
-        if (dist < spacing) return
-        const steps = Math.floor(dist / spacing)
         const ux = dx / dist, uy = dy / dist
-        const stepX = ux * spacing, stepY = uy * spacing
         let cx = stroke.last.x, cy = stroke.last.y
-        for (let k = 0; k < steps; k++) {
-            cx += stepX
-            cy += stepY
-            dabAt(cx, cy, amount, stepX, stepY)
+        if (dist >= spacing) {
+            const steps = Math.floor(dist / spacing)
+            for (let k = 0; k < steps; k++) {
+                cx += ux * spacing
+                cy += uy * spacing
+                dabAt(cx, cy, amount, ux * spacing, uy * spacing)
+            }
         }
-        stroke.last = { x: cx, y: cy }
-        if (ev && ev.pointerType === 'pen') stroke.pen = true
+        // 末尾不足一个间距的这一小段也落一笔在指针当前位置
+        const rx = px - cx, ry = py - cy
+        if (rx * rx + ry * ry > 1e-6) dabAt(px, py, amount, rx, ry)
+        stroke.last = { x: px, y: py }
+        if (pen) stroke.pen = true
+    }
+
+    // 指针移动先只入队，真正落笔放到下一帧（flush）里做：
+    // 高频指针 / 高回报率鼠标不会把主线程堵在事件回调里，渲染时用的又一定是最新位置。
+    function queueStrokeSample(x, y, amount, pen) {
+        if (!stroke) return
+        if (!stroke.samples) stroke.samples = []
+        stroke.samples.push({ x: x, y: y, amount: amount, pen: pen })
+        if (stroke.samples.length > 256) stroke.samples.shift()
+    }
+
+    function drainStrokeSamples() {
+        if (!stroke || !stroke.samples || !stroke.samples.length) return
+        const list = stroke.samples
+        stroke.samples = []
+        for (let i = 0; i < list.length; i++) {
+            const s = list[i]
+            strokeDabMove(s.x, s.y, s.amount, s.pen)
+        }
     }
 
     // 时间驱动工具：按住不动也会持续作用
@@ -832,12 +884,13 @@
         tickHandle = requestAnimationFrame(tick)
     }
 
-    // 画布光标：抓手 / 空格临时平移 / 框选 / 人脸模式互相切换时统一在这里决定
+    // 画布光标：抓手 / 临时抓手（空格 / Alt）/ 框选 / 人脸模式互相切换时统一在这里决定
     function syncCursor() {
         if (!overlay) return
         if (!active || !enabled) { overlay.style.cursor = ''; return }
         if (panning) { overlay.style.cursor = 'grabbing'; return }
-        if (spaceDown) { overlay.style.cursor = 'grab'; return }
+        // 按住空格 / Alt 临时当抓手：左键拖动平移画面（按住空格时同时看原图，松手回到当前工具）
+        if (spaceDown || altDown) { overlay.style.cursor = 'grab'; return }
         // 抓手选中后左键始终平移（框选阶段也一样）；要框选 / 涂抹按 W / S 等工具键切回画笔
         if (tool === 'hand') { overlay.style.cursor = 'grab'; return }
         if (faceMode()) { overlay.style.cursor = ''; return }
@@ -847,7 +900,10 @@
 
     function onPointerDown(e) {
         if (!active || !enabled) return
-        if (e.button === 1 || (e.button === 0 && (spaceDown || tool === 'hand'))) {
+        // 指针事件自带修饰键状态，比等待 keydown 更可靠（Alt+点击有时先到指针事件）
+        altDown = !!e.altKey
+        shiftDown = !!e.shiftKey
+        if (e.button === 1 || (e.button === 0 && (altDown || spaceDown || tool === 'hand'))) {
             e.preventDefault()
             panning = { x: e.clientX, y: e.clientY }
             try { overlay.setPointerCapture(e.pointerId) } catch (er) { /* 忽略 */ }
@@ -877,10 +933,10 @@
             return
         }
         cursor = { x: e.clientX - overlay.getBoundingClientRect().left, y: e.clientY - overlay.getBoundingClientRect().top }
-        stroke = { last: null, ev: e }
+        stroke = { last: null, ev: e, samples: [] }
         lastTick = 0
         field.beginStroke()
-        strokeDabMove(e.clientX, e.clientY, pressureAmount(e), e)
+        strokeDabMove(e.clientX, e.clientY, pressureAmount(e), e.pointerType === 'pen')
         if (isTimeTool(tool)) {
             if (!tickHandle) tickHandle = requestAnimationFrame(tick)
         }
@@ -890,6 +946,8 @@
 
     function onPointerMove(e) {
         if (!active || !enabled) return
+        // 反向修饰键以指针事件为准：按下 Shift 后才落笔 / 拖动中也实时生效
+        shiftDown = !!e.shiftKey
         const cr = overlay.getBoundingClientRect()
         cursor = (selecting || faceMode()) ? null : { x: e.clientX - cr.left, y: e.clientY - cr.top }
         if (panning) {
@@ -913,16 +971,16 @@
         if (stroke) {
             stroke.ev = e
             if (!isTimeTool(tool)) {
-                // 快速拖动时一个 pointermove 里可能有多个采样点：逐点落笔，笔迹更顺
+                // 快速拖动时一个 pointermove 里可能有多个采样点：全部入队，下一帧按顺序落笔
                 const list = (e.getCoalescedEvents && e.getCoalescedEvents()) || null
                 if (list && list.length > 1) {
                     for (const ce of list) {
                         stroke.ev = ce
-                        strokeDabMove(ce.clientX, ce.clientY, pressureAmount(ce), ce)
+                        queueStrokeSample(ce.clientX, ce.clientY, pressureAmount(ce), ce.pointerType === 'pen')
                     }
                     stroke.ev = e
                 } else {
-                    strokeDabMove(e.clientX, e.clientY, pressureAmount(e), e)
+                    queueStrokeSample(e.clientX, e.clientY, pressureAmount(e), e.pointerType === 'pen')
                 }
             }
         }
@@ -954,6 +1012,8 @@
             return
         }
         if (!stroke) return
+        // 松手前先把还没处理完的采样落掉，否则最后一段笔迹会丢
+        drainStrokeSamples()
         stroke = null
         if (tickHandle) { cancelAnimationFrame(tickHandle); tickHandle = 0 }
         if (field.endStroke()) {
@@ -1070,6 +1130,7 @@
             }
             if (op) shiftFaceValues(op, -1)
         }
+        rebaseRoundIfClean()
         afterHistory()
         info(op ? '已撤销一步人脸调整（滑块数值同步回退）' : '已撤销一步')
     }
@@ -1090,6 +1151,7 @@
             }
             if (op) shiftFaceValues(op, 1)
         }
+        rebaseRoundIfClean()
         afterHistory()
         info(op ? '已重做一步人脸调整（滑块数值同步恢复）' : '已重做一步')
     }
@@ -1119,9 +1181,9 @@
     }
 
     // ===== 本轮底片 / 丢弃本轮 =====
-    // 确认选框时拍一份底片：记下这一轮开始前的场、蒙版、滑块值和「是否已有改动」。
+    // 确认选框时拍一份底片：记下这一轮开始时的场、蒙版、滑块值、选框和「是否已有改动」。
     // 「丢弃本轮」用它整体恢复，比逐步撤销更可靠（撤销栈只有 30 步）。
-    function captureRoundBase(oldRegion) {
+    function captureRoundBase() {
         if (!field) return
         roundId++
         roundBase = {
@@ -1131,9 +1193,22 @@
             touched: touched,
             face: Object.assign({}, faceValues),
             maskUsed: maskUsed,
-            region: oldRegion || null,
+            // 本轮确认后的选框：丢弃后仍留在这块区域里，而不是退回上一轮 / 框选阶段
+            region: region ? { x0: region.x0, y0: region.y0, x1: region.x1, y1: region.y1 } : null,
         }
         updateButtons()
+    }
+
+    // 撤销 / 重做动到了本轮之前的笔迹时，把底片挪到当前状态：
+    // 底片只代表「本轮开始时」，前几轮的改动被撤销后不能再被「丢弃本轮」带回来。
+    function rebaseRoundIfClean() {
+        if (!roundBase || !field || roundDirty()) return
+        roundBase.xy.set(field.xy)
+        roundBase.mask.set(field.mask)
+        roundBase.maxDisp = field.maxDisp
+        roundBase.touched = touched
+        roundBase.maskUsed = maskUsed
+        for (const id in faceValues) roundBase.face[id] = faceValues[id] || 0
     }
 
     // 给刚压入撤销栈的这一步打上轮次标记，丢弃本轮时据此弹出本轮产生的撤销步
@@ -1151,8 +1226,8 @@
         return !!(top && top.__round === roundId)
     }
 
-    // 丢弃本轮：场 / 蒙版 / 滑块值恢复成这次框选确认前的样子，并回到框选阶段。
-    // 换选区之前几轮做的调整保留（底片是在确认本次选框时拍的）。
+    // 丢弃本轮：场 / 冻结蒙版 / 人脸滑块整体回到本轮框选确认时的样子。
+    // 选区、缩放和已识别的人脸都保留，留在同一块区域里接着调；之前几轮的调整不受影响。
     function discardRound() {
         if (!active || !field || selecting || !roundBase) return
         if (!roundDirty()) { info('本轮还没有液化改动，无需丢弃'); return }
@@ -1171,16 +1246,16 @@
         // 本轮压入的撤销步作废（之前轮次的撤销历史继续有效）
         while (field.undoStack.length && field.undoStack[field.undoStack.length - 1].__round === roundId) field.undoStack.pop()
         field.redoStack.length = 0
-        // 人脸滑块数值恢复到底片；已识别的人脸保留，方便在新区里接着调
+        // 人脸滑块数值恢复到底片；已识别的人脸保留，可以直接接着调
         for (const id in faceValues) faceValues[id] = roundBase.face[id] || 0
         syncFaceInputs()
         touched = roundBase.touched
         maskDirty = { i0: 0, j0: 0, i1: field.gw - 1, j1: field.gh - 1 }
         maskUsed = roundBase.maskUsed
-        // 回到框选阶段：视图重新适配整张图，拖出新的选区
-        region = roundBase.region
-        prevRegion = roundBase.region
-        selecting = true
+        // 留在本轮选框里：只恢复画面，不退回框选阶段，也不缩小到整图
+        region = roundBase.region || region
+        prevRegion = region
+        selecting = false
         wholeView = false
         selRect = null
         selStart = null
@@ -1191,15 +1266,14 @@
         pendingImage = null
         pendingFieldRect = null
         if (useGL && gl) gl.uploadField(field, null)
-        // 底片作废，下一轮确认选框时重新拍
-        roundBase = null
-        roundId++
+        // 底片保留：在同一选区里继续改坏后还能再丢弃一次
         updateRegionBtn()
         updateButtons()
-        setStatus('拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
+        const d = TOOL_DEFS.find((t) => t.id === tool)
+        if (d) setStatus(d.name + '：' + d.hint)
         scheduleFrame()
         notifyUnsaved()
-        info('已丢弃本轮液化，回到框选；之前轮次的调整保留')
+        info('已丢弃本轮液化，回到本轮框选时的状态；之前轮次的调整保留')
     }
 
     // 全部还原会清空所有轮次的调整：先确认一次，避免误点
@@ -1363,7 +1437,7 @@
         // 第 2 行笔刷参数在脸模式下没有意义：整行收起，把位置让给第 3 行的人脸滑块
         const paramsRow = el('liquify-params-row')
         if (paramsRow) paramsRow.classList.toggle('hidden', locked)
-        for (const id of ['liquify-size', 'liquify-pressure', 'liquify-density', 'liquify-rate', 'liquify-recon']) {
+        for (const id of ['liquify-size', 'liquify-pressure', 'liquify-soft', 'liquify-density', 'liquify-rate', 'liquify-recon']) {
             const n = el(id)
             if (n) n.disabled = locked
         }
@@ -1504,7 +1578,7 @@
             ix1 = Math.min(ix1, lim.x1); iy1 = Math.min(iy1, lim.y1)
         }
         if (ix1 > ix0 && iy1 > iy0) {
-            pendingImage = F.rectUnion(pendingImage, { x0: ix0, y0: iy0, x1: ix1, y1: iy1 })
+            pendingImage = unionImageRect(pendingImage, { x0: ix0, y0: iy0, x1: ix1, y1: iy1 })
         }
         scheduleFrame()
     }
@@ -1681,10 +1755,12 @@
     function syncParams() {
         const sizeEl = el('liquify-size')
         const pressureEl = el('liquify-pressure')
+        const softEl = el('liquify-soft')
         const densityEl = el('liquify-density')
         const rateEl = el('liquify-rate')
         if (sizeEl) sizeEl.value = Math.round(brushSize)
         if (pressureEl) pressureEl.value = Math.round(pressure)
+        if (softEl) softEl.value = Math.round(soft)
         if (densityEl) densityEl.value = Math.round(density)
         if (rateEl) rateEl.value = Math.round(rate)
         const gridBtn = el('liquify-grid')
@@ -1812,8 +1888,8 @@
         if (region.x1 - region.x0 < 8 || region.y1 - region.y0 < 8) {
             region = { x0: 0, y0: 0, x1: W, y1: H }
         }
-        // 拍下这一轮开始前的底片（供「丢弃本轮」整体恢复）
-        captureRoundBase(oldRegion)
+        // 拍下本轮开始时的底片（供「丢弃本轮」整体恢复）；放到人脸处理之后，
+        // 底片里的滑块值才是本轮真正开始时的值
         selecting = false
         selRect = null
         selStart = null
@@ -1840,6 +1916,7 @@
             // 人脸模式下换了区域：自动在新区里重新识别一次，省得再点按钮
             if (facePanelOpen && supportFace) detectFace(true)
         }
+        captureRoundBase()
     }
 
     function sameRegion(a, b) {
@@ -1908,6 +1985,10 @@
         touched = false
         unsavedReported = false
         comparing = false
+        spaceDown = false
+        cmpBtnDown = false
+        altDown = false
+        shiftDown = false
         statusBeforeCompare = ''
         if (cmpBtn) cmpBtn.classList.remove('on')
         cursor = null
@@ -1988,6 +2069,10 @@
         panning = null
         cursor = null
         comparing = false
+        spaceDown = false
+        cmpBtnDown = false
+        altDown = false
+        shiftDown = false
         statusBeforeCompare = ''
         if (cmpBtn) cmpBtn.classList.remove('on')
         if (canvas) canvas.style.opacity = ''
@@ -2160,6 +2245,18 @@
         return false
     }
 
+    // 文本类输入框里的 Ctrl+Z 仍交给浏览器撤销文字；
+    // 数字框（笔刷参数）里的 Ctrl+Z 必须撤销液化动作，而不是改数字。
+    function isTextInput() {
+        const ae = document.activeElement
+        if (!ae) return false
+        if (ae.isContentEditable || ae.tagName === 'TEXTAREA') return true
+        if (ae.tagName !== 'INPUT') return false
+        const t = (ae.type || 'text').toLowerCase()
+        return t === 'text' || t === 'search' || t === 'url' ||
+            t === 'email' || t === 'password' || t === 'tel'
+    }
+
     function onKeyDown(e) {
         if (!active || !enabled) return
         if (document.querySelector('.modal:not(.hidden)')) return
@@ -2184,20 +2281,40 @@
             setTool('hand')
             return
         }
-        if (e.key === '\\') {
-            e.preventDefault()
-            setComparing(true)
-            return
-        }
-        if (isTyping(e)) return
+        // 数字参数框里也可能有焦点：Ctrl+Z / Ctrl+Y 先按动作撤销处理，
+        // 文本类输入框仍保留浏览器自己的文字撤销。
         const cmd = e.ctrlKey || e.metaKey
         if (cmd && e.code === 'KeyZ') {
+            if (isTextInput()) return
             e.preventDefault()
+            e.stopPropagation()
             if (e.shiftKey) redo()
             else undo()
             return
         }
-        if (cmd && e.code === 'KeyY') { e.preventDefault(); redo(); return }
+        if (cmd && e.code === 'KeyY') {
+            if (isTextInput()) return
+            e.preventDefault()
+            e.stopPropagation()
+            redo()
+            return
+        }
+        // 空格看原图不受焦点影响：拖过滑杆 / 改过数字后焦点还在参数框里，
+        // 空格会被当成「正在输入」而失效。这里先处理空格并顺手释放焦点，
+        // 之后 W / S / R 等工具键也能直接用。文本类输入框和下拉框仍保留自己的空格。
+        if (e.code === 'Space' && !cmd && !e.altKey) {
+            if (isTextInput()) return
+            const ae = document.activeElement
+            if (ae && ae.tagName === 'SELECT') return
+            e.preventDefault()
+            e.stopPropagation()
+            if (ae && ae !== document.body && typeof ae.blur === 'function') ae.blur()
+            spaceDown = true
+            refreshCompare()
+            syncCursor()
+            return
+        }
+        if (isTyping(e)) return
         if (cmd || e.altKey) return
         if (e.code === 'Digit0' || e.code === 'Numpad0') {
             e.preventDefault()
@@ -2216,14 +2333,6 @@
             if (!faceMode()) setBrushSize(brushSize * 1.1)
             return
         }
-        if (e.code === 'Space') {
-            // 空格用于临时平移：拦下 renderer 的 GIF 播放/暂停
-            e.preventDefault()
-            e.stopPropagation()
-            spaceDown = true
-            syncCursor()
-            return
-        }
         if (e.key === 'Delete' || e.key === 'Backspace') {
             // 液化工况下删除键会删文件，这里吞掉
             e.preventDefault()
@@ -2233,12 +2342,9 @@
 
     function onKeyUp(e) {
         if (!active) return
-        if (e.key === '\\') {
-            setComparing(false)
-            return
-        }
         if (e.code === 'Space') {
             spaceDown = false
+            refreshCompare()
             syncCursor()
         }
     }
@@ -2341,6 +2447,7 @@
             setStatus('笔刷 ' + Math.round(v) + ' px')
         })
         bindNum('liquify-pressure', 1, 100, (v) => { pressure = v })
+        bindNum('liquify-soft', 0, 100, (v) => { soft = v })
         bindNum('liquify-density', 0, 100, (v) => { density = v })
         bindNum('liquify-rate', 1, 100, (v) => { rate = v })
 
@@ -2363,12 +2470,16 @@
         cmpBtn = el('liquify-compare')
         if (cmpBtn) {
             // 按住看原图；按下后指针可能滑出按钮或在窗外松手，所以 window 上也兜一层
-            cmpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); setComparing(true) })
-            cmpBtn.addEventListener('pointerup', () => setComparing(false))
-            cmpBtn.addEventListener('pointerleave', () => setComparing(false))
-            cmpBtn.addEventListener('pointercancel', () => setComparing(false))
-            window.addEventListener('pointerup', () => { if (comparing) setComparing(false) })
-            window.addEventListener('blur', () => { if (comparing) setComparing(false) })
+            cmpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); cmpBtnDown = true; refreshCompare() })
+            cmpBtn.addEventListener('pointerup', () => { cmpBtnDown = false; refreshCompare() })
+            cmpBtn.addEventListener('pointerleave', () => { cmpBtnDown = false; refreshCompare() })
+            cmpBtn.addEventListener('pointercancel', () => { cmpBtnDown = false; refreshCompare() })
+            window.addEventListener('pointerup', () => { cmpBtnDown = false; refreshCompare() })
+            window.addEventListener('blur', () => {
+                spaceDown = false
+                cmpBtnDown = false
+                refreshCompare()
+            })
         }
 
         overlay.addEventListener('pointerdown', onPointerDown)
@@ -2392,20 +2503,34 @@
         window.addEventListener('pointerup', () => { if (faceStroke) commitFaceStroke() })
         window.addEventListener('blur', () => {
             spaceDown = false
+            cmpBtnDown = false
+            refreshCompare()
             altDown = false
+            shiftDown = false
             if (stroke) endStroke()
             if (faceStroke) commitFaceStroke()
             panning = null
             syncCursor()
         })
-        // Alt 临时反向（膨胀↔收缩、解冻↔冻结、旋转反向）
+        // Alt 临时抓手（左键拖动平移），Shift 临时反向（旋转工具反向）。
+        // Alt 的 keydown 顺手 preventDefault，避免 Windows 上激活窗口菜单。
         window.addEventListener('keydown', (e) => {
-            if (!active || e.key !== 'Alt') return
+            if (!active) return
             if (document.querySelector('.modal:not(.hidden)')) return
-            altDown = true
+            if (e.key === 'Alt') {
+                e.preventDefault()
+                if (!altDown) { altDown = true; syncCursor() }
+            } else if (e.key === 'Shift') {
+                shiftDown = true
+            }
         })
         window.addEventListener('keyup', (e) => {
-            if (e.key === 'Alt') altDown = false
+            if (e.key === 'Alt') {
+                altDown = false
+                syncCursor()
+            } else if (e.key === 'Shift') {
+                shiftDown = false
+            }
         })
         // 操作条内的按键不再冒泡到全局快捷键
         bar.addEventListener('keydown', (e) => {

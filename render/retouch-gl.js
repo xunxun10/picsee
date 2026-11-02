@@ -220,6 +220,7 @@ precision highp float;
 precision highp int;
 
 uniform sampler2D uSource;
+uniform sampler2D uRaw;       // 磨皮前的原图（不含去斑补丁），只给「看原图」/ 分屏左半边用
 uniform sampler2D uMask;
 uniform sampler2D uBlurP;     // (I·m, m) 毛孔尺度
 uniform sampler2D uBlurM;     // (I·m, m) 细纹尺度
@@ -247,6 +248,7 @@ uniform int   uIdentity;
 uniform int   uShowMask;
 uniform int   uSplit;
 uniform float uSplitX;
+uniform sampler2D uTone;      // 提亮 / 压暗笔迹（0.5 = 不变，>0.5 提亮，<0.5 压暗）
 
 out vec4 oColor;
 ${VIEW_PRELUDE}
@@ -257,8 +259,19 @@ void main() {
     if (p.x < 0.0) discard;
     vec2 uv = (p - uSrcOrigin) / uSrcSize;
     vec4 src = texture(uSource, uv);
-    float m = texture(uMask, p / uImageSize).r;
-    if (m <= 0.0) { oColor = src; return; }
+    // 「看原图」和分屏左半边要的是真正的原图：去斑补丁也还没贴上的样子
+    bool rawSide = (uIdentity == 1) ||
+        (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x);
+    // 导出时 identity / split 都是 0，这里连采样都省掉
+    vec3 raw = src.rgb;
+    if (uIdentity == 1 || uSplit == 1) raw = texture(uRaw, uv).rgb;
+    float m0 = texture(uMask, p / uImageSize).r;
+    // 提亮 / 压暗是独立的一层，不依赖皮肤蒙版（发丝、背景的阴影也能塑形）
+    float tone = clamp((texture(uTone, p / uImageSize).r * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+    if (m0 <= 0.0 && abs(tone) < 0.002) {
+        oColor = vec4(rawSide ? raw : src.rgb, src.a);
+        return;
+    }
 
     vec2 wuv = gl_FragCoord.xy / uWorkSize;
 
@@ -272,6 +285,12 @@ void main() {
     float Lp = bp.r / max(bp.g, 0.002);
     float Lm = bm.r / max(bm.g, 0.002);
     float Ll = bl.r / max(bl.g, 0.002);
+
+    // 深色细节保护：睫毛、眉毛、发丝、鼻孔这些「比大尺度皮肤基准暗很多」的细结构，
+    // 一磨就糊成一片。按相对暗度把这一点的强度收掉；痘印 / 色斑通常没这么暗，
+    // 阈值放在更暗的一侧，不会影响自动去斑。
+    float dark = clamp((Ll - I) / max(Ll, 0.02), 0.0, 1.0);
+    float m = m0 * (1.0 - smoothstep(0.62, 0.82, dark));
 
     // 三频带：毛孔 / 细纹 / 斑块。毛孔层不参与压制，只参与补偿，
     // 所以「糊」不会从高频这里来。
@@ -338,12 +357,37 @@ void main() {
     vec2 mixed = base + dev * (1.0 - attAll);
     vec3 outRgb = clamp(yccToRgb(yg, mixed.x, mixed.y), 0.0, 1.0);
 
+    // 提亮 / 压暗：在大尺度皮肤光照（低频）上做幂次塑形，再把同样的差值
+    // 加回每个像素，最后让 RGB 同比缩放。
+    // 这样只改明暗、不改色相 / 饱和度，同时毛孔、绒毛这些高频纹理的幅度
+    // 不会被一起压平 / 拉爆，看起来像重新打光，而不是给皮肤糊上一层灰。
+    //   提亮：1 - (1-B)^(1+a)   —— 暗部抬得多，高光保留层次
+    //   压暗：B^(1+a)           —— B 取低频基准，压暗更柔和、暗部不糊死
+    if (abs(tone) > 0.002) {
+        vec3 tl = srgbToLin(clamp(outRgb, 0.0, 1.0));
+        float Lt = max(dot(tl, LUMA), 1e-4);
+        // 只在皮肤内部用低频基准；背景 / 头发没有稳定的蒙版基准，退回逐像素
+        float skinW = smoothstep(0.20, 0.65, bl.g) * smoothstep(0.0, 0.5, m0);
+        float base = mix(Lt, max(Ll, 1e-4), skinW);
+        float e = tone > 0.0
+            ? 1.0 + 0.90 * tone
+            : 1.0 - 0.50 * tone;
+        float target = tone > 0.0
+            ? 1.0 - pow(max(1.0 - base, 0.0), e)
+            : pow(base, e);
+        float Lt2 = Lt + (target - base);
+        // 提亮不越过 1；压暗再深也留一点结构，不压成纯黑
+        Lt2 = tone > 0.0 ? min(Lt2, 1.0) : max(Lt2, Lt * 0.25);
+        tl *= clamp(Lt2 / Lt, 0.10, 4.0);
+        outRgb = clamp(linToSrgb(clamp(tl, 0.0, 1.0)), 0.0, 1.0);
+    }
+
     // 蒙版只在修正量上乘一次（之前 dI 和最终 mix 各乘一次，等于 m²，
     // 脸上会被磨得一片一片的）
     vec3 outColor = outRgb;
-    if (uIdentity == 1) outColor = src.rgb;
-    if (uShowMask == 1) outColor = mix(outColor, vec3(0.10, 0.92, 0.36), m * 0.42);
-    if (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x) outColor = src.rgb;
+    if (uIdentity == 1) outColor = raw;
+    if (uShowMask == 1) outColor = mix(outColor, vec3(0.10, 0.92, 0.36), m0 * 0.42);
+    if (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x) outColor = raw;
     oColor = vec4(outColor, src.a);
 }`
 
@@ -470,20 +514,29 @@ void main() {
         canvas.addEventListener('webglcontextrestored', () => {
             lost = false
             sourceTex = null
+            rawTex = null
+            rawKey = ''
             maskTex = null
+            toneTex = null
+            toneW = 0
+            toneH = 0
+            neutralToneTex = null
             targets = null
             targetKey = ''
         })
 
         // ===== 源纹理（可见区域 + halo） =====
         let sourceTex = null
+        let rawTex = null
+        let rawKey = ''
         let srcOrigin = [0, 0]
         let srcSize = [1, 1]
         let sourceKey = ''
         const cropCanvas = document.createElement('canvas')
         const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: false })
 
-        function uploadSourceCrop(srcCanvas, x0, y0, x1, y1) {
+        // 把 srcCanvas 的 [x0,y0,x1,y1] 区域缩放到纹理尺寸后上传；tex 传 null 就新建
+        function uploadCrop(srcCanvas2, x0, y0, x1, y1, tex) {
             const cw = Math.max(1, x1 - x0)
             const ch = Math.max(1, y1 - y0)
             const scale = Math.min(1, maxTex / cw, maxTex / ch,
@@ -495,9 +548,9 @@ void main() {
             cropCtx.clearRect(0, 0, tw, th)
             cropCtx.imageSmoothingEnabled = true
             cropCtx.imageSmoothingQuality = 'high'
-            cropCtx.drawImage(srcCanvas, x0, y0, cw, ch, 0, 0, tw, th)
-            if (!sourceTex) sourceTex = gl.createTexture()
-            gl.bindTexture(gl.TEXTURE_2D, sourceTex)
+            cropCtx.drawImage(srcCanvas2, x0, y0, cw, ch, 0, 0, tw, th)
+            if (!tex) tex = gl.createTexture()
+            gl.bindTexture(gl.TEXTURE_2D, tex)
             gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, cropCanvas)
@@ -510,8 +563,21 @@ void main() {
                 gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA))
             }
             gl.generateMipmap(gl.TEXTURE_2D)
+            return tex
+        }
+
+        function uploadSourceCrop(srcCanvas2, x0, y0, x1, y1) {
+            sourceTex = uploadCrop(srcCanvas2, x0, y0, x1, y1, sourceTex)
             srcOrigin = [x0, y0]
-            srcSize = [cw, ch]
+            srcSize = [Math.max(1, x1 - x0), Math.max(1, y1 - y0)]
+        }
+
+        // 「看原图」用的未修补底图：只在实际要显示原图时上传，平时不占显存
+        function uploadRawCrop(srcCanvas2, x0, y0, x1, y1, key) {
+            if (rawKey === key && rawTex) return rawTex
+            rawTex = uploadCrop(srcCanvas2, x0, y0, x1, y1, rawTex)
+            rawKey = key
+            return rawTex
         }
 
         // ===== 蒙版纹理 =====
@@ -560,6 +626,62 @@ void main() {
             gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, rw, rh, gl.RED, gl.UNSIGNED_BYTE, scratch)
             maskDataRef = data
             maskVersion++
+        }
+
+        // ===== 提亮 / 压暗笔迹纹理 =====
+        // 与蒙版同一种 R8 纹理，但值是「中性 128 ± 笔迹强度」。
+        let toneTex = null
+        let toneW = 0, toneH = 0
+        let neutralToneTex = null
+
+        function uploadTone(data, w, h, rect) {
+            if (!data || !w || !h) return
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+            if (!toneTex || toneW !== w || toneH !== h) {
+                if (toneTex) gl.deleteTexture(toneTex)
+                toneTex = gl.createTexture()
+                gl.bindTexture(gl.TEXTURE_2D, toneTex)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, data)
+                toneW = w
+                toneH = h
+                return
+            }
+            if (!rect) {
+                gl.bindTexture(gl.TEXTURE_2D, toneTex)
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.UNSIGNED_BYTE, data)
+                return
+            }
+            const x0 = Math.max(0, Math.floor(rect.x0))
+            const y0 = Math.max(0, Math.floor(rect.y0))
+            const x1 = Math.min(w, Math.ceil(rect.x1))
+            const y1 = Math.min(h, Math.ceil(rect.y1))
+            const rw = x1 - x0, rh = y1 - y0
+            if (rw <= 0 || rh <= 0) return
+            const scratch = new Uint8Array(rw * rh)
+            for (let y = 0; y < rh; y++) {
+                const src = (y0 + y) * w + x0
+                scratch.set(data.subarray(src, src + rw), y * rw)
+            }
+            gl.bindTexture(gl.TEXTURE_2D, toneTex)
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, rw, rh, gl.RED, gl.UNSIGNED_BYTE, scratch)
+        }
+
+        // 还没画过提亮 / 压暗时也要给 shader 一个合法的中性纹理
+        function ensureNeutralTone() {
+            if (neutralToneTex) return neutralToneTex
+            neutralToneTex = gl.createTexture()
+            gl.bindTexture(gl.TEXTURE_2D, neutralToneTex)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE,
+                new Uint8Array([128]))
+            return neutralToneTex
         }
 
         // ===== 中间纹理 =====
@@ -736,7 +858,9 @@ void main() {
             gl.useProgram(programs.compose.program)
             twgl.setUniforms(programs.compose, {
                 uSource: sourceTex,
+                uRaw: rawTex || sourceTex,
                 uMask: maskTex,
+                uTone: toneTex || ensureNeutralTone(),
                 uBlurP: bP.tex,
                 uBlurM: bM.tex,
                 uBlurL: bL.tex,
@@ -805,6 +929,11 @@ void main() {
                 uploadSourceCrop(srcCanvas, x0, y0, x1, y1)
                 sourceKey = key
             }
+            // 「看原图」/ 分屏左半边要的是去斑之前的样子
+            if (params.raw && params.raw !== srcCanvas &&
+                (params.identity || params.split)) {
+                uploadRawCrop(params.raw, x0, y0, x1, y1, key)
+            }
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.viewport(0, 0, vw, vh)
@@ -813,7 +942,7 @@ void main() {
             return run(view, 0, vh, [0, 0], vw, vh, radii, params, null)
         }
 
-        async function exportFull(srcCanvas, mask, maskW, maskH, params, faceW, onProgress) {
+        async function exportFull(srcCanvas, mask, maskW, maskH, tone, params, faceW, onProgress) {
             if (lost) return null
             const W = srcCanvas.width, H = srcCanvas.height
             const out = document.createElement('canvas')
@@ -827,6 +956,7 @@ void main() {
             const exGl = ex.gl
 
             ex.uploadMask(mask, maskW, maskH, null)
+            if (tone && tone.data) ex.uploadTone(tone.data, tone.width, tone.height, null)
 
             const baseW = faceW || Math.min(W, H) * 0.5
             const radii = exportRadii(baseW, params.blobScale)
@@ -893,6 +1023,8 @@ void main() {
             try {
                 if (sourceTex) gl.deleteTexture(sourceTex)
                 if (maskTex) gl.deleteTexture(maskTex)
+                if (toneTex) gl.deleteTexture(toneTex)
+                if (neutralToneTex) gl.deleteTexture(neutralToneTex)
                 if (targets) {
                     freeTargets(targets)
                     targets = null
@@ -907,10 +1039,13 @@ void main() {
             gl,
             isLost: () => lost,
             uploadMask,
+            uploadTone,
             uploadSourceCrop,
             invalidateSource: () => {
                 if (sourceTex) { gl.deleteTexture(sourceTex); sourceTex = null }
                 sourceKey = ''
+                if (rawTex) { gl.deleteTexture(rawTex); rawTex = null }
+                rawKey = ''
             },
             render,
             run,

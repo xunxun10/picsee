@@ -82,6 +82,38 @@
         ctx.closePath()
     }
 
+    // 睫毛带：眼轮廓只是「睁开的眼球」那一圈，上眼睑边缘和睫毛都在它外面。
+    // 蒙版分辨率有限，细睫毛会被降采样平均成皮肤色，靠局部亮度判不掉；
+    // 所以直接按眼高沿轮廓向外扩一圈：上方 0.50 眼高盖住上睫毛，
+    // 下方 0.30 盖住下眼睑边缘和下睫毛（比上睫毛短，又不至于占掉眼袋 / 黑眼圈）。
+    const EYE_LASH_UP = 0.50
+    const EYE_LASH_DOWN = 0.30
+
+    function traceEyeBand(ctx, pts, sx, sy, idx) {
+        let y0 = Infinity, y1 = -Infinity
+        for (const k of idx) {
+            const p = pts[k]
+            if (!p) continue
+            const y = p.y * sy
+            if (y < y0) y0 = y
+            if (y > y1) y1 = y
+        }
+        const eh = Math.max(1, y1 - y0)
+        const up = Math.max(1.5, eh * EYE_LASH_UP)
+        const down = Math.max(1, eh * EYE_LASH_DOWN)
+        // 用一个匀速外扩的描边当「膨胀」：描边中心向上偏 (up-down)/2，
+        // 于是上边缘正好外扩 up、下边缘外扩 down。
+        ctx.save()
+        ctx.translate(0, -(up - down) / 2)
+        ctx.lineWidth = up + down
+        ctx.lineJoin = 'round'
+        ctx.lineCap = 'round'
+        ctx.strokeStyle = '#fff'
+        tracePolygon(ctx, pts, sx, sy, idx)
+        ctx.stroke()
+        ctx.restore()
+    }
+
     // 脸轮廓 / 五官分别栅格化：五官洞必须在羽化之后挖掉，
     // 否则把整张蒙版一模糊，眼睛 / 眉毛 / 嘴唇的小洞又会被周围皮肤填满。
     function rasterizeFaces(faces, srcW, srcH, w, h) {
@@ -113,7 +145,12 @@
             ctx.fillStyle = '#fff'
             for (const f of faces) {
                 if (!f || !f.points) continue
-                for (const idx of [EYE_L, EYE_R, BROW_L, BROW_R, LIPS_OUTER]) {
+                for (const idx of [EYE_L, EYE_R]) {
+                    tracePolygon(ctx, f.points, sx, sy, idx)
+                    ctx.fill()
+                    traceEyeBand(ctx, f.points, sx, sy, idx)
+                }
+                for (const idx of [BROW_L, BROW_R, LIPS_OUTER]) {
                     tracePolygon(ctx, f.points, sx, sy, idx)
                     ctx.fill()
                 }

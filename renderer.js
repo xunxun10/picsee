@@ -1246,6 +1246,23 @@
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
 
+    // ============ 调色 ============
+    // 通透（去灰 / 去雾）+ 亮度 / 对比度 / 饱和度 / 色温，WebGL2 实时预览，保存按原图分辨率导出。
+    Grade.init({
+        info,
+        render,
+        invoke: API.Invoke,
+        normFromClient: imgNormFromClient,
+        editKey: (e) => ContentEdit.editKey(e),
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        // 蒙版涂抹时按住空格拖动平移：只改主界面的平移量，画布 / 底图 / 覆盖层统一跟着走
+        panBy: (dx, dy) => {
+            panX += dx
+            panY += dy
+            applyPan()
+        },
+    })
+
     // ============ 内容编辑 ============
     // 把标注 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
     // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
@@ -1348,6 +1365,10 @@
             info('正在应用磨皮，请稍候再保存')
             return
         }
+        if (Grade.isActive() && Grade.isBusy && Grade.isBusy()) {
+            info('正在应用调色，请稍候再保存')
+            return
+        }
         contentSaveBusy = true
         try {
             const c = await composeContentEdit()
@@ -1371,6 +1392,7 @@
             // 已应用但还没保存的填充结果现在写进了 edited，清除「未保存」提醒
             if (Inpaint.isActive() && Inpaint.markSaved) Inpaint.markSaved()
             if (Retouch.isActive() && Retouch.markSaved) Retouch.markSaved()
+            if (Grade.isActive() && Grade.markSaved) Grade.markSaved()
             // 覆盖的是当前文件：换版本号，之后重新打开这张图时能读到新内容（当前画面不动）
             if (overwrote) bumpFileVersion(f)
             const label = inEdited
@@ -1520,6 +1542,11 @@
         if (sub === 'retouch' && Retouch.isActive()) {
             const ok = await Retouch.paintResults(wctx)
             if (!ok) { info('磨皮结果应用失败，请稍后重试'); return null }
+        }
+        // 调色同样按原图分辨率应用到合成结果上
+        if (sub === 'grade' && Grade.isActive()) {
+            const ok = await Grade.paintResults(wctx)
+            if (!ok) { info('调色结果应用失败，请稍后重试'); return null }
         }
         // 填充预览在水印下面
         if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
@@ -3117,8 +3144,23 @@
 
     // 内容编辑期间要屏蔽的浏览 / 文件类按键：Ctrl / Alt 组合（旋转、旋转保存、打开 / 复制 /
     // 移动 / 标记 / 格式转换 / 截屏 / 浏览模式）、删除、空格（GIF）、方向键（翻页 / 平移）
+    // 文本类输入框里的 Ctrl+Z / Ctrl+Y 交给浏览器撤销文字；
+    // 数字参数框不在此列（内容编辑各模块会把它转成撤销动作）。
+    function IsTextInputEl(ae) {
+        if (!ae) return false
+        if (ae.isContentEditable || ae.tagName === 'TEXTAREA') return true
+        if (ae.tagName !== 'INPUT') return false
+        const t = (ae.type || 'text').toLowerCase()
+        return t === 'text' || t === 'search' || t === 'url' ||
+            t === 'email' || t === 'password' || t === 'tel'
+    }
+
     function IsEditLockedKey(e) {
-        if (e.ctrlKey || e.metaKey || e.altKey) return true
+        if (e.ctrlKey || e.metaKey) {
+            if ((e.code === 'KeyZ' || e.code === 'KeyY') && IsTextInputEl(document.activeElement)) return false
+            return true
+        }
+        if (e.altKey) return true
         if (e.key === 'Delete' || e.key === 'Backspace') return true
         if (e.key === ' ' || e.code === 'Space') return true
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') return true
@@ -3223,6 +3265,38 @@
         sel.addRange(range)
         e.preventDefault()
     })
+    // 点击输入框以外的地方时主动释放焦点：操作条 / 画布上的按钮大多在 mousedown
+    // 里 preventDefault（避免按钮抢焦点），浏览器因此不会让数字框失焦，之后按
+    // W / S / R 等工具键会被当成「正在输入」而全部失效。
+    document.addEventListener('pointerdown', (e) => {
+        const ae = document.activeElement
+        if (!ae) return
+        if (!(ae.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))) return
+        if (e.target === ae) return
+        // 点同一组 label（比如数字框旁边的文字）仍算在输入框上，交给浏览器聚焦
+        const label = e.target && e.target.closest ? e.target.closest('label') : null
+        if (label && label.contains(ae)) return
+        ae.blur()
+    }, true)
+    // 内容编辑操作条里的数字框按 Enter 只确认数值并释放焦点，
+    // 不再直接触发「保存整张图」；再按一次 Enter 才是保存。
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+        const ae = document.activeElement
+        if (!ae || ae.tagName !== 'INPUT' || (ae.type || '').toLowerCase() !== 'number') return
+        if (!ae.closest || !ae.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar')) return
+        e.preventDefault()
+        e.stopPropagation()
+        ae.blur()
+    }, true)
+    // 内容编辑操作条里的下拉框选完就释放焦点，避免之后按工具键还被当成在输入
+    document.addEventListener('change', (e) => {
+        const t = e.target
+        if (!t || t.tagName !== 'SELECT' || !ContentEdit.isActive()) return
+        if (!t.closest || !t.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar')) return
+        t.blur()
+    })
+
     function panImg(dx, dy) {
         panX += dx; panY += dy
         applyPan()
@@ -3291,9 +3365,9 @@
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive()) return
+        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive() || Retouch.isActive() || Grade.isActive()) return
         // 操作条上的拖动（如不透明度滑块）不能带动图片平移
-        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar')) return
+        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar')) return
         if (e.button === 0 && canPanSingle() && ctxmenu.classList.contains('hidden')) {
             dragStart = { x: e.clientX, y: e.clientY }
             VIEWPORT.classList.add('pan-active')
@@ -3304,7 +3378,7 @@
             applyPanDrag(e)
             return
         }
-        if (canPanSingle() && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive()) {
+        if (canPanSingle() && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive() && !Retouch.isActive() && !Grade.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
@@ -3498,8 +3572,9 @@
             case 'watermark':
             case 'inpaint':
             case 'liquify':
-            case 'retouch': {
-                // 五个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
+            case 'retouch':
+            case 'grade': {
+                // 右键菜单入口都进入「内容编辑」，只切换对应子模式；菜单文字保持不变
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容编辑仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 ContentEdit.start(cmd === 'drawline' ? 'draw' : cmd)
