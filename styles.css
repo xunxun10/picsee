@@ -100,6 +100,25 @@ body.content-edit #liquify-canvas { display: block; }
     display: none;
 }
 body.content-edit #liquify-overlay { display: block; }
+/* 磨皮渲染画布 / 交互覆盖层：与液化同样铺满视口，进入磨皮时由脚本隐藏底下的图片 */
+#retouch-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 2;
+    pointer-events: none;
+    display: none;
+}
+body.content-edit #retouch-canvas { display: block; }
+#retouch-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 5;
+    pointer-events: none;
+    display: none;
+}
+body.content-edit #retouch-overlay { display: block; }
 /* 水印画布：几何由脚本复制 #img-single（含缩放 / 旋转），在水印模式下接收拖动 */
 #wm-canvas {
     position: absolute;
@@ -252,12 +271,13 @@ body.cursor-none * { cursor: none !important; }
 /* 液化操作条高度会随「人脸优化」展开 / 收起变化：由 liquify.js 量出操作条底部
    写到 --liq-bar-h（已含 12px 间距），提示信息始终落在操作条下方 */
 #viewport:has(#liquify-bar:not(.hidden)) #toast { top: var(--liq-bar-h, 132px); }
+#viewport:has(#retouch-bar:not(.hidden)) #toast { top: var(--retouch-bar-h, 108px); }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
    配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
-#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar {
+#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar {
     position: absolute;
     /* 与窗口上边缘、左边缘各留一点空隙，不贴边更透气 */
     top: 14px;
@@ -280,11 +300,11 @@ body.cursor-none * { cursor: none !important; }
     /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
     touch-action: none;
 }
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint { margin-right: 4px; }
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status { cursor: move; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
-#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging {
+#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
 }
 
@@ -377,23 +397,23 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     width: max-content;
 }
 /* 操作条上的按钮：浅灰条上用白底 + 深灰描边，和条底色区分开 */
-#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn {
+#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn, #retouch-bar .btn {
     padding: 4px 8px;
     background: rgba(255, 255, 255, 0.62);
     border-color: rgba(0, 0, 0, 0.16);
     color: #333;
     vertical-align: middle;
 }
-#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
+#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
 /* 主按钮（应用 / 保存）在浅色条上仍用强调色 */
-#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary {
+#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary, #retouch-bar .btn.primary {
     background: #e8a200;
     border-color: #d29100;
     color: #fff;
 }
-#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover { background: #d29100; }
+#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover, #retouch-bar .btn.primary:hover { background: #d29100; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico {
+#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico, #retouch-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -404,11 +424,13 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     stroke-linejoin: round;
 }
 /* 回退按钮：没有可撤销的标注时置灰 */
-#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
+#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled, #retouch-bar .btn:disabled { opacity: 0.45; cursor: default; }
+#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover, #retouch-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
 /* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
 #draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #draw-bar .btn.on:hover { background: #e8a200; }
+#retouch-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#retouch-bar .btn.on:hover { background: #e8a200; }
 /* 设置面板：挂在操作条下方，颜色 / 粗细 / 字号逐行排列（block，不用 flex） */
 #draw-set-panel {
     position: absolute;
@@ -584,6 +606,7 @@ body:has(#draw-bar:not(.hidden)) #toolbar,
 body:has(#wm-bar:not(.hidden)) #toolbar,
 body:has(#inpaint-bar:not(.hidden)) #toolbar,
 body:has(#liquify-bar:not(.hidden)) #toolbar,
+body:has(#retouch-bar:not(.hidden)) #toolbar,
 body:has(#icon-mask-layer:not(.hidden)) #toolbar { display: none !important; }
 
 /* 全屏时隐藏底部状态栏，视口占满整屏 */
@@ -1961,4 +1984,124 @@ body.fullscreen #viewport { bottom: 0; }
 #edit-rail.busy .edit-rail-btn {
     pointer-events: none;
     opacity: 0.5;
+}
+
+/* ===== 磨皮操作条 ===== */
+#retouch-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    padding-right: 6px;
+}
+#retouch-bar-hint { margin-right: 8px; }
+.retouch-presets {
+    display: inline-block;
+    margin-right: 4px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.retouch-presets .btn {
+    margin-left: 0;
+    margin-right: 2px;
+    padding: 2px 8px;
+}
+.retouch-sep {
+    display: inline-block;
+    width: 1px;
+    height: 16px;
+    margin: 0 6px;
+    background: rgba(0, 0, 0, 0.12);
+    vertical-align: middle;
+}
+/* 滑块组：名字 + 轨道 + 数值。固定宽度，拖动时操作条不左右跳 */
+.retouch-field {
+    display: inline-block;
+    margin-right: 8px;
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.retouch-field input[type="range"] {
+    width: 86px;
+    height: 24px;
+    margin: 0 0 0 4px;
+    vertical-align: middle;
+    accent-color: #e8a200;
+}
+.retouch-field input[type="number"] {
+    width: 58px;
+    height: 22px;
+    margin-left: 4px;
+    padding: 0 4px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #555;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.retouch-field select {
+    width: 58px;
+    height: 22px;
+    margin-left: 4px;
+    padding: 0 2px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #555;
+    font-size: 12px;
+    vertical-align: middle;
+}
+.retouch-val {
+    display: inline-block;
+    box-sizing: border-box;
+    width: 28px;
+    height: 18px;
+    margin-left: 3px;
+    padding: 0 2px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #555;
+    font-variant-numeric: tabular-nums;
+    line-height: 16px;
+    text-align: center;
+    vertical-align: middle;
+}
+#retouch-status {
+    display: inline-block;
+    width: 230px;
+    margin-right: 6px;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+/* 第二行（更多）：匀肤 / 去油光 / 笔刷大小 + 识别结果 */
+.retouch-row {
+    display: block;
+    margin-top: 5px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(0, 0, 0, 0.12);
+    white-space: normal;
+}
+#retouch-detect-state {
+    display: inline-block;
+    margin-right: 8px;
+    color: #888;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
+.retouch-tip {
+    color: #999;
+    font-size: 11px;
+    line-height: 24px;
+    vertical-align: middle;
 }

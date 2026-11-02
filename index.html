@@ -25,6 +25,9 @@
       <!-- 液化：渲染画布（WebGL2 或 2D 兜底）与交互覆盖层（画笔圈 / 冻结蒙版 / 网格） -->
       <canvas id="liquify-canvas"></canvas>
       <canvas id="liquify-overlay"></canvas>
+      <!-- 磨皮：渲染画布与交互覆盖层；进入磨皮时由脚本隐藏底下的图片与内容编辑底图 -->
+      <canvas id="retouch-canvas"></canvas>
+      <canvas id="retouch-overlay"></canvas>
     </div>
     <!-- 漫画模式：纵向多图 -->
     <div id="stage-cartoon"></div>
@@ -40,8 +43,9 @@
       <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
       <button class="edit-rail-btn" data-sub="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全" aria-label="内容填充"><svg class="ico"><use href="#ico-fill" /></svg></button>
       <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻，以及人脸识别微调五官" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
+      <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，自动做双曲线明暗均衡；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
       <span class="edit-rail-sep" aria-hidden="true"></span>
-      <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter，按原图分辨率输出到原图目录的 edited 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
+      <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter / Ctrl+S，按原图分辨率输出到原图目录的 edited 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="edit-rail-btn edit-rail-exit" id="edit-exit" title="退出内容编辑（Esc，未保存的编辑会被丢弃）" aria-label="退出内容编辑"><svg class="ico"><use href="#ico-exit" /></svg></button>
     </div>
 
@@ -127,6 +131,13 @@
       <symbol id="ico-liquify" viewBox="0 0 24 24">
         <path d="M12 3.5c3.1 3.7 5.5 6.7 5.5 10a5.5 5.5 0 0 1-11 0c0-3.3 2.4-6.3 5.5-10z" />
         <path d="M9.5 14.5c.4 1.1 1.3 1.8 2.5 1.9" />
+      </symbol>
+      <!-- 磨皮：脸轮廓 + 小闪光，和液化的水滴图标区分 -->
+      <symbol id="ico-retouch" viewBox="0 0 24 24">
+        <circle cx="11" cy="11.5" r="6.4" />
+        <path d="M8.6 9.7h.01M13.4 9.7h.01" />
+        <path d="M8.8 13.1c.6.7 1.3 1 2.2 1s1.6-.3 2.2-1" />
+        <path d="M19.2 2.8l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z" />
       </symbol>
       <symbol id="ico-liq-forward" viewBox="0 0 24 24">
         <path d="M4 19c4.5-1.4 6.6-3.6 8.4-6.6C14 9.6 15.4 7 18.5 5.2" />
@@ -367,6 +378,77 @@
         <button class="btn" id="liquify-face-close" title="收起人脸优化（滑块值、已识别的人脸和已做的调整都保留）" aria-label="收起人脸优化"><svg class="ico"><use href="#ico-collapse" /></svg></button>
       </div>
     </div>
+
+    <!-- 磨皮操作条：预设 + 磨皮 / 质感两个主滑块 + 对比 / 分屏 / 范围 + 补涂 / 恢复；
+         匀肤、去油光、笔刷大小放在「更多」里，默认不占位置 -->
+    <div id="retouch-bar" class="hidden">
+      <span id="retouch-bar-hint" title="按住拖动操作条，双击回到顶部居中">磨皮</span>
+      <span class="retouch-presets" role="group" aria-label="磨皮预设">
+        <button class="btn retouch-preset" data-preset="natural" title="自然（1）：保留质感，适合日常人像">自然</button>
+        <button class="btn retouch-preset" data-preset="standard" title="标准（2）：更均匀一些，适合半身 / 合影">标准</button>
+        <button class="btn retouch-preset" data-preset="fine" title="精致（3）：更强，适合特写；建议配合对比检查质感">精致</button>
+      </span>
+      <span class="retouch-sep" aria-hidden="true"></span>
+      <label class="retouch-field" title="磨皮强度：压掉皮肤上的斑块层，并自动去小斑点 / 痘印，相当于 PS 双曲线的局部提亮 / 压暗；0 为关闭">
+        <span>磨皮</span>
+        <input type="range" id="retouch-strength" min="0" max="100" step="1" value="35" aria-label="磨皮强度">
+        <span class="retouch-val" id="retouch-strength-val">35</span>
+      </label>
+      <label class="retouch-field" title="质感：毛孔 / 绒毛的保留比例；调到 0 会明显塑料，建议 50 以上">
+        <span>质感</span>
+        <input type="range" id="retouch-texture" min="0" max="100" step="1" value="65" aria-label="质感保留">
+        <span class="retouch-val" id="retouch-texture-val">65</span>
+      </label>
+      <span id="retouch-status" title="当前状态 / 操作提示">正在准备磨皮…</span>
+      <div class="retouch-row" id="retouch-main-row">
+        <button class="btn" id="retouch-compare" title="按住查看磨皮前的原图（也可以按住 \ 键），松开回到当前效果" aria-label="对比原图"><svg class="ico"><use href="#ico-view" /></svg></button>
+        <button class="btn" id="retouch-split" aria-pressed="false" title="分屏对比：左边原图、右边磨皮，拖动中间竖线；再点一次关闭" aria-label="分屏对比"><svg class="ico"><use href="#ico-choose" /></svg></button>
+        <button class="btn" id="retouch-mask" aria-pressed="false" title="显示 / 隐藏当前皮肤范围（M），绿色为会被磨皮的区域" aria-label="显示范围"><svg class="ico"><use href="#ico-ellipse" /></svg></button>
+        <button class="btn" id="retouch-fit" aria-pressed="false" title="缩小到整张图，检查整体效果（0）" aria-label="全图"><svg class="ico"><use href="#ico-liq-fit" /></svg></button>
+        <button class="btn" id="retouch-scan" aria-pressed="false" title="查斑：标出自动判定为斑点的位置（红点），方便用「修复」逐个处理；再点一次关闭" aria-label="查斑">查斑</button>
+        <span class="retouch-sep" aria-hidden="true"></span>
+        <button class="btn" id="retouch-add" aria-pressed="true" title="补涂：在皮肤上粗涂，只把颜色接近的像素加进范围；漏掉的脖子 / 手臂用这个" aria-label="补涂">补涂</button>
+        <button class="btn" id="retouch-protect" aria-pressed="false" title="恢复：涂出不想磨的地方（头发、痣、衣领、背景），这块保持原样；按住 Alt 临时反向（变成补涂）" aria-label="恢复">恢复</button>
+        <button class="btn" id="retouch-heal" aria-pressed="false" title="修复：在斑点上点一下，自动圈出范围并做内容填充修补（不依赖皮肤蒙版，脖子 / 手臂也能点）" aria-label="修复">修复</button>
+        <span class="retouch-sep" aria-hidden="true"></span>
+        <button class="btn" id="retouch-undo" title="撤销一步（Ctrl+Z）" aria-label="撤销"><svg class="ico"><use href="#ico-undo" /></svg></button>
+        <button class="btn" id="retouch-redo" title="重做一步（Ctrl+Shift+Z）" aria-label="重做"><svg class="ico"><use href="#ico-redo" /></svg></button>
+        <button class="btn" id="retouch-reset" title="恢复自然预设并清空手绘范围" aria-label="全部还原"><svg class="ico"><use href="#ico-clear" /></svg></button>
+        <span class="retouch-sep" aria-hidden="true"></span>
+        <button class="btn" id="retouch-redetect" title="重新识别人脸（模型只在第一次时加载；换图或液化后再进来会自动重识）" aria-label="重新识别人脸"><svg class="ico"><use href="#ico-liq-face-scan" /></svg></button>
+        <button class="btn" id="retouch-more" aria-pressed="false" title="更多：匀肤 / 去油光 / 笔刷大小" aria-label="更多">更多</button>
+      </div>
+      <div class="retouch-row hidden" id="retouch-more-row">
+        <label class="retouch-field" title="匀肤：把皮肤上的红一块 / 黄一块的颜色斑块抹匀，不改变明暗">
+          <span>匀肤</span>
+          <input type="range" id="retouch-chroma" min="0" max="100" step="1" value="25" aria-label="匀肤">
+          <span class="retouch-val" id="retouch-chroma-val">25</span>
+        </label>
+        <label class="retouch-field" title="去油光：只压皮肤里的高光（额头 / 鼻头），0 为关闭；太高会失去立体感">
+          <span>去油光</span>
+          <input type="range" id="retouch-oil" min="0" max="100" step="1" value="0" aria-label="去油光">
+          <span class="retouch-val" id="retouch-oil-val">0</span>
+        </label>
+        <label class="retouch-field" title="笔刷直径（原图像素），也可以用 Ctrl + 滚轮或 [ / ] 调整">
+          <span>笔刷</span>
+          <input type="number" id="retouch-size" min="20" max="1200" step="10" value="200" aria-label="笔刷大小">
+        </label>
+        <label class="retouch-field" title="修复笔刷直径（原图像素）：点一下时用来估计斑点的最大范围，[ / ] 或 Ctrl + 滚轮调整">
+          <span>修复</span>
+          <input type="number" id="retouch-heal-size" min="8" max="400" step="2" value="36" aria-label="修复笔刷大小">
+        </label>
+        <label class="retouch-field" title="斑块尺度：小 = 只压很细的不均；大 = 连大片淡淡的色沉也一起匀掉（太大可能压掉真实的明暗结构）">
+          <span>斑块</span>
+          <select id="retouch-blob" aria-label="斑块尺度">
+            <option value="0">小</option>
+            <option value="1" selected>中</option>
+            <option value="2">大</option>
+          </select>
+        </label>
+        <span id="retouch-detect-state">未识别到人脸</span>
+        <span class="retouch-tip">按住 \ 对比 · M 看范围 · H 修复 · 空格拖动平移 · 滚轮缩放 · 1 / 2 / 3 预设</span>
+      </div>
+    </div>
   </div>
 
   <!-- 区域选择(截屏)遮罩：窗口级覆盖并置顶，避免被工具栏/菜单/浏览区交互干扰 -->
@@ -438,6 +520,7 @@
     <div class="cm-item" data-cmd="watermark">添加水印</div>
     <div class="cm-item" data-cmd="inpaint">内容填充</div>
     <div class="cm-item" data-cmd="liquify">液化修复</div>
+    <div class="cm-item" data-cmd="retouch">人像磨皮</div>
     <div class="cm-sep"></div>
     <div class="cm-item cm-parent">图片处理<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
@@ -995,7 +1078,7 @@
 
           <div class="help-item">
             <div class="help-item-title">保存与退出</div>
-            <p>左侧图标列下方是统一的「保存」「退出」，四个子模式共用；各子模式自己的按钮在窗口顶部居中显示。<kbd>Enter</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」），<kbd>Esc</kbd> 退出内容编辑。</p>
+            <p>左侧图标列下方是统一的「保存」「退出」，四个子模式共用；各子模式自己的按钮在窗口顶部居中显示。<kbd>Enter</kbd> 或 <kbd>Ctrl+S</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」，<kbd>Ctrl+S</kbd> 照常保存，有未应用的遮罩时会给出提示），<kbd>Esc</kbd> 退出内容编辑。</p>
             <p>保存会按原图分辨率把当前编辑结果写入原图目录的 <code>edited</code> 子文件夹；图片本身已在 <code>edited</code> 里时直接覆盖原文件。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG。</p>
           </div>
 
@@ -1188,6 +1271,9 @@
   <script src="render/liquify-gl.js"></script>
   <script src="render/face-liquify.js"></script>
   <script src="render/liquify.js"></script>
+  <script src="render/skin-mask.js"></script>
+  <script src="render/retouch-gl.js"></script>
+  <script src="render/retouch.js"></script>
   <script src="render/draw.js"></script>
   <script src="render/watermark.js"></script>
   <script src="render/inpaint.js"></script>

@@ -2414,6 +2414,9 @@
             else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 if (hook && hook.editKey && hook.editKey(e)) return
             }
+            else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
+                if (hook && hook.editKey && hook.editKey(e)) return
+            }
         })
         syncParams()
     }

@@ -30,19 +30,20 @@
 //   ContentEdit.currentSub()       当前子模式：'draw' / 'watermark' / 'inpaint'
 //   ContentEdit.getBaseCanvas()    已提交效果的底图（原图分辨率）
 //   ContentEdit.sync()             图片几何变化后同步底图画布位置
-//   ContentEdit.editKey(e)         操作条内的 Enter / Esc 统一交给内容编辑处理
+//   ContentEdit.editKey(e)         操作条内的 Enter / Ctrl+S / Esc 统一交给内容编辑处理
 //   ContentEdit.save()             统一保存（实际合成在 hook.save 里）
 //   ContentEdit.requestExit(opts)  请求退出（填充有未保存结果时先确认）
 //   ContentEdit.exit(silent)       直接退出（silent=true 时由调用方负责重绘）
 (function (root) {
     'use strict'
 
-    const SUBS = ['draw', 'watermark', 'inpaint', 'liquify']
+    const SUBS = ['draw', 'watermark', 'inpaint', 'liquify', 'retouch']
     const SUB_NAMES = {
         draw: '标注',
         watermark: '添加水印',
         inpaint: '内容填充',
         liquify: '液化',
+        retouch: '磨皮',
     }
 
     let hook = null
@@ -50,7 +51,7 @@
     let starting = false
     let startToken = 0
     let sub = 'draw'
-    let started = { draw: false, watermark: false, inpaint: false, liquify: false }
+    let started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
     let saveBusy = false
     let exiting = false
     let switching = false
@@ -92,6 +93,7 @@
         base.style.display = img.style.display === 'none' ? 'none' : 'block'
         // 液化的画布与视口等大，几何变化后要重算视图 / 重传源纹理
         if (started.liquify && root.Liquify && Liquify.isActive()) Liquify.sync()
+        if (started.retouch && root.Retouch && Retouch.isActive()) Retouch.sync()
     }
 
     function clearBase() {
@@ -128,6 +130,15 @@
             }
             Liquify.exit(true)
             started.liquify = false
+        } else if (sub === 'retouch' && started.retouch && Retouch.isActive()) {
+            if (Retouch.hasEffect()) {
+                info('正在应用磨皮…')
+                const ok = await Retouch.paintResults(base.getContext('2d'))
+                if (!ok) info('磨皮结果应用失败，本次效果已丢弃')
+                else if (Retouch.markCommitted) Retouch.markCommitted()
+            }
+            Retouch.exit(true)
+            started.retouch = false
         }
         sync()
     }
@@ -138,12 +149,14 @@
         else if (name === 'watermark') Watermark.setEnabled(on)
         else if (name === 'inpaint') Inpaint.setEnabled(on)
         else if (name === 'liquify') Liquify.setEnabled(on)
+        else if (name === 'retouch') Retouch.setEnabled(on)
     }
     function showModuleBar(name, on) {
         if (name === 'draw') Draw.showBar(on)
         else if (name === 'watermark') Watermark.showBar(on)
         else if (name === 'inpaint') Inpaint.showBar(on)
         else if (name === 'liquify') Liquify.showBar(on)
+        else if (name === 'retouch') Retouch.showBar(on)
     }
     // 第一次进入某个子模式时启动它；之后切换只开关指针事件与操作条
     function ensureStarted(name) {
@@ -175,6 +188,20 @@
                 if (active && sub === 'liquify') {
                     info('液化不可用，已切换到标注')
                     // 可能在 switchTo 内部调用到这里，延迟一拍再切，避免被 switching 标记挡住
+                    setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
+                }
+            }
+            return
+        }
+        if (name === 'retouch') {
+            // 同样以「已压平的底图」为源图；start 内部异步识别人脸，先同步返回是否可用
+            const ok = Retouch.start(base)
+            Retouch.setEnabled(name === sub)
+            Retouch.showBar(name === sub)
+            if (!ok) {
+                started.retouch = false
+                if (active && sub === 'retouch') {
+                    info('磨皮不可用，已切换到标注')
                     setTimeout(() => { switchTo('draw').catch(() => {}) }, 0)
                 }
             }
@@ -227,7 +254,7 @@
         starting = true
         exiting = false
         sub = next
-        started = { draw: false, watermark: false, inpaint: false, liquify: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
         const token = ++startToken
         document.body.classList.add('content-edit')
         if (rail) rail.classList.remove('hidden')
@@ -296,10 +323,12 @@
         if (rail) rail.classList.add('hidden')
         if (started.inpaint && Inpaint.isActive()) Inpaint.exit(true)
         if (started.liquify && Liquify.isActive()) Liquify.exit(true)
+        if (started.retouch && Retouch.isActive()) Retouch.exit(true)
         if (started.draw && Draw.isActive()) Draw.exit(true)
         if (started.watermark && Watermark.isActive()) Watermark.exit(true)
-        started = { draw: false, watermark: false, inpaint: false, liquify: false }
+        started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false }
         clearBase()
+        if (Retouch.resetCommitted) Retouch.resetCommitted()
         if (hook && hook.onExit) hook.onExit()
         if (!silent) {
             if (hook && hook.render) hook.render()
@@ -318,6 +347,9 @@
                 if (!ok) return false
             } else if (started.liquify && Liquify.isActive()) {
                 const ok = await Liquify.requestExit({ silent: true })
+                if (!ok) return false
+            } else if (started.retouch && Retouch.isActive()) {
+                const ok = await Retouch.requestExit({ silent: true })
                 if (!ok) return false
             }
         } finally {
@@ -339,10 +371,17 @@
     }
 
     // ===== 操作条内的键盘 =====
-    // 水印 / 填充操作条会 stopPropagation，所以由它们把 Enter / Esc 转到这里。
+    // 水印 / 填充操作条会 stopPropagation，所以由它们把 Enter / Ctrl+S / Esc 转到这里。
     // 填充子模式的 Enter 仍然是「应用 / 粘贴」，交给填充模块自己处理。
     function editKey(e) {
         if (!active || !e) return false
+        // Ctrl+S 与 Enter 等效（填充子模式的 Enter 仍是「应用 / 粘贴」，
+        // 未应用的笔迹由保存流程提示，不会悄悄丢掉）
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
+            e.preventDefault()
+            save()
+            return true
+        }
         if (e.key === 'Escape') {
             e.preventDefault()
             requestExit()

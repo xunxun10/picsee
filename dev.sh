@@ -5,6 +5,8 @@ S_DIR=$(dirname $(readlink -m $0))
 PKG="$S_DIR/package.json"
 # 打包：所有平台统一按最大 199MB 分片
 SPLIT_SIZE="199m"
+# 编译结束后先等待的秒数（Windows 上构建产物的文件句柄释放需要一点时间，避免打包时 mv 报 Permission denied）
+POST_BUILD_WAIT="3"
 
 function Info(){
     echo -e "\033[32m`date '+%Y-%m-%d %H:%M:%S'` Info: $1\033[0m";
@@ -183,6 +185,40 @@ function build(){
 
 # ===== 打包（构建 + 压缩） =====
 
+# 重命名文件/目录（带重试）。
+# Windows 上构建刚结束时，win-unpacked 里的 exe/dll 仍可能被杀毒软件扫描或残留子进程短暂占用，
+# 立即 mv 会报 "Permission denied"（移动目录要求目录内所有文件都没有被打开），稍等后重试即可成功。
+# $1=源路径，$2=目标路径，$3=最大尝试次数（默认 4），$4=重试间隔秒数（默认 5）
+function _mv_retry(){
+    local src=$1
+    local dst=$2
+    local max_tries=${3:-4}
+    local interval=${4:-5}
+    local i=1
+
+    # 目标目录已存在时 mv 会变成移动到目录内部，先清掉
+    if [ -d "$dst" ]; then
+        rm -rf "$dst"
+    fi
+
+    while [ $i -le $max_tries ]; do
+        if mv "$src" "$dst" 2>/dev/null; then
+            # 同名目录已存在等情况下 mv 可能只是把源移进目标目录内部，需确认源已消失
+            [ -e "$src" ] && continue
+            if [ $i -gt 1 ]; then
+                Info "重命名 $src 成功（第 $i 次尝试）"
+            fi
+            return 0
+        fi
+        if [ $i -lt $max_tries ]; then
+            Info "重命名 $src 失败（第 $i/$max_tries 次），${interval}s 后重试（文件可能仍被占用）..."
+            sleep "$interval"
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
 # 用 7za 按分片大小压缩并做单分卷兜底重命名。
 # $1=zip 名（不含扩展），$2=待压缩目录，$3=分片大小（如 199m）。成功返回 0，失败返回 1。
 function _zip_pack(){
@@ -198,7 +234,10 @@ function _zip_pack(){
 
     # 兜底：仅一个分卷时重命名为普通 .zip
     if [ -f "$zname.zip.001" ] && [ ! -f "$zname.zip.002" ]; then
-        mv "$zname.zip.001" "$zname.zip"
+        _mv_retry "$zname.zip.001" "$zname.zip" || {
+            Error "重命名 $zname.zip.001 失败"
+            return 1
+        }
         Info "仅一个分卷，已重命名为 $zname.zip"
     fi
     return 0
@@ -216,6 +255,10 @@ function pack(){
     Info "开始执行 $BUILD_CMD ..."
     cd "$S_DIR" && _ensure_native_arch && $BUILD_CMD
     CheckOption "$BUILD_CMD 执行失败"
+
+    # 构建刚结束时 exe/dll 可能仍被杀毒软件或残留子进程占用，先等待再打包
+    Info "等待 ${POST_BUILD_WAIT}s，让构建产物的文件句柄释放..."
+    sleep "$POST_BUILD_WAIT"
 
     # 打包：按 $SPLIT_SIZE 分片
     local split_size="$SPLIT_SIZE"
@@ -236,9 +279,9 @@ function pack(){
     if [ "$PLATFORM" == "arm" ]; then
         # ARM64: 分片 zip 压缩
         Info "开始将 $BUILD_DIR 打包为 $OUTPUT_NAME-$version.zip（按 ${split_size} 分片）..."
-        mv "$BUILD_DIR" "$OUTPUT_NAME" &&
+        _mv_retry "$BUILD_DIR" "$OUTPUT_NAME" &&
             _zip_pack "$OUTPUT_NAME-$version" "$OUTPUT_NAME" "$split_size" &&
-            mv "$OUTPUT_NAME" "$BUILD_DIR" &&
+            _mv_retry "$OUTPUT_NAME" "$BUILD_DIR" &&
             Info "已打包为 $OUTPUT_NAME-$version.zip 及分片文件"
         CheckOption "打包 $OUTPUT_NAME 失败"
 
@@ -248,15 +291,16 @@ function pack(){
     else
         # Windows/Linux x86: 分片 zip 压缩
         # 用 mv 代替拷贝（同一磁盘内即重命名，大目录不用整体复制），压缩完再改回原名，
-        # 保证后续 incr 仍能找到 dist/$BUILD_DIR；压缩失败时也要先改回，避免产物目录丢失
+        # 保证后续 incr 仍能找到 dist/$BUILD_DIR；压缩失败时也要先改回，避免产物目录丢失。
+        # 构建刚结束时文件可能仍被占用，统一走 _mv_retry 重试
         Info "开始将 $BUILD_DIR 打包为 $OUTPUT_NAME-$version.zip（按 ${split_size} 分片）..."
         local zip_ok=1
-        mv "$BUILD_DIR" "$OUTPUT_NAME" || {
+        _mv_retry "$BUILD_DIR" "$OUTPUT_NAME" || {
             Error "重命名 $BUILD_DIR 失败"
             exit 1
         }
         _zip_pack "$OUTPUT_NAME-$version" "$OUTPUT_NAME" "$split_size" || zip_ok=0
-        mv "$OUTPUT_NAME" "$BUILD_DIR"
+        _mv_retry "$OUTPUT_NAME" "$BUILD_DIR"
         if [ "$zip_ok" -ne 1 ]; then
             Error "打包 $OUTPUT_NAME 失败"
             exit 1

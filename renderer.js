@@ -1231,6 +1231,21 @@
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
     })
 
+    // ============ 磨皮 ============
+    // 自动识别人脸 + 自适应肤色生成蒙版，WebGL2 实时预览；保存时按原图分辨率导出。
+    // 同样以内容编辑底图为源图，笔刷 / 滑块都按原图像素计。
+    Retouch.init({
+        info,
+        render,
+        invoke: API.Invoke,
+        currentFile,
+        angle: () => fmtAngle(State.curAngle),
+        viewW,
+        viewH,
+        editKey: (e) => ContentEdit.editKey(e),
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+    })
+
     // ============ 内容编辑 ============
     // 把标注 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
     // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
@@ -1329,6 +1344,10 @@
             info('还有未应用的遮罩，请先点「应用」或回退撤销')
             return
         }
+        if (Retouch.isActive() && Retouch.isBusy && Retouch.isBusy()) {
+            info('正在应用磨皮，请稍候再保存')
+            return
+        }
         contentSaveBusy = true
         try {
             const c = await composeContentEdit()
@@ -1351,6 +1370,7 @@
             }
             // 已应用但还没保存的填充结果现在写进了 edited，清除「未保存」提醒
             if (Inpaint.isActive() && Inpaint.markSaved) Inpaint.markSaved()
+            if (Retouch.isActive() && Retouch.markSaved) Retouch.markSaved()
             // 覆盖的是当前文件：换版本号，之后重新打开这张图时能读到新内容（当前画面不动）
             if (overwrote) bumpFileVersion(f)
             const label = inEdited
@@ -1495,6 +1515,11 @@
         if (sub === 'liquify' && Liquify.isActive()) {
             const ok = await Liquify.paintResults(wctx)
             if (!ok) { info('液化结果应用失败，请稍后重试'); return null }
+        }
+        // 磨皮同样先按原图分辨率应用到底图上
+        if (sub === 'retouch' && Retouch.isActive()) {
+            const ok = await Retouch.paintResults(wctx)
+            if (!ok) { info('磨皮结果应用失败，请稍后重试'); return null }
         }
         // 填充预览在水印下面
         if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
@@ -3122,6 +3147,13 @@
         // 内容编辑：Enter 统一保存，Esc 退出（填充有未保存结果时先确认）。
         // 各子操作条里的按键已转给 ContentEdit.editKey；这里兜底其余情况。
         if (ContentEdit.isActive()) {
+            // Ctrl+S 与 Enter 等效：浏览模式下的「旋转后保存」在编辑期间已被屏蔽，
+            // 这里让习惯按 Ctrl+S 的用户也能直接保存当前编辑结果
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
+                e.preventDefault()
+                ContentEdit.save()
+                return
+            }
             if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 // 填充子模式 Enter 是「应用 / 粘贴」，交给填充模块自己处理
                 if (ContentEdit.currentSub() === 'inpaint') { e.preventDefault(); Inpaint.enterKey(); return }
@@ -3465,8 +3497,9 @@
             case 'drawline':
             case 'watermark':
             case 'inpaint':
-            case 'liquify': {
-                // 四个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
+            case 'liquify':
+            case 'retouch': {
+                // 五个入口都进入「内容编辑」，只切换对应子模式；右键菜单文字保持不变
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容编辑仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
                 ContentEdit.start(cmd === 'drawline' ? 'draw' : cmd)

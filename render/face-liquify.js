@@ -15,7 +15,8 @@
 (function (root) {
     'use strict'
 
-    const BASE = 'picsee-asset://mediapipe'
+    // 测试页可用 window.PICSEE_MEDIAPIPE_BASE 指向本地 HTTP 目录；应用内保持只读协议
+    const BASE = (root.PICSEE_MEDIAPIPE_BASE || 'picsee-asset://mediapipe')
     const MODEL_PATH = BASE + '/face_landmarker.task'
     const DETECT_MAX = 512      // 检测输入长边；再大对关键点精度没有帮助，只会更慢
     const NUM_FACES = 4         // 多人照片：一次多检出几张，再按框选区域挑一张
@@ -381,9 +382,9 @@
         return a > 0 ? (w * h) / a : 0
     }
 
-    // 返回脸对象；没有脸返回 null。onStatus 用于把加载进度显示到操作条上。
-    // opts.region = { x0, y0, x1, y1 }（图像像素）时只在框选区域内识别并挑最匹配的一张。
-    async function detect(src, opts, onStatus) {
+    // 返回全部脸对象（按面积从大到小）；没有脸返回空数组。
+    // 磨皮等功能需要多张脸，液化则只取其中一张，所以拆出这个公共入口。
+    async function detectFaces(src, opts, onStatus) {
         if (typeof opts === 'function') { onStatus = opts; opts = null }
         const region = (opts && opts.region) || null
         if (!src || !src.width) throw new Error('图片尚未准备好')
@@ -405,12 +406,19 @@
             const f = buildFace(pts)
             if (f) faces.push(f)
         }
+        // 多人时按面积从大到小，调用方取第一张就是主脸
+        faces.sort((a, b) => boxArea(b.box) - boxArea(a.box))
+        return faces
+    }
+
+    // 返回脸对象；没有脸返回 null。onStatus 用于把加载进度显示到操作条上。
+    // opts.region = { x0, y0, x1, y1 }（图像像素）时只在框选区域内识别并挑最匹配的一张。
+    async function detect(src, opts, onStatus) {
+        if (typeof opts === 'function') { onStatus = opts; opts = null }
+        const region = (opts && opts.region) || null
+        const faces = await detectFaces(src, opts, onStatus)
         if (!faces.length) return null
-        if (!region) {
-            // 整图：多人时取最大的一张，行为稳定（界面会提示多人照片建议先框选）
-            faces.sort((a, b) => boxArea(b.box) - boxArea(a.box))
-            return faces[0]
-        }
+        if (!region) return faces[0]
         // 有框选：取与区域交集占比最高的一张；不足 60% 视为这张脸不在框内
         let best = null, bestScore = 0
         for (const f of faces) {
@@ -420,6 +428,11 @@
         return bestScore >= REGION_MIN_RATIO ? best : null
     }
 
+    // 全部人脸（磨皮 / 批量美化用）：不裁剪、不挑一张，直接返回所有检出结果。
+    async function detectAll(src, onStatus) {
+        return detectFaces(src, null, onStatus)
+    }
+
     function dispose() {
         try { if (landmarker && landmarker.close) landmarker.close() } catch (e) { /* 忽略 */ }
         landmarker = null
@@ -427,7 +440,7 @@
     }
 
     root.FaceLiquify = {
-        SLIDERS, isSupported, detect, makeWarp, buildFace, dispose,
+        SLIDERS, isSupported, detect, detectAll, makeWarp, buildFace, dispose,
         BASE: BASE,
     }
 })(typeof self !== 'undefined' ? self : this)
