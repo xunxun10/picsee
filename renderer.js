@@ -279,10 +279,11 @@
         return { x: viewW() / 2 - ox + panX, y: viewH() / 2 - oy + panY }
     }
 
-    // 屏幕坐标 -> 图片归一化坐标 {nu,nv}；点击不在图片上（或图片未由 #img-single 显示）返回 null。
+    // 屏幕坐标 -> 图片归一化坐标 {nu,nv}；默认点击不在图片上（或图片未由 #img-single 显示）返回 null。
     // 用 imgSingle 的实际渲染矩形（getBoundingClientRect 已含旋转与平移）求相对元素中心的偏移，
     // 再按角度逆旋转回未旋转的图片坐标，与 singleCenter 的正向换算互逆
-    function imgNormFromClient(x, y) {
+    // allowOutside = true 时不裁剪到图片范围，用于把光源中心放到画面外
+    function imgNormCore(x, y, allowOutside) {
         if (!State.hasImage || !natW || !natH) return null
         if (State.mode !== 'NORMAL' && State.mode !== 'NOT_OVERFLOW') return null
         const r = imgSingle.getBoundingClientRect()
@@ -296,8 +297,17 @@
         if (ang === 1) { lx = dy; ly = -dx }
         else if (ang === 2) { lx = -dx; ly = -dy }
         else if (ang === 3) { lx = -dy; ly = dx }
-        if (Math.abs(lx) > w / 2 || Math.abs(ly) > h / 2) return null
+        if (!allowOutside && (Math.abs(lx) > w / 2 || Math.abs(ly) > h / 2)) return null
         return { nu: lx / w + 0.5, nv: ly / h + 0.5 }
+    }
+
+    function imgNormFromClient(x, y) {
+        return imgNormCore(x, y, false)
+    }
+
+    // 调色打光用：允许指针落在图片外，光源中心可以放到画外
+    function imgNormFromClientFree(x, y) {
+        return imgNormCore(x, y, true)
     }
 
     // 无图片（或未选择图片）时显示默认索引图：按视口等比缩放贴合，避免四周留白过大
@@ -1253,6 +1263,8 @@
         render,
         invoke: API.Invoke,
         normFromClient: imgNormFromClient,
+        // 打光时光源中心可以放到画面外
+        normFromClientFree: imgNormFromClientFree,
         editKey: (e) => ContentEdit.editKey(e),
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
         // 蒙版涂抹时按住空格拖动平移：只改主界面的平移量，画布 / 底图 / 覆盖层统一跟着走
@@ -1261,6 +1273,8 @@
             panY += dy
             applyPan()
         },
+        // 调色覆盖层上的普通滚轮缩放画面（Ctrl+滚轮留给笔刷大小）
+        zoomAt: (factor, px, py) => zoomAt(factor, px, py),
     })
 
     // ============ 内容编辑 ============
@@ -1397,7 +1411,7 @@
             if (overwrote) bumpFileVersion(f)
             const label = inEdited
                 ? fileBase(outPath)
-                : 'edited' + sp.sep + fileBase(outPath)
+                : 'edited/' + fileBase(outPath)
             info('内容编辑结果已保存：' + label + (overwrote ? '（已覆盖原文件）' : ''))
         } catch (e) {
             info('保存失败：' + ((e && e.message) || '编码或写入出错'))

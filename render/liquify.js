@@ -1784,6 +1784,9 @@
     }
 
     function hasUnsaved() { return !!(active && touched) }
+    // 本轮是否真的改变了像素（跟「有没有未保存改动」区分开）：
+    // 保存后 touched 会被清零，但场里仍然有变形，切到别的子模式时还得压平到底图。
+    function hasEffect() { return !!(active && field && field.maxDisp > 1e-4) }
     function markSaved() {
         if (!active) return
         touched = false
@@ -1806,8 +1809,8 @@
             setBtnIcon(regionBtn, '#ico-liq-whole')
         } else {
             regionBtn.classList.remove('primary')
-            regionBtn.title = '重新框选要液化的区域，确认后自动把该区域放大到窗口里'
-            regionBtn.setAttribute('aria-label', '重新框选')
+            regionBtn.title = '应用并重新框选需要液化的区域：已做的液化会保留，只限制之后的新笔迹；确认后自动放大到该区域'
+            regionBtn.setAttribute('aria-label', '应用并重新框选')
             setBtnIcon(regionBtn, '#ico-liq-region')
         }
     }
@@ -1876,7 +1879,7 @@
         const oldRegion = region            // 框选期间 region 仍是上一次的区域
         let r = selRect
         if (!r || (r.x1 - r.x0) < 8 || (r.y1 - r.y0) < 8) {
-            // 只点开「重新框选」又直接确认：保留原区域，不意外退回整图
+            // 只点开「应用并重新框选」又直接确认：保留原区域，不意外退回整图
             r = prevRegion || { x0: 0, y0: 0, x1: W, y1: H }
         }
         region = {
@@ -1904,7 +1907,7 @@
         const d = TOOL_DEFS.find((t) => t.id === tool)
         const rw = Math.round(region.x1 - region.x0), rh = Math.round(region.y1 - region.y0)
         setStatus(d ? d.name + '：' + d.hint : '')
-        if (!quiet) info('液化区域 ' + rw + '×' + rh + ' 像素，已放大到适合窗口；点「重新框选」可以换一块，点「全图」可以缩小看整体效果')
+        if (!quiet) info('液化区域 ' + rw + '×' + rh + ' 像素，已放大到适合窗口；点「应用并重新框选」可以换一块（已做的液化保留），点「全图」可以缩小看整体效果')
         // 换了区域：旧区域识别到的人脸可能已经不再对应，清空人脸数据与滑块值。
         // 已经写进场里的变形保留（和手绘笔迹一样），下次在新区里重新识别即可。
         // 脸还完整落在新区里就保留（第一次确认、以及刚按脸框选的场景），避免重复识别。
@@ -2548,7 +2551,7 @@
 
     root.Liquify = {
         init, start, exit, requestExit, isActive, isBusy, sync, setEnabled, showBar,
-        paintResults, hasUnsaved, markSaved, startWithBase: start,
+        paintResults, hasUnsaved, hasEffect, markSaved, startWithBase: start,
         debugState,
     }
 })(typeof self !== 'undefined' ? self : this)

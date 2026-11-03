@@ -360,7 +360,7 @@
       <button class="btn" id="liquify-reset" title="全部还原：清空所有液化变形与冻结蒙版（会先确认）" aria-label="全部还原"><svg class="ico"><use href="#ico-clear" /></svg></button>
       <button class="btn" id="liquify-discard" title="丢弃本轮：恢复成本轮框选确认时的样子（留在本轮选区里；之前轮次的调整保留）" aria-label="丢弃本轮" disabled><svg class="ico"><use href="#ico-restart" /></svg></button>
       <span class="liquify-sep" aria-hidden="true"></span>
-      <button class="btn" id="liquify-region" title="框选要液化的区域（拖框松手即开始）；「重新框选」可随时换一块" aria-label="重新框选"><svg class="ico"><use href="#ico-liq-region" /></svg></button>
+      <button class="btn" id="liquify-region" title="框选要液化的区域（拖框松手即开始）；「应用并重新框选」可随时换一块，已做的液化会保留" aria-label="应用并重新框选"><svg class="ico"><use href="#ico-liq-region" /></svg></button>
       <button class="btn liquify-tool" data-tool="hand" title="抓手（H）：选中后按住左键拖动平移画面；再点一次 / 再按 H / 按 Esc 回到上一个工具；中键拖动、按住空格 / Alt 拖动同效" aria-label="抓手"><svg class="ico"><use href="#ico-liq-hand" /></svg></button>
       <button class="btn" id="liquify-fit" aria-pressed="false" title="缩小到整张图，检查整体效果（0）" aria-label="全图" disabled><svg class="ico"><use href="#ico-liq-fit" /></svg></button>
       <button class="btn" id="liquify-compare" title="按住查看液化前的原图（也可以按住空格键），松开回到当前效果" aria-label="对比原图"><svg class="ico"><use href="#ico-view" /></svg></button>
@@ -481,9 +481,10 @@
       <span id="grade-status" title="当前状态 / 操作提示">先点「通透」去灰，或直接拖滑块微调</span>
       <button class="btn" id="grade-compare" title="按住查看调色前的原图（也可以按住空格键），松开回到当前效果" aria-label="对比原图">对比</button>
       <button class="btn" id="grade-reset" title="复位：所有调色滑块、光源与减弱蒙版归零" aria-label="复位">复位</button>
-      <button class="btn" id="grade-light" aria-pressed="false" title="打光：开启后在画面上拖动，按下的位置是光源中心，拖多远就是光照范围；松手放下一个光源，最多 4 个，叠加使用（B）" aria-label="打光">打光</button>
+      <button class="btn" id="grade-light" aria-pressed="false" title="打光：开启后在画面上拖动，按下的位置是光源中心，拖多远就是光照范围；中心可以放到画面外，最多 4 个光源叠加；光源种类 / 形状 / 光边可调（B）" aria-label="打光">打光</button>
       <button class="btn" id="grade-weaken" aria-pressed="false" title="减弱蒙版：开启后在画面上涂抹，涂过的地方调色 / 打光效果变弱，边缘自动羽化；涂抹时按住 Shift 临时反向（加强）（M）" aria-label="减弱蒙版">减弱</button>
       <button class="btn" id="grade-strengthen" aria-pressed="false" title="加强：把被减弱蒙版涂掉的效果涂回来，恢复完整强度；按住 Shift 涂抹临时反向（减弱）（Shift+M）" aria-label="加强">加强</button>
+      <button class="btn" id="grade-even" aria-pressed="false" title="均匀：涂抹处把蒙版的高低差抹成平滑过渡，让不同减弱量之间没有生硬的分界（笔刷越大过渡越长，反复涂更均匀）（E）" aria-label="均匀">均匀</button>
       <div class="retouch-row">
         <label class="retouch-field" title="通透：去灰 / 去雾。按画面亮度自动抬高黑场、压回白场，再补一点局部对比和饱和，让灰蒙蒙的照片重新通透；0 为关闭">
           <span>通透</span>
@@ -513,8 +514,36 @@
         <span class="retouch-tip">通透 = 去灰 / 去雾 · 按住空格或「对比」看原图 · Enter 保存 · Esc 退出</span>
       </div>
       <div class="retouch-row hidden" id="grade-light-row">
-        <span id="grade-light-hint">打光：在画面上拖动，按下的点是光源中心，拖多远就是光照范围；松手放下一个光源</span>
-        <label class="retouch-field" title="光强：光源中心的提亮幅度（0 为关闭）；高光会自动收力，多个光源叠加也不会死白">
+        <span id="grade-light-hint">打光</span>
+        <label class="retouch-field" title="灯光种类：柔光从中心向外连续变暗（中心最亮，衰减平缓）；均匀整片亮度一致；聚光中心集中；丁达尔光带放射状光束，光束比周围更亮">
+          <span>种类</span>
+          <select id="grade-light-kind" aria-label="灯光种类">
+            <option value="0">柔光</option>
+            <option value="1">均匀</option>
+            <option value="2">聚光</option>
+            <option value="3">丁达尔光</option>
+          </select>
+        </label>
+        <label class="retouch-field" title="灯光形状：圆形 / 伞形（横向椭圆柔光伞）/ 条形（细长灯条）/ 扇形（光锥）">
+          <span>形状</span>
+          <select id="grade-light-shape" aria-label="灯光形状">
+            <option value="0">圆形</option>
+            <option value="1">伞形灯</option>
+            <option value="2">条形灯</option>
+            <option value="3">扇形光</option>
+          </select>
+        </label>
+        <label class="retouch-field" title="光边：0 边缘较实，100 从中心附近就开始柔和过渡；调大后整片光更均匀">
+          <span>光边</span>
+          <input type="range" id="grade-light-edge" min="0" max="100" step="1" value="40" aria-label="光边">
+          <span class="retouch-val" id="grade-light-edge-val">40</span>
+        </label>
+        <label class="retouch-field" title="角度：旋转伞形 / 条形 / 扇形光源的朝向（圆形不受影响）">
+          <span>角度</span>
+          <input type="range" id="grade-light-angle" min="0" max="180" step="1" value="0" aria-label="角度">
+          <span class="retouch-val" id="grade-light-angle-val">0°</span>
+        </label>
+        <label class="retouch-field" title="光强：光源的提亮幅度（0 为关闭）；高光按阈值软收力，光域内部和多个光源叠加都不会死白">
           <span>光强</span>
           <input type="range" id="grade-light-strength" min="0" max="100" step="1" value="45" aria-label="光强">
           <span class="retouch-val" id="grade-light-strength-val">45</span>
@@ -526,11 +555,10 @@
         </label>
         <button class="btn" id="grade-light-undo" title="撤销上一个放置的光源（只影响打光，调色滑块保持不变）" aria-label="撤销光">撤销光</button>
         <button class="btn" id="grade-light-clear" title="清除当前所有光源（调色滑块保持不变）" aria-label="清除光">清除光</button>
-        <span class="retouch-tip">在画面上拖动确定范围 · 最多 4 个光源叠加 · B 开关打光</span>
       </div>
       <div class="retouch-row hidden" id="grade-mask-row">
-        <span id="grade-mask-hint">减弱蒙版：涂抹处效果变弱，边缘自动羽化</span>
-        <label class="retouch-field" title="笔刷大小（图像像素）：滚轮或 [ / ] 调整">
+        <span id="grade-mask-hint" title="涂抹减弱 · Shift 反向加强 · M 开关 · E 均匀 · V 查看 · Ctrl+滚轮 / [ ] 调笔刷 · 滚轮缩放">减弱蒙版：涂抹处效果变弱，边缘自动羽化</span>
+        <label class="retouch-field" title="笔刷大小（图像像素）：Ctrl+滚轮、[ / ] 调整；普通滚轮缩放画面">
           <span>笔刷</span>
           <input type="range" id="grade-mask-size" min="20" max="1200" step="10" value="300" aria-label="笔刷大小">
           <span class="retouch-val" id="grade-mask-size-val">300</span>
@@ -540,10 +568,14 @@
           <input type="range" id="grade-mask-feather" min="0" max="100" step="1" value="70" aria-label="羽化">
           <span class="retouch-val" id="grade-mask-feather-val">70</span>
         </label>
+        <label class="retouch-field" title="强度：每一笔写入的减弱量，默认 15（涂一笔减弱 15%）；同一处重复涂抹会累加，涂满后完全回到原图；只影响之后的新笔迹，已涂好的部分不变">
+          <span>强度</span>
+          <input type="range" id="grade-mask-strength" min="0" max="100" step="1" value="15" aria-label="减弱强度">
+          <span class="retouch-val" id="grade-mask-strength-val">15</span>
+        </label>
         <button class="btn" id="grade-mask-view" aria-pressed="false" title="查看蒙版：把被减弱的范围用红色标出来（V）" aria-label="查看蒙版">查看蒙版</button>
         <button class="btn" id="grade-mask-undo" title="撤销上一次减弱 / 加强涂抹（Ctrl+Z）" aria-label="撤销涂抹">撤销</button>
         <button class="btn" id="grade-mask-clear" title="清空全部减弱蒙版涂抹（调色滑块与光源保持不变）" aria-label="清空蒙版">清空</button>
-        <span class="retouch-tip">涂抹减弱 · Shift 反向加强 · M 开关 · V 查看 · 滚轮 / [ ] 调笔刷</span>
       </div>
     </div>
   </div>
@@ -1231,7 +1263,7 @@
           <div class="help-item">
             <div class="help-item-title">液化</div>
             <p>用于修脸、修形、修歪斜。提供推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻 9 个手动工具，笔刷大小、压力、密度、速率和重建方式可调，参数会被记住。</p>
-            <p><b>框选区域</b>：进入时先拖出要处理的区域，松手即自动开始并放大到该区域，区域外保持原样；不框选则按 <kbd>Enter</kbd> 或点「开始液化」处理整张图，「重新框选」可随时换一块。</p>
+            <p><b>框选区域</b>：进入时先拖出要处理的区域，松手即自动开始并放大到该区域，区域外保持原样；不框选则按 <kbd>Enter</kbd> 或点「开始液化」处理整张图，「应用并重新框选」可随时换一块（已做的液化会保留，新选区只限制之后的笔迹）。</p>
             <p><b>人脸优化</b>：点开即自动识别人脸并进入人脸模式，用滑块调整眼睛大小、眼睛高度、眼距、鼻子宽窄、嘴宽和脸型，只作用于对应五官；收起后回到手动工具，已做的调整都保留。人脸变形和手绘笔迹可以叠加，共用同一套撤销。</p>
             <p><b>查看与撤销</b>：支持逐步撤销 / 重做、全部还原（会先确认）、丢弃本轮、查看变形网格、按住 <kbd>空格</kbd> 或「对比」查看原图；「丢弃本轮」只撤销本轮改动，仍留在本轮选区里；「全图 / 回到区域」可一键缩小看整体再放大回来。</p>
             <p><b>操作</b>：滚轮以指针为中心缩放，空格 / 中键 / <kbd>Alt</kbd> 拖动或抓手工具（<kbd>H</kbd>）平移（按住 <kbd>空格</kbd> 拖动时同时显示液化前的原图），<kbd>Ctrl</kbd>+滚轮或 <kbd>[</kbd> / <kbd>]</kbd> 调整笔刷大小，支持数位板压感。退出液化不会影响原来的浏览视图。</p>
@@ -1240,8 +1272,8 @@
           <div class="help-item">
             <div class="help-item-title">调色（通透 / 打光 / 减弱蒙版）</div>
             <p><b>通透</b>：去灰 / 去雾的一键修复。程序按画面亮度直方图自动找出黑白场，把灰蒙蒙照片抬高的黑场裁掉，再补一点局部对比和饱和。点「通透」一键设为 45，也可以用滑块继续微调（0 为关闭）；其余滑块是亮度、对比度、饱和度和色温。</p>
-            <p><b>打光</b>：点「打光」或按 <kbd>B</kbd>，在画面上拖动 —— 按下的位置是光源中心，拖多远就是光照范围，松手放下一个光源，最多叠加 4 个，可以用来补侧光、眼神光或轮廓光。拖动时实时预览，松手前按 <kbd>Esc</kbd> 取消；「光强」「光温」调整力度与冷暖，「撤销光」移除最后一个、「清除光」移除全部光源。提亮在线性光里做乘法，保留肤色、毛孔和纹理，高光会自动收力，不会把脸打糊、打白。</p>
-            <p><b>减弱蒙版</b>：点「减弱」或按 <kbd>M</kbd>，在画面上涂抹，涂过的地方调色 / 打光效果会平滑淡回原图，适合留住皮肤、眼睛和主体；「加强」反向涂抹，把涂多的部分恢复到完整效果。涂抹时按住 <kbd>Shift</kbd> 临时反向。笔刷大小用滚轮或 <kbd>[</kbd> / <kbd>]</kbd> 调整，「羽化」控制边缘过渡（默认 70，内圈实心、外圈平滑衰减）；「查看蒙版」或 <kbd>V</kbd> 用红色标出被减弱的范围，<kbd>Ctrl+Z</kbd> 撤销上一笔，「清空」移除全部涂抹。蒙版只影响效果强度，不会改变原图透明区域。</p>
+            <p><b>打光</b>：点「打光」或按 <kbd>B</kbd>，在画面上拖动 —— 按下的位置是光源中心，拖多远就是光照范围，松手放下一个光源，最多叠加 4 个，可以用来补侧光、眼神光或轮廓光。打光时覆盖层会在画面四周多出一圈，光源中心可以直接放到画面外（窗光、太阳、背景灯）；放下后拖中心可继续移动，拖外圈可改半径。<b>种类</b>可选柔光（从中心向外连续变暗，中心最亮但衰减平缓）、均匀（内部整片一致）、聚光、丁达尔（放射状光束）；<b>形状</b>可选圆形、伞形、条形、扇形，<b>角度</b>旋转伞形 / 条形 / 扇形；<b>光边</b>控制边缘过渡（默认 40，调小更实、调大更柔），<b>光强</b> / <b>光温</b>对所有光源生效。拖动时实时预览，松手前按 <kbd>Esc</kbd> 取消；「撤销光」移除最后一个、「清除光」移除全部光源。提亮在线性光里做乘法，保留肤色、毛孔和纹理，高光按阈值软收力，不会把脸打糊、打白，光域内部也不会出现死白。</p>
+            <p><b>减弱蒙版</b>：点「减弱」或按 <kbd>M</kbd>，在画面上涂抹，涂过的地方调色 / 打光效果会平滑淡回原图，适合留住皮肤、眼睛和主体；「加强」反向涂抹，把涂多的部分恢复到完整效果。涂抹时按住 <kbd>Shift</kbd> 临时反向。「均匀」或 <kbd>E</kbd> 是第三种笔：涂过的地方会把蒙版里高低不同的减弱量抹成平滑过渡（平均半径跟着笔刷走，笔刷越大过渡越长，反复涂更均匀），适合两种情况接缝太硬、或者想让减弱量慢慢过渡时用。笔刷大小用 <kbd>Ctrl</kbd>+滚轮或 <kbd>[</kbd> / <kbd>]</kbd> 调整（普通滚轮缩放画面），「羽化」控制边缘过渡（默认 70，内圈实心、外圈平滑衰减），「强度」是每一笔写入的减弱量（默认 15：涂一笔减弱 15%，同一处再涂一笔累加到 30%，涂满就完全回到原图；调强度只影响之后的新笔迹，已涂好的部分不变），所以蒙版上不同区域可以有不同强弱；「查看蒙版」或 <kbd>V</kbd> 用红色标出被减弱的范围，<kbd>Ctrl+Z</kbd> 撤销上一笔，「清空」移除全部涂抹。蒙版只影响效果强度，不会改变原图透明区域。</p>
             <p><b>对比与保存</b>：按住 <kbd>空格</kbd> 或「对比」查看调色前的原图，按住 <kbd>空格</kbd> 拖动可以平移画面；<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd> 保存。切换子模式时会把调色、光源和减弱蒙版一起合并到底图，再次进入调色时参数与蒙版归零。需要 WebGL2。</p>
           </div>
         </div>

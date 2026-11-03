@@ -14,8 +14,12 @@
 // 低频半径按原图尺寸换算 lod（max(W,H) * 0.035），所以 25% 预览和原图导出量到的是
 // 同一条频带，不会出现「预览挺透、导出却变平」。
 //
-// 打光：最多 4 个圆形光源，按画面宽度归一化半径；在中心保持满强度、到半径处平滑衰减到 0。
-// 提亮放在线性光里做乘法，能保留肤色和纹理；按原图亮度给高光收力，多个光源叠加也不会死白。
+// 打光：最多 4 个光源，按画面宽度归一化半径；光源中心允许落在画面外（窗外光 / 太阳光）。
+// 形状支持圆形、伞形（横向椭圆）、条形（细长灯条）、扇形（光锥），种类支持柔光、均匀、
+// 聚光与丁达尔（放射状光束）；「光边」控制从边缘开始过渡的宽度，均匀光内部是大片平场，
+// 不再只有中心亮。提亮放在线性光里做乘法，能保留肤色和纹理；按原图亮度给高光收力，
+// 再用软肩把结果压在高光阈值（显示空间约 0.94）以内，多个光源叠加、光域中心成片区域
+// 也不会出现死白。
 //
 // 减弱蒙版：和底图同比例的一张透明度画布。涂过的地方 alpha 高，shader 把调色 / 打光结果
 // 按 alpha 混回原图；笔刷的径向渐变负责羽化，预览和导出都采样同一张蒙版。
@@ -49,20 +53,83 @@ uniform vec2 uUvScale;
 
 // 减弱蒙版：涂过的地方 alpha 高，把调色 / 打光结果混回原图
 uniform sampler2D uMask;
-uniform float uMaskOn;    // 1 = 使用蒙版
-uniform float uMaskView;  // 1 = 用红色标出蒙版范围（不参与导出）
+uniform float uMaskOn;        // 1 = 使用蒙版
+uniform float uMaskView;      // 1 = 用红色标出蒙版范围（不参与导出）
 
 #define MAX_LIGHTS 4
 uniform int uLightCount;
-uniform vec2 uLightPos[MAX_LIGHTS];   // 光源中心（纹理 uv，y 向上）
+uniform vec2 uLightPos[MAX_LIGHTS];   // 光源中心（纹理 uv，y 向上；可以落在画面外）
 uniform float uLightRad[MAX_LIGHTS];  // 光照半径（相对画面宽度）
+uniform float uLightShape[MAX_LIGHTS];// 0 圆形 1 伞形 2 条形 3 扇形
+uniform float uLightKind[MAX_LIGHTS]; // 0 柔光 1 均匀 2 聚光 3 丁达尔
+uniform float uLightAngle[MAX_LIGHTS];// 形状旋转（弧度，画面顺时针为正）
 uniform float uLightStrength;         // 光强 0..1
 uniform float uLightTemp;             // 光色温 -1..1（正 = 暖）
-uniform float uAspect;                // 画面宽高比，用来把光照范围画成圆
+uniform float uLightEdge;             // 光边 0..1：越大从越靠内开始柔和过渡
+uniform float uAspect;                // 画面宽高比
 
 out vec4 fragColor;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// 单个光源的权重（0..1，未乘光强）。
+// dv 以画面宽度为单位，所以半径和覆盖层上画出的圆是同一个尺度。
+float lightProfile(vec2 dv, float rad, float shape, float kind, float angle, float edge, float phase) {
+    float ca = cos(angle);
+    float sa = sin(angle);
+    // 形状在画面里顺时针转 angle；uv 的 y 向上，坐标反向旋转后落到形状本地坐标
+    vec2 q = vec2(ca * dv.x - sa * dv.y, sa * dv.x + ca * dv.y) / max(rad, 1e-4);
+    float d;
+    float cone = 1.0;
+    if (shape < 0.5) {
+        d = length(q);
+    } else if (shape < 1.5) {
+        // 伞形：横向更宽的椭圆，像撑开的摄影伞 / 柔光伞
+        d = length(vec2(q.x, q.y * 1.38));
+    } else if (shape < 2.5) {
+        // 条形：细长灯条，适合轮廓光 / 侧逆光
+        d = length(vec2(q.x, q.y * 2.9));
+    } else {
+        // 扇形：从光源中心向外展开的光锥
+        d = length(q);
+        float a = atan(q.y, q.x + 1e-6);
+        cone = 1.0 - smoothstep(0.36, 0.62, abs(a));
+    }
+
+    float e = clamp(edge, 0.0, 1.0);
+    float f;
+    if (kind > 0.5 && kind < 1.5) {
+        // 均匀：内部一大片保持满强度，只在外圈收边，最适合补面光
+        float w = mix(0.03, 0.42, e);
+        f = 1.0 - smoothstep(1.0 - w, 1.0, d);
+    } else if (kind > 1.5 && kind < 2.5) {
+        // 聚光：中心集中，越靠外越暗
+        f = pow(max(0.0, 1.0 - d), mix(3.6, 1.15, e));
+    } else {
+        // 柔光 / 丁达尔：从中心开始连续向外衰减，中心永远是全场最亮的地方。
+        // 以前中圈是一大片 f = 1 的平场，光源放到画外、半径又大时，整张图几乎一样亮，
+        // 再叠上高光收力，靠近光源的亮部反而看不出提亮，看起来像「光跑到了远处」。
+        // 这里用 (1 - d²) 的穹顶：中心平缓、没有热点，但整块亮度单调向外下降；
+        // 「光边」越大指数越小，外圈越亮、过渡越柔。
+        float dome = max(1.0 - d * d, 0.0);
+        f = pow(dome, mix(1.5, 0.55, e));
+    }
+    f *= cone;
+
+    if (kind > 2.5 && f > 0.001) {
+        // 丁达尔：沿半径方向叠加 3 组放射状条纹。条纹以 1 为中心上下摆动（亮的地方比
+        // 平均更亮），而不是把整体压暗，这样光束才有存在感。越靠外条纹越明显。
+        float a = atan(q.y, q.x + 1e-6);
+        float ray = 1.0
+            + 0.45 * sin(a * 9.0 + 1.7 + phase)
+            + 0.24 * sin(a * 21.0 - 0.8 + phase * 1.7)
+            + 0.12 * sin(a * 43.0 + 2.4 - phase);
+        ray = clamp(ray, 0.15, 2.0);
+        float mixAmt = clamp(0.35 + d * 0.50, 0.35, 0.85);
+        f *= mix(1.0, ray, mixAmt);
+    }
+    return max(f, 0.0);
+}
 
 void main() {
     vec2 uv = uUvOffset + vUv * uUvScale;
@@ -105,36 +172,46 @@ void main() {
         c = mix(vec3(l2), c, 1.0 + uSat);
     }
 
-    // 打光：在线性光里做乘法提亮，保留肤色与纹理；高光自动收力，叠加多个光源也不发死白
+    // 打光：在线性光里做乘法提亮，保留肤色与纹理；高光按阈值收力，叠加多个光源也不发死白
     if (uLightCount > 0 && uLightStrength > 0.0001) {
         float t = clamp(uLightTemp * 0.5 + 0.5, 0.0, 1.0);
         vec3 tint = mix(vec3(0.90, 0.97, 1.10), vec3(1.10, 1.02, 0.90), t);
         vec3 acc = vec3(0.0);
         for (int i = 0; i < MAX_LIGHTS; i++) {
             if (i >= uLightCount) break;
-            vec2 dv = vec2((uv.x - uLightPos[i].x) * uAspect, uv.y - uLightPos[i].y);
-            float d = length(dv) / max(uLightRad[i], 0.0001);
-            // 中心一圈满强度，往外柔和衰减到半径处刚好为 0
-            float f = 1.0 - smoothstep(0.15, 1.0, d);
-            f = f * f;
+            // dv 以画面宽度为单位（不在画面里的中心同样成立）
+            vec2 dv = vec2(uv.x - uLightPos[i].x, (uv.y - uLightPos[i].y) / max(uAspect, 0.0001));
+            float phase = uLightPos[i].x * 11.0 + uLightPos[i].y * 17.0;
+            float f = lightProfile(dv, uLightRad[i], uLightShape[i], uLightKind[i], uLightAngle[i], uLightEdge, phase);
             acc += tint * f;
         }
-        acc = min(acc, vec3(2.0)) * uLightStrength;
+        acc = min(acc, vec3(2.4)) * uLightStrength;
         float lum = dot(c, LUMA);
-        // 越接近高光越不吃光，保住白衬衫 / 额头高光的层次
-        float protect = 1.0 - smoothstep(0.70, 1.0, lum);
+        // 越接近高光越少吃光，保住白衬衫 / 额头高光的层次；但保留一半以上，
+        // 避免亮部完全不吃光后又显得「光只落在远处」。0.8 以下的亮皮肤仍然完全吃光。
+        float protect = 1.0 - 0.5 * smoothstep(0.82, 1.0, lum);
+        // 多个光源重叠时逐步收力，避免两盏灯叠在一起直接糊成死白
+        vec3 gain = acc * protect;
+        gain = gain / (1.0 + gain * 0.25);
         vec3 lin = pow(max(c, 0.0), vec3(2.2));
-        lin *= (1.0 + acc * protect * 1.6);
-        // 极少量环境光：纯黑 / 很深的暗部也能被照亮一点，更像真实打光而不是单纯乘法
-        lin += acc * protect * 0.012;
-        c = pow(lin, vec3(1.0 / 2.2));
+        // 纯乘法提亮 + 少量环境光，先算出「想加多少」；纯黑 / 很深的暗部也能被照亮，
+        // 更像真实打光而不是单纯乘法。
+        vec3 add = lin * gain * 3.0 + gain * 0.035;
+        // 高光阈值：按通道留出到上限的余量做软肩压缩。离上限越近能加的越少，结果永远
+        // 压在阈值内（显示空间约 240/255，不会到 255），所以光域内部成片区域也不会死白，
+        // 亮部仍保留层次；原图本身已经亮过阈值的地方不再加光，白衬衫 / 天空不会被推白。
+        const float CAP = 0.94;
+        float capL = pow(CAP, 2.2);
+        vec3 head = max(vec3(capL) - lin, vec3(0.0));
+        lin += head * (1.0 - exp(-add / max(head, vec3(1e-4))));
+        c = pow(max(lin, 0.0), vec3(1.0 / 2.2));
     }
 
-    // 减弱蒙版：蒙版存的是「涂抹强度」，这里把它当作「回到原图」的比例。
-    // 边缘由画布上的径向渐变羽化，再用 LINEAR 采样，预览和导出都不会出现硬边。
+    // 减弱蒙版：蒙版 alpha 已经是「回到原图的比例」本身——每一笔写入一份固定强度，
+    // 重复涂抹会累加，所以不同区域可以有不同的强弱。这里不再乘全局强度。
     float mask = 0.0;
     if (uMaskOn > 0.5) {
-        // 蒙版画布是左上角原点，纹理 uv 的 y 向上，所以这里翻转 v
+        // 蒙版画布是左上角原点，纹理 uv 的 y 向上，所以这里翻转 v。
         mask = clamp(texture(uMask, vec2(uv.x, 1.0 - uv.y)).a, 0.0, 1.0);
         c = mix(c, src.rgb, mask);
     }
@@ -256,8 +333,12 @@ void main() {
             lightCount: gl.getUniformLocation(program, 'uLightCount'),
             lightPos: gl.getUniformLocation(program, 'uLightPos[0]'),
             lightRad: gl.getUniformLocation(program, 'uLightRad[0]'),
+            lightShape: gl.getUniformLocation(program, 'uLightShape[0]'),
+            lightKind: gl.getUniformLocation(program, 'uLightKind[0]'),
+            lightAngle: gl.getUniformLocation(program, 'uLightAngle[0]'),
             lightStrength: gl.getUniformLocation(program, 'uLightStrength'),
             lightTemp: gl.getUniformLocation(program, 'uLightTemp'),
+            lightEdge: gl.getUniformLocation(program, 'uLightEdge'),
         }
 
         let lost = false
@@ -284,6 +365,9 @@ void main() {
         let maskH = 0
         const lightPos = new Float32Array(8)
         const lightRad = new Float32Array(4)
+        const lightShape = new Float32Array(4)
+        const lightKind = new Float32Array(4)
+        const lightAngle = new Float32Array(4)
 
         function uploadSource(srcCanvas) {
             if (lost || !srcCanvas || !srcCanvas.width || !srcCanvas.height) return false
@@ -424,17 +508,27 @@ void main() {
             const n = Math.min(4, lights.length)
             lightPos.fill(0)
             lightRad.fill(0)
+            lightShape.fill(0)
+            lightKind.fill(0)
+            lightAngle.fill(0)
             for (let i = 0; i < n; i++) {
                 const L = lights[i] || {}
                 lightPos[i * 2] = L.x || 0
                 lightPos[i * 2 + 1] = L.y || 0
                 lightRad[i] = Math.max(0, L.r || 0)
+                lightShape[i] = L.shape || 0
+                lightKind[i] = L.kind || 0
+                lightAngle[i] = (L.angle || 0) * Math.PI / 180
             }
             gl.uniform1i(loc.lightCount, n)
             gl.uniform2fv(loc.lightPos, lightPos)
             gl.uniform1fv(loc.lightRad, lightRad)
+            gl.uniform1fv(loc.lightShape, lightShape)
+            gl.uniform1fv(loc.lightKind, lightKind)
+            gl.uniform1fv(loc.lightAngle, lightAngle)
             gl.uniform1f(loc.lightStrength, p.lightStrength || 0)
             gl.uniform1f(loc.lightTemp, p.lightTemp || 0)
+            gl.uniform1f(loc.lightEdge, p.lightEdge == null ? 0.4 : p.lightEdge)
             gl.uniform1f(loc.aspect, sourceH > 0 ? sourceW / sourceH : 1)
         }
 

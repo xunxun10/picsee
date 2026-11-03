@@ -2142,6 +2142,7 @@ body.fullscreen #viewport { bottom: 0; }
 #grade-bar-hint { margin-right: 8px; }
 /* 笔刷大小可以到 1200，数值框比通用的 28px 稍宽 */
 #grade-mask-size-val { width: 38px; }
+#grade-mask-strength-val { width: 32px; }
 #grade-status {
     display: inline-block;
     width: 260px;
@@ -2168,3 +2169,36 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     white-space: nowrap;
 }
+/* 打光行标题只保留「打光」，参数直接从种类开始，不再占用一整行提示 */
+#grade-light-hint {
+    max-width: none;
+    color: #444;
+    font-weight: 600;
+}
+/* 打光行的撤销 / 清除是按钮，和滑块拉开一点距离，避免看起来像行尾文字 */
+#grade-light-row .btn {
+    padding: 2px 10px;
+    background: rgba(255, 255, 255, 0.9);
+    border-color: rgba(0, 0, 0, 0.24);
+    font-size: 12px;
+}
+/* 灯光种类 / 形状下拉：和数值框同一套外观，比一排按钮更省宽度 */
+#grade-light-row select {
+    height: 22px;
+    margin-left: 4px;
+    padding: 0 2px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #555;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#grade-light-row select:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+#grade-light-kind,
+#grade-light-shape { width: 82px; }
+#grade-light-edge-val { width: 32px; }
+#grade-light-angle-val { width: 38px; }

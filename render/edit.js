@@ -123,8 +123,10 @@
             Inpaint.exit(true)
             started.inpaint = false
         } else if (sub === 'liquify' && started.liquify && Liquify.isActive()) {
-            // 还没落笔（例如停在框选阶段）时不用重绘整图
-            if (Liquify.hasUnsaved()) {
+            // 还没落笔（例如停在框选阶段）时不用重绘整图。
+            // 注意用 hasEffect 而不是 hasUnsaved：在液化里保存过一次后 touched 会清零，
+            // 但变形还在场里，直接切子模式会把它丢掉。
+            if (Liquify.hasEffect()) {
                 // 全分辨率重绘（GPU 瓦片 / CPU 分块），需要等待
                 info('正在应用液化…')
                 const ok = await Liquify.paintResults(base.getContext('2d'))
