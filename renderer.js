@@ -1290,6 +1290,8 @@
         // 把标注按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
         paintDrawToBase: (ctx, bw, bh) => paintDrawToCanvas(ctx, bw, bh),
         save: saveContentEdit,
+        // 保存已覆盖原图：退出内容编辑时重新读盘，显示磁盘上的新内容
+        onExit: reloadAfterContentEdit,
     })
 
     // ============ 保存画面 ============
@@ -1322,7 +1324,8 @@
         return false
     }
     // ============ 内容编辑统一保存 ============
-    // 输出到原图目录的 edited 子文件夹；当前图片本身就在 edited 里时直接覆盖原文件。
+    // 结果写回原图位置：保存前把原图备份到同目录的 edited 子文件夹（扩展名改变时原图移入、
+    // 结果写到同目录同名的新扩展名文件）；当前图片本身就在 edited 里时直接覆盖原文件。
     // 与保存画面不同，这里不弹保存对话框：和原来的水印 / 填充保存保持一致，一次点按直接落盘。
     function splitPathParts(p) {
         const s = String(p || '')
@@ -1335,6 +1338,109 @@
     }
     function baseNameNoExt(p) {
         return splitPathParts(p).name.replace(/\.[^.]*$/, '') || 'edited'
+    }
+    // 两个扩展名是否算同一种输出格式（jpg / jpeg 只是写法不同，原地覆盖时不能改名）
+    function sameOutputExt(file, ext) {
+        const a = getExt(file)
+        const b = String(ext || '').toLowerCase()
+        if (a === b) return true
+        const j = (x) => x === 'jpg' || x === 'jpeg'
+        return j(a) && j(b)
+    }
+    // 内容编辑保存的目标与备份计划：
+    //   - 扩展名不变：结果写回原路径，原图复制到子目录备份（已有备份时保留最早的原图）
+    //   - 扩展名改变：原图移入子目录备份，结果写到同目录同名的新扩展名文件
+    //   - 当前文件本来就在备份子目录里：直接覆盖自身，不再套一层
+    function editSavePlan(file, ext, backupName) {
+        const sp = splitPathParts(file)
+        const dirName = sp.dir ? splitPathParts(sp.dir).name.toLowerCase() : ''
+        const inBackup = !!sp.dir && dirName === String(backupName).toLowerCase()
+        const sameExt = sameOutputExt(file, ext)
+        return {
+            outPath: sameExt ? file : sp.dir + sp.sep + baseNameNoExt(file) + '.' + ext,
+            sameExt,
+            inBackup,
+            backupName,
+            backupFrom: inBackup ? '' : file,
+            backupDir: inBackup ? '' : sp.dir + sp.sep + backupName,
+        }
+    }
+    // 旋转保存的目标计划：直接写回原图，不做子目录备份。
+    //   - 扩展名不变：原地覆盖（旋转只是重排像素，沿用原图压缩参数，损失可忽略）
+    //   - 扩展名改变（RAW / BMP / GIF / WebP 等）：原文件留在原处，结果写成同目录同名的新扩展名，
+    //     不删除也不移动用户原来的文件
+    function rotateSavePlan(file, ext) {
+        const sp = splitPathParts(file)
+        const sameExt = sameOutputExt(file, ext)
+        return {
+            outPath: sameExt ? file : sp.dir + sp.sep + baseNameNoExt(file) + '.' + ext,
+            sameExt,
+        }
+    }
+    // 保存后文件换了路径（RAW -> JPG 等）时，把浏览列表里的当前项同步换成新文件。
+    // keepOld=true 表示原文件还在磁盘上（旋转保存换扩展名时保留原文件），把它留在列表里，
+    // 新文件插到它后面并把当前位置移过去。
+    function adoptSavedFile(oldPath, newPath, keepOld) {
+        if (!oldPath || !newPath) return
+        if (normalizePath(oldPath) === normalizePath(newPath)) return
+        for (let i = 0; i < State.files.length; i++) {
+            if (normalizePath(State.files[i]) !== normalizePath(oldPath)) continue
+            if (keepOld) {
+                // 目标文件本来就在列表里（例如同名 .png 已存在）：直接移过去，不重复插入
+                let dup = -1
+                for (let k = 0; k < State.files.length; k++) {
+                    if (k !== i && normalizePath(State.files[k]) === normalizePath(newPath)) { dup = k; break }
+                }
+                if (dup >= 0) {
+                    if (State.curIndex === i) State.curIndex = dup
+                } else {
+                    State.files.splice(i + 1, 0, newPath)
+                    if (State.curIndex === i) State.curIndex = i + 1
+                }
+            } else {
+                State.files[i] = newPath
+            }
+            return
+        }
+    }
+    // 覆盖保存后重新读盘并刷新当前画面（浏览器会按 URL 缓存 file:// 图片，必须换版本号）
+    async function reloadSingleFile(p) {
+        if (!p) return
+        const cur = currentFile()
+        if (!cur || normalizePath(cur) !== normalizePath(p)) return
+        bumpFileVersion(p)
+        resetAngle()
+        try {
+            await loadImage(imgSingle, srcUrl(p))
+            // 读盘期间可能已经翻到别的图片（退出编辑同时按了方向键等），
+            // 或者又重新进入了内容编辑，此时不要覆盖当前画面
+            if (ContentEdit.isActive()) return
+            const now = currentFile()
+            if (!now || normalizePath(now) !== normalizePath(p)) return
+            natW = imgSingle.naturalWidth
+            natH = imgSingle.naturalHeight
+            State.hasImage = !!(natW && natH)
+            render()
+        } catch (e) {
+            info('重新载入保存结果失败：' + fileBase(p))
+        }
+    }
+    // 内容编辑保存后先不重载（画面还在显示编辑中的合成结果），退出时再换成磁盘上的新文件
+    let lastEditSavedPath = ''
+    function reloadAfterContentEdit() {
+        const p = lastEditSavedPath
+        lastEditSavedPath = ''
+        if (!p) return
+        if (ContentEdit.isActive()) return
+        // 已经切到别的图片时不要用旧结果覆盖当前画面
+        if (!currentFile() || normalizePath(currentFile()) !== normalizePath(p)) return
+        return reloadSingleFile(p)
+    }
+    // 保存结果的原图备份提示（主进程返回实际备份路径时带上文件名）
+    function backupSavedNote(plan, r) {
+        if (!plan || !plan.backupDir) return ''
+        const name = r && r.backup ? plan.backupName + '/' + fileBase(r.backup) : plan.backupName + '/'
+        return '（原图已备份到 ' + name + '）'
     }
     // 与添加水印一致的输出格式：尽量沿用原图，RAW 输出 JPG，其它不便按原格式编码的输出 PNG
     function contentOutputExt(p) {
@@ -1362,6 +1468,64 @@
             resolve(out)
         })
     }
+    // 把原图的 EXIF（APP1）与 sRGB ICC（APP2）段插到新编码的 JPEG 里。
+    // canvas 编码会丢掉全部元数据；原图的霍夫曼表又不一定能直接重编码（例如优化过表的 JPEG），
+    // 这时用 canvas 出图后把元数据补回来。像素已经摆正，EXIF 朝向标记统一清回 1。
+    // 宽色域 ICC 不补：canvas 出的是 sRGB 像素，套用 Adobe RGB / P3 配置会让颜色偏艳。
+    function injectJpegMeta(bytes, apps) {
+        if (!bytes || !bytes.length || !apps || !apps.length) return bytes
+        if (!JpegEncode || !JpegEncode.keepAppSegment) return bytes
+        const segs = []
+        for (const seg of apps) {
+            if (!seg || seg.length < 4 || seg[0] !== 0xFF) continue
+            if (seg[1] !== 0xE1 && seg[1] !== 0xE2) continue
+            if (!JpegEncode.keepAppSegment(seg)) continue
+            if (seg[1] === 0xE1) {
+                segs.push(JpegEncode.forceOrientationNormal
+                    ? JpegEncode.forceOrientationNormal(seg)
+                    : seg)
+            } else {
+                segs.push(seg)
+            }
+        }
+        if (!segs.length) return bytes
+        let len = 2
+        for (const s of segs) len += s.length
+        const out = new Uint8Array(len + bytes.length - 2)
+        out[0] = 0xFF
+        out[1] = 0xD8
+        let o = 2
+        for (const s of segs) {
+            out.set(s, o)
+            o += s.length
+        }
+        out.set(bytes.subarray(2), o)
+        return out
+    }
+
+    // 内容编辑保存 JPG 时优先走 jpeg-encode：沿用原图的量化表 / 霍夫曼表，并把 APPn 段
+    // （EXIF 拍摄参数等）带过去，避免 canvas 编码把元数据全部丢掉。
+    // 原表无法直接重编码时退回 canvas 编码，再用 injectJpegMeta 补回元数据。
+    async function encodeContentJpeg(c, file) {
+        try {
+            if (typeof JpegEncode === 'undefined' || !c) return null
+            const head = await API.Invoke({ type: 'jpeg-source', path: file })
+            if (!head || !head.ok || !head.src) return null
+            // 灰度原图不直接沿用原表重编码：编辑时可能加了彩色水印 / 标注，交给 canvas 出彩色图，
+            // 再把 EXIF / ICC 补回去
+            const mode = JpegEncode.pickMode(head.src)
+            if (mode === 'rgb' || mode === 'ycbcr') {
+                const px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+                const out = JpegEncode.encodeRotated(px, c.width, c.height, 0, head.src)
+                if (out && out.length) return out
+            }
+            const fallback = await canvasToBytes(c, 'image/jpeg')
+            return fallback ? injectJpegMeta(fallback, head.src.apps) : null
+        } catch (e) {
+            return null
+        }
+    }
+
     let contentSaveBusy = false
     async function saveContentEdit() {
         if (contentSaveBusy) return
@@ -1389,30 +1553,33 @@
             if (!c) { info('内容编辑底图尚未准备好'); return }
             const ext = contentOutputExt(f)
             const mime = ext === 'jpg' ? 'image/jpeg' : (ext === 'webp' ? 'image/webp' : 'image/png')
-            const bytes = await canvasToBytes(c, mime)
+            // JPG 走原图参数重编码，保留 EXIF / ICC 等元数据；失败再回退 canvas 编码
+            let bytes = ext === 'jpg' ? await encodeContentJpeg(c, f) : null
+            if (!bytes) bytes = await canvasToBytes(c, mime)
             if (!bytes) { info('保存失败：图片编码出错'); return }
-            const sp = splitPathParts(f)
-            const inEdited = splitPathParts(sp.dir).name.toLowerCase() === 'edited'
-            const keepExt = ['jpg', 'jpeg', 'png', 'webp'].includes(getExt(f))
-            const overwrote = inEdited && keepExt
-            const outPath = inEdited
-                ? (keepExt ? f : sp.dir + sp.sep + baseNameNoExt(f) + '.' + ext)
-                : sp.dir + sp.sep + 'edited' + sp.sep + baseNameNoExt(f) + '.' + ext
-            const r = await API.Invoke({ type: 'save-format-bin', path: outPath, bytes })
+            // 原图先备份到 edited，结果写回原图位置（扩展名改变时写同目录同名新扩展名）
+            const plan = editSavePlan(f, ext, 'edited')
+            const r = await API.Invoke({
+                type: 'save-format-bin',
+                path: plan.outPath,
+                bytes,
+                backupFrom: plan.backupFrom,
+                backupDir: plan.backupDir,
+            })
             if (!r || !r.ok) {
                 info('保存失败：' + ((r && r.err) || '写入文件出错'))
                 return
             }
-            // 已应用但还没保存的填充结果现在写进了 edited，清除「未保存」提醒
+            // 已应用但还没保存的填充结果已经落盘，清除「未保存」提醒
             if (Inpaint.isActive() && Inpaint.markSaved) Inpaint.markSaved()
             if (Retouch.isActive() && Retouch.markSaved) Retouch.markSaved()
             if (Grade.isActive() && Grade.markSaved) Grade.markSaved()
-            // 覆盖的是当前文件：换版本号，之后重新打开这张图时能读到新内容（当前画面不动）
-            if (overwrote) bumpFileVersion(f)
-            const label = inEdited
-                ? fileBase(outPath)
-                : 'edited/' + fileBase(outPath)
-            info('内容编辑结果已保存：' + label + (overwrote ? '（已覆盖原文件）' : ''))
+            // 扩展名变化时（RAW -> JPG 等）当前浏览项跟着换成新文件
+            if (normalizePath(plan.outPath) !== normalizePath(f)) adoptSavedFile(f, plan.outPath)
+            // 当前画面还在显示编辑中的合成结果，退出内容编辑时再重新读盘
+            lastEditSavedPath = plan.outPath
+            bumpFileVersion(plan.outPath)
+            info('内容编辑结果已保存：' + fileBase(plan.outPath) + backupSavedNote(plan, r))
         } catch (e) {
             info('保存失败：' + ((e && e.message) || '编码或写入出错'))
         } finally {
@@ -2418,23 +2585,23 @@
     // 所以这里走：canvas 解码出像素（Chromium 已按 EXIF 摆正）-> 整数下标重排旋转（无插值）
     // -> 用**原图的量化表与霍夫曼表**重编码。压缩强度与文件体积和原图同级，输出是真实旋转过的
     // 像素、不依赖 EXIF，任何软件都能正确显示。实现见 util/jpeg-encode.js。
+    // 质量与原图同级，所以结果直接覆盖原图，不再另存一份备份子目录。
     async function saveRotal() {
         const file = currentFile()
         if (!file) { info('请先打开图片'); return }
-        const folder = file.substring(0, file.lastIndexOf('\\'))
         const ext = getExt(file)
         const isJpg = (ext === 'jpg' || ext === 'jpeg')
         const angle = fmtAngle(State.curAngle)
+        // 直接写回原图；非 jpg 用 png 承载（PNG 无损），此时原文件留在原处，
+        // 结果写成同目录同名的 .png
+        const plan = rotateSavePlan(file, isJpg ? 'jpg' : 'png')
 
         if (isJpg && typeof JpegEncode !== 'undefined') {
-            const outPath = folder + '\\rotaled\\' + fileBase(file)
-            const how = await saveRotalJpeg(file, outPath, angle)
-            if (how) {
-                State.curAngle = 0
-                render()
-                info(how === 'copy'
-                    ? '已保存到rotaled文件夹（图片无旋转，未重新编码）'
-                    : '已旋转保存到rotaled文件夹（朝向已写入像素，沿用原图压缩参数）')
+            const r = await saveRotalJpeg(file, plan, angle)
+            if (r) {
+                if (r.how === 'none') { info('图片没有旋转，无需保存'); return }
+                await reloadSingleFile(r.path)
+                info('已旋转保存（朝向已写入像素，沿用原图压缩参数）：' + fileBase(r.path))
                 return
             }
             // 结构异常等情况下继续走下面的兜底方案
@@ -2453,19 +2620,26 @@
         ctx.rotate(angle * Math.PI / 2)
         // 偏移量必须取图片自身尺寸的一半：用交换后的画布尺寸会让长宽不等的图片被画到画布外（导出全空白）
         ctx.drawImage(im, -im.naturalWidth / 2, -im.naturalHeight / 2)
-        const mime = isJpg ? 'image/jpeg' : 'image/png'
-        // 非 jpg 源图用 png 承载旋转结果，避免扩展名与内容不一致（PNG 无损）
-        const outName = isJpg ? fileBase(file) : fileBase(file).replace(/\.[^.]*$/, '') + '.png'
-        const outPath = folder + '\\rotaled\\' + outName
-        API.CallSys({ type: 'save-format', path: outPath, dataUrl: c.toDataURL(mime, isJpg ? IMG_QUALITY.ULTRA : undefined) })
-        State.curAngle = 0
-        render()
-        info('图片已旋转保存到rotaled文件夹！')
+        const bytes = await canvasToBytes(c, isJpg ? 'image/jpeg' : 'image/png')
+        if (!bytes) { info('保存失败：图片编码出错'); return }
+        const r = await API.Invoke({
+            type: 'save-format-bin',
+            path: plan.outPath,
+            bytes,
+        })
+        if (!r || !r.ok) {
+            info('保存失败：' + ((r && r.err) || '写入文件出错'))
+            return
+        }
+        if (normalizePath(plan.outPath) !== normalizePath(file)) adoptSavedFile(file, plan.outPath, true)
+        await reloadSingleFile(plan.outPath)
+        info('图片已旋转保存：' + fileBase(plan.outPath) + (plan.sameExt ? '' : '（原文件保留）'))
     }
 
     // JPEG 旋转保存：真旋转像素 + 沿用原图量化表/霍夫曼表重编码
-    // 返回 'copy'（无需改动像素，原样复制）/ 'rotated'（已重编码旋转）/ false（失败，走兜底）
-    async function saveRotalJpeg(file, outPath, angle) {
+    // 返回 { how:'none'|'rotated', path, res } / false（失败，走兜底）
+    async function saveRotalJpeg(file, plan, angle) {
+        const outPath = plan.outPath
         try {
             const head = await API.Invoke({ type: 'jpeg-source', path: file })
             if (!head || !head.ok || !head.src) return false
@@ -2474,13 +2648,9 @@
             // 像素上：canvas 解码出来的像素已经是浏览器按 EXIF 摆正过的，走重编码即被焊进像素，
             // 同时标记被清回 1（见 forceOrientationNormal），不会二次旋转。
             const autoRot = head.src.orientation && head.src.orientation !== 1
-            // 既没有手动旋转、也没有自动朝向：像素无需改动，直接原样复制文件（零损失、不重编码）
-            if (angle === 0 && !autoRot) {
-                const buf = await API.Invoke({ type: 'read-file-bytes', path: file })
-                if (!buf) return false
-                const r = await API.Invoke({ type: 'save-format-bin', path: outPath, bytes: buf })
-                return (r && r.ok) ? 'copy' : false
-            }
+            // 既没有手动旋转、也没有自动朝向：像素无需改动，原图就是成品，不重写文件
+            // （以前写进 rotaled 目录才需要复制一份，现在直接覆盖原图，再写一遍只是白白改 mtime）
+            if (angle === 0 && !autoRot) return { how: 'none', path: outPath }
             const im = await loadImg(file).catch(() => null)
             if (!im) return false
             const w = im.naturalWidth, h = im.naturalHeight
@@ -2490,10 +2660,24 @@
             const ctx = c.getContext('2d')
             ctx.drawImage(im, 0, 0)
             const px = ctx.getImageData(0, 0, w, h).data
-            const bytes = JpegEncode.encodeRotated(px, w, h, angle, head.src)
-            if (!bytes) return false
-            const r = await API.Invoke({ type: 'save-format-bin', path: outPath, bytes })
-            return (r && r.ok) ? 'rotated' : false
+            let bytes = JpegEncode.encodeRotated(px, w, h, angle, head.src)
+            if (!bytes) {
+                // 原图霍夫曼表缺符号等情况无法直接用原表重编码：退回 canvas 旋转编码，
+                // 再把原图的 EXIF / ICC 补回去，至少不丢拍摄信息
+                const rot = JpegEncode.rotateRGBA(px, w, h, angle)
+                const rc = document.createElement('canvas')
+                rc.width = rot.w
+                rc.height = rot.h
+                rc.getContext('2d').putImageData(
+                    new ImageData(new Uint8ClampedArray(rot.data), rot.w, rot.h), 0, 0)
+                bytes = await canvasToBytes(rc, 'image/jpeg')
+                if (bytes) bytes = injectJpegMeta(bytes, head.src.apps)
+                if (!bytes) return false
+            }
+            const r = await API.Invoke({
+                type: 'save-format-bin', path: outPath, bytes,
+            })
+            return (r && r.ok) ? { how: 'rotated', path: outPath, res: r } : false
         } catch (e) {
             return false
         }

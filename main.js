@@ -434,6 +434,63 @@ function AddChildDirAndMake(src, child) {
     return newPath
 }
 
+// 生成不重名的备份路径：同目录下已有同名文件时追加 (1)、(2)…
+function UniqueFilePath(p) {
+    if (!IsExist(p)) return p
+    const dir = path.dirname(p)
+    const ext = path.extname(p)
+    const name = path.basename(p, ext)
+    let i = 1
+    let q = path.join(dir, name + ' (' + i + ')' + ext)
+    while (IsExist(q)) {
+        i++
+        q = path.join(dir, name + ' (' + i + ')' + ext)
+    }
+    return q
+}
+
+// 编辑类保存的备份：把原图复制到同目录的子文件夹。
+// 已有同名备份时不覆盖（保留最早的原始文件），返回备份路径；失败返回空串。
+function BackupCopyToDir(src, dir) {
+    if (!src || !dir || !IsExist(src)) return ''
+    try { fs.mkdirSync(dir, { recursive: true }) } catch (e) {}
+    const dst = path.join(dir, path.basename(src))
+    // 源文件本来就在备份目录里（直接覆盖自身），不需要再复制一份
+    if (path.resolve(dst) === path.resolve(src)) return dst
+    if (IsExist(dst)) return dst
+    try {
+        fs.copyFileSync(src, dst)
+        return dst
+    } catch (e) {
+        return ''
+    }
+}
+
+// 输出扩展名与原图不同时：把原图移进备份子文件夹，原目录只留下新格式的结果。
+// 移动后若目标文件名已被占用，自动加序号，绝不覆盖已有备份。
+function MoveToBackupDir(src, dir) {
+    if (!src || !dir || !IsExist(src)) return ''
+    try { fs.mkdirSync(dir, { recursive: true }) } catch (e) {}
+    const dst = UniqueFilePath(path.join(dir, path.basename(src)))
+    if (path.resolve(dst) === path.resolve(src)) return dst
+    try {
+        fs.renameSync(src, dst)
+        return dst
+    } catch (e) {
+        // 跨盘等 rename 失败时退回复制 + 删除
+        try {
+            fs.copyFileSync(src, dst)
+            fs.unlinkSync(src)
+            return dst
+        } catch (e2) {
+            return ''
+        }
+    }
+}
+
+// 原地覆盖保存用的临时文件序号（避免同一进程内连续保存撞名）
+let saveBinSeq = 0
+
 // 拷贝文件（返回新路径）
 function CopyFileTo(src, dst) {
     try {
@@ -832,7 +889,7 @@ function createWindow() {
                     type: 'warning',
                     title: '内容编辑结果尚未保存',
                     message: '内容编辑结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」回到软件，再点内容编辑操作条上的「保存」；结果会写入原图目录的 edited 子文件夹。',
+                    detail: '可以点「返回保存」回到软件，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,
@@ -1001,13 +1058,55 @@ async function HandleInvoke(msg) {
                 return { ok: true, src }
             }
             case 'save-format-bin': {
-                // 直接写入二进制内容（旋转保存用，避免 base64 膨胀）
+                // 直接写入二进制内容（内容编辑 / 旋转保存用，避免 base64 膨胀）。
+                // backupFrom + backupDir（只有内容编辑保存会带）：写盘前把编辑前的原图备份到同目录子文件夹。
+                //   - 输出路径与原图相同（同扩展名）：复制备份，已有备份则保留最早的原图
+                //   - 输出扩展名不同（RAW -> JPG 等）：把原图移进备份目录，原目录只留结果
                 if (!msg.path || !msg.bytes) return { ok: false, err: '参数不完整' }
+                const target = String(msg.path)
+                let backup = ''
+                let movedFrom = ''
                 try {
-                    fs.mkdirSync(path.dirname(msg.path), { recursive: true })
-                    fs.writeFileSync(msg.path, Buffer.from(msg.bytes))
-                    return { ok: true }
-                } catch (e) { return { ok: false, err: e.message } }
+                    if (msg.backupDir && msg.backupFrom && IsExist(msg.backupFrom)) {
+                        const src = String(msg.backupFrom)
+                        const samePath = path.resolve(src) === path.resolve(target)
+                        // 目标位置已有同名文件（例如相机同时导出的 JPG）也先备份，避免覆盖后找不回
+                        if (!samePath && IsExist(target)) {
+                            if (!BackupCopyToDir(target, msg.backupDir)) {
+                                return { ok: false, err: '备份目标文件失败' }
+                            }
+                        }
+                        if (samePath) {
+                            backup = BackupCopyToDir(src, msg.backupDir)
+                        } else {
+                            backup = MoveToBackupDir(src, msg.backupDir)
+                            if (backup) movedFrom = src
+                        }
+                        if (!backup) return { ok: false, err: '备份原图失败' }
+                    }
+                    fs.mkdirSync(path.dirname(target), { recursive: true })
+                    // 先写同目录临时文件再改名覆盖：原地覆盖是唯一的副本，中途出错 / 进程退出
+                    // 也不会留下半截文件。目标被其它进程占用导致改名失败时退回直接覆盖。
+                    const buf = Buffer.from(msg.bytes)
+                    const tmp = target + '.picsee-tmp-' + process.pid + '-' + (++saveBinSeq)
+                    let tmpOk = false
+                    try {
+                        fs.writeFileSync(tmp, buf)
+                        tmpOk = true
+                        fs.renameSync(tmp, target)
+                    } catch (e) {
+                        try { fs.unlinkSync(tmp) } catch (e2) { /* 临时文件可能没创建成功 */ }
+                        if (!tmpOk) throw e
+                        fs.writeFileSync(target, buf)
+                    }
+                    return { ok: true, backup }
+                } catch (e) {
+                    // 写失败且原图已被移走时，尽量把它还原到原位置
+                    if (movedFrom && backup && !IsExist(target)) {
+                        try { fs.renameSync(backup, movedFrom) } catch (e2) { /* 还原失败时原图仍在备份目录里 */ }
+                    }
+                    return { ok: false, err: e.message }
+                }
             }
             case 'inpaint-run': {
                 // 内容识别填充：渲染进程只传遮罩外接框附近的 ROI（RGBA + 1 字节遮罩，
@@ -1095,7 +1194,7 @@ async function HandleInvoke(msg) {
                     type: 'warning',
                     title: '内容编辑结果尚未保存',
                     message: '内容编辑结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写入原图目录的 edited 子文件夹。',
+                    detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,

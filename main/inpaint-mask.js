@@ -79,7 +79,8 @@ function cleanStrokes(list, w, h) {
         }
         out.push({
             k: kind,
-            w: clampInt(s.w, 1, 2000),
+            // 「填充全图」用一笔覆盖整图的大圆点表示，宽度可能上万，不能按普通笔刷上限截断
+            w: clampInt(s.w, 1, 100000),
             p: points,
             g: gaps,
             q: Number(s.q) || 0,

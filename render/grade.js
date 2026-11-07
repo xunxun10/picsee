@@ -4,9 +4,12 @@
 // 画布几何跟随 #img-single（缩放 / 旋转 / 平移只改它的 CSS），所以不需要自己维护视图。
 //
 // 控件：通透（去灰 / 去雾）、亮度、对比度、饱和度、色温，加「通透」一键、按住对比、复位；
-// 另有「打光」：在画面上拖出一个光源（按下的点是光源中心，拖多远就是范围），中心可以放到
+// 另有「去偏色」：按画面里近中性的像素自动估计光源颜色并在线性光里拉平，也可以用吸管在
+// 白 / 灰处取样手动校正（自动结果不准时的兜底）；
+// 「打光」：在画面上拖出一个光源（按下的点是光源中心，拖多远就是范围），中心可以放到
 // 画面外；支持最多 4 个光源叠加，每个光源可选种类（柔光 / 均匀 / 聚光 / 丁达尔）、
 // 形状（圆形 / 伞形 / 条形 / 扇形）与角度，共用光强 / 光温 / 光边；
+// 「明暗」：提亮 / 压暗笔刷，和磨皮里的同名功能一样只改明暗不改色相；
 // 以及「减弱蒙版」：在画面上涂抹，把涂过的地方平滑地淡回原图（「加强」反向擦除，
 // 「均匀」把涂抹处不同减弱量之间的高低差抹成平滑过渡）。
 // 通透的算法与低频半径见 render/grade-gl.js。
@@ -22,6 +25,44 @@
     const EVEN_BLEND_MIX = 0.55    // 「均匀」每个笔刷点的混合比例：越大抹得越快
     const LIGHT_MARGIN = 0.45     // 打光时覆盖层向图片四周多出的比例，用来放置画面外的光源
     const LIGHT_MAX = 4
+    // 提亮 / 压暗：和减弱蒙版同分辨率的一张灰度图，128 为中性，>128 提亮，<128 压暗
+    const TONE_MAX = MASK_MAX
+    const TONE_NEUTRAL = 128
+    const TONE_BRUSH_MIN = 20
+    const TONE_BRUSH_MAX = 1200
+    const TONE_HISTORY_MAX = 40
+    const TONE_FLOW = 10          // 力度 100 时每个笔刷点写入的灰度（叠加后封顶 127）
+
+    // 调色模式：同样是「一键预设」，差别不只在滑块数值，还在通透内部几项的比例上。
+    //   levels  黑白场拉伸量（高调 / 静物几乎不裁黑场，保留原来的亮调氛围）
+    //   local   局部对比强度（人像默认接近 1，靠 skin 只保护肤色区域）
+    //   dehaze  局部去雾强度
+    //   vib     自然饱和度倍数
+    //   skin    肤色保护：脸 / 手上的局部对比、去雾、饱和按比例收力，背景保持完整力度
+    // 选完模式之后滑块照常可以继续微调，模式只决定「怎么分配力度」。
+    const MODES = {
+        auto: {
+            name: '自适应', desc: '按画面自动分配力度，适合大多数照片',
+            clarity: 45, contrast: 6, saturation: 4,
+            levels: 1, local: 1, dehaze: 1, vib: 1, skin: 0,
+        },
+        portrait: {
+            name: '人像', desc: '只保护脸和手的肤色，背景照常去雾、加细节',
+            clarity: 40, contrast: 4, saturation: 3,
+            levels: 0.9, local: 1, dehaze: 0.9, vib: 0.9, skin: 1,
+        },
+        landscape: {
+            name: '风景', desc: '强化远山、雾气和细节，适合风光 / 城市远景',
+            clarity: 48, contrast: 7, saturation: 5,
+            levels: 1, local: 1.05, dehaze: 1.08, vib: 1.05, skin: 0,
+        },
+        highkey: {
+            name: '高调', desc: '白底 / 雪景 / 逆光过曝，几乎不压黑场，只提层次',
+            clarity: 32, contrast: 2, saturation: 2,
+            levels: 0.3, local: 0.55, dehaze: 0.2, vib: 0.8, skin: 0,
+        },
+    }
+    let gradeMode = 'auto'
 
     let hook = null
     let active = false
@@ -35,12 +76,29 @@
     let bar = null
     let statusEl = null
     let cmpBtn = null
+    let modeSelect = null
 
     let source = null
     let W = 0
     let H = 0
     let gl = null
     let levels = { black: 0, white: 1 }
+
+    // 去偏色：castGain 是估计出来的三通道增益（线性光），castStrength 是强度，
+    // castManual 表示增益来自吸管取样，castAnchor 记录取样点用来画标记。
+    let castGain = [1, 1, 1]
+    let castMean = null
+    let castStrength = 0
+    let castManual = false
+    let castAnchor = null
+    let castPick = false
+    let castOpen = false
+    let castBtn = null
+    let castRow = null
+    let castStrengthEl = null
+    let castStrengthVal = null
+    let castPickBtn = null
+    let castStateEl = null
 
     let params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0 }
     let ranges = {}
@@ -114,6 +172,41 @@
     let maskStrengthEl = null
     let maskStrengthVal = null
 
+    // 提亮 / 压暗：和蒙版同比例的一张灰度画布，128 为中性。
+    // 每一笔把带符号的笔刷覆盖叠加上去，导出时 shader 用同一张图做幂次塑形。
+    let toneCanvas = null
+    let toneCtx = null
+    let toneW = 0
+    let toneH = 0
+    let toneData = null             // 灰度值 0..255（128 中性），和画布同尺寸
+    let toneImg = null              // 写回画布用的 ImageData
+    let toneMode = null             // 'lighten' | 'darken' | null
+    let toneStrokes = []
+    let toneStroke = null
+    let toneLastPoint = null
+    let tonePointerId = null
+    let toneCursorNorm = null
+    let tonePending = null          // 还没写回画布的涂抹矩形
+    let toneDirty = null            // 还没上传的脏矩形
+    let toneNeedsFullUpload = false
+    let toneHasAny = false
+    let toneSize = 260
+    let toneFeather = 70
+    let toneStrength = 35
+    let toneBtn = null
+    let toneRow = null
+    let toneHint = null
+    let dodgeBtn = null
+    let burnBtn = null
+    let toneSizeEl = null
+    let toneSizeVal = null
+    let toneFeatherEl = null
+    let toneFeatherVal = null
+    let toneStrengthEl = null
+    let toneStrengthVal = null
+    let toneUndoBtn = null
+    let toneClearBtn = null
+
     let comparing = false
     let spaceDown = false
     let cmpDown = false
@@ -127,10 +220,55 @@
 
     function imgEl() { return el('img-single') }
 
+    function castGainDeviation() {
+        const g = castGain || [1, 1, 1]
+        return Math.max(Math.abs(g[0] - 1), Math.abs(g[1] - 1), Math.abs(g[2] - 1))
+    }
+
+    function castHasEffect() {
+        return !!(castStrength > 0 && castGainDeviation() > 0.01)
+    }
+
     function hasEffect() {
         return !!(params.clarity || params.brightness || params.contrast ||
             params.saturation || params.temperature ||
-            (lights.length && lightStrength > 0))
+            (lights.length && lightStrength > 0) ||
+            castHasEffect() || toneHasAny)
+    }
+
+    // 用近中性像素的均值描述偏色方向，只用于状态提示（不参与渲染）
+    function describeCast(m) {
+        if (!m || !(m[0] + m[1] + m[2] > 1e-6)) return '基本中性'
+        const mean = (m[0] + m[1] + m[2]) / 3
+        const warm = (m[0] - m[2]) / mean
+        const green = (m[1] - (m[0] + m[2]) / 2) / mean
+        const parts = []
+        if (Math.abs(warm) >= 0.12) parts.push(warm > 0 ? '偏暖' : '偏冷')
+        if (Math.abs(green) >= 0.10 && Math.abs(green) > Math.abs(warm) * 0.5) {
+            parts.push(green > 0 ? '偏绿' : '偏洋红')
+        }
+        return parts.length ? parts.join('、') : '基本中性'
+    }
+
+    // ===== 未保存提醒 =====
+    // 调色结果只存在 shader / 蒙版里，关闭窗口前要让主进程知道还有没保存的改动。
+    // 和液化 / 磨皮共用同一个标记，退出或保存后同步清掉。
+    let unsavedReported = false
+    function notifyUnsaved() {
+        const dirty = !!(active && touched)
+        if (dirty === unsavedReported) return
+        unsavedReported = dirty
+        if (!hook || !hook.invoke) return
+        try {
+            const r = hook.invoke({ type: 'inpaint-unsaved', unsaved: dirty })
+            if (r && typeof r.catch === 'function') r.catch(() => { /* 忽略 */ })
+        } catch (e) { /* 忽略 */ }
+    }
+
+    // touched 的所有写入口都走这里，状态一变就同步给主进程，避免漏掉某条路径
+    function setTouched(v) {
+        touched = !!v
+        notifyUnsaved()
     }
 
     // ===== 画布几何 =====
@@ -196,8 +334,8 @@
         overlay.style.pointerEvents = (!hidden && enabled) ? 'auto' : 'none'
         if (hidden) overlay.style.cursor = ''
         else if (spaceDown) overlay.style.cursor = 'grab'
-        else if (maskMode) overlay.style.cursor = 'none'
-        else if (lightMode) overlay.style.cursor = 'crosshair'
+        else if (maskMode || toneMode) overlay.style.cursor = 'none'
+        else if (lightMode || castPick) overlay.style.cursor = 'crosshair'
         else overlay.style.cursor = ''
     }
 
@@ -225,11 +363,23 @@
         }
     }
 
+    function mode() {
+        return MODES[gradeMode] || MODES.auto
+    }
+
     function uniforms() {
         // 打光位置：界面用左上角原点，纹理 uv 的 y 向上，这里顺手翻转
         const list = []
         for (const L of lights) list.push(lightUniform(L))
         if (pendingLight && pendingLight.r > 0.001) list.push(lightUniform(pendingLight))
+        // 去偏色：强度直接混到 1.0（不改变色偏差），所以滑块可以连续调弱
+        const wbMix = clamp(castStrength, 0, 100) / 100
+        const g = castGain || [1, 1, 1]
+        const wb = [
+            1 + (g[0] - 1) * wbMix,
+            1 + (g[1] - 1) * wbMix,
+            1 + (g[2] - 1) * wbMix,
+        ]
         return {
             clarity: clamp(params.clarity, 0, 100) / 100,
             bright: clamp(params.brightness, -100, 100) / 100,
@@ -238,13 +388,22 @@
             temp: clamp(params.temperature, -100, 100) / 100,
             black: levels.black,
             white: levels.white,
+            haze: levels.haze || 0,
+            levels: mode().levels,
+            local: mode().local,
+            dehaze: mode().dehaze,
+            vib: mode().vib,
+            skin: mode().skin,
             compare: (comparing || spaceDown || cmpDown) ? 1 : 0,
+            wbOn: castHasEffect(),
+            wb,
             lights: list,
             lightStrength: clamp(lightStrength, 0, 100) / 100,
             lightTemp: clamp(lightTemp, -100, 100) / 100,
             lightEdge: clamp(lightEdge, 0, 100) / 100,
             maskOn: !!maskPainted,
             maskView: !!maskView,
+            toneOn: !!toneHasAny,
         }
     }
 
@@ -255,6 +414,7 @@
         const h = canvas.clientHeight
         if (!(w > 0 && h > 0)) return
         flushMaskUpload()
+        flushToneUpload()
         const dpr = window.devicePixelRatio || 1
         let bw = Math.max(1, Math.round(w * dpr))
         let bh = Math.max(1, Math.round(h * dpr))
@@ -362,6 +522,59 @@
             }
         }
 
+        // 去偏色的吸管取样点：留一个十字圈，方便确认校正依据的位置
+        if (castAnchor && castManual && geom.iw > 0 && geom.ih > 0) {
+            const x = geom.ox + castAnchor.nu * geom.iw
+            const y = geom.oy + castAnchor.nv * geom.ih
+            ctx.beginPath()
+            ctx.arc(x, y, 7, 0, Math.PI * 2)
+            ctx.lineWidth = 1.6
+            ctx.strokeStyle = 'rgba(90, 220, 255, 0.98)'
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.moveTo(x - 11, y); ctx.lineTo(x - 4, y)
+            ctx.moveTo(x + 4, y); ctx.lineTo(x + 11, y)
+            ctx.moveTo(x, y - 11); ctx.lineTo(x, y - 4)
+            ctx.moveTo(x, y + 4); ctx.lineTo(x, y + 11)
+            ctx.lineWidth = 1.2
+            ctx.strokeStyle = 'rgba(90, 220, 255, 0.98)'
+            ctx.stroke()
+        }
+
+        // 提亮 / 压暗笔刷圈：橙色提亮、蓝色压暗，和蒙版笔刷区分开
+        if (toneMode && toneCursorNorm && !spaceDown && !overlayPan) {
+            const x = geom.ox + toneCursorNorm.nu * geom.iw
+            const y = geom.oy + toneCursorNorm.nv * geom.ih
+            const scale = W > 0 ? geom.iw / W : 1
+            const r = Math.max(3, toneSize * 0.5 * scale)
+            const inner = Math.max(1, r * (1 - clamp(toneFeather, 0, 100) / 100 * 0.95))
+            const mode = toneStroke ? toneStroke.mode : effectiveToneMode()
+            const color = mode === 'darken' ? 'rgba(120, 190, 255, 0.98)' : 'rgba(255, 220, 120, 0.98)'
+            ctx.beginPath()
+            ctx.arc(x, y, r, 0, Math.PI * 2)
+            ctx.lineWidth = 3
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)'
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(x, y, r, 0, Math.PI * 2)
+            ctx.lineWidth = 1.4
+            ctx.strokeStyle = color
+            ctx.stroke()
+            if (inner > 1 && inner < r - 0.5) {
+                ctx.beginPath()
+                ctx.arc(x, y, inner, 0, Math.PI * 2)
+                ctx.lineWidth = 1
+                ctx.setLineDash([3, 3])
+                ctx.strokeStyle = color.replace('0.98', '0.55')
+                ctx.stroke()
+                ctx.setLineDash([])
+            }
+            ctx.beginPath()
+            ctx.arc(x, y, 2, 0, Math.PI * 2)
+            ctx.fillStyle = color
+            ctx.fill()
+        }
+
         // 减弱 / 加强 / 均匀笔刷圈：外圈是笔刷范围，内圈是羽化起点，颜色区分当前是哪种涂抹
         if (maskMode && maskCursorNorm && !spaceDown && !overlayPan) {
             const x = geom.ox + maskCursorNorm.nu * geom.iw
@@ -433,7 +646,7 @@
     function setLightKind(v) {
         lightKind = clamp(Math.round(v), 0, 3)
         const L = lights[selectedLight]
-        if (L) { L.kind = lightKind; touched = true }
+        if (L) { L.kind = lightKind; setTouched(true) }
         updateLightUi()
         scheduleFrame()
         setStatus(['柔光：边缘平滑过渡', '均匀：整片亮度一致，只在外圈收边',
@@ -443,7 +656,7 @@
     function setLightShape(v) {
         lightShape = clamp(Math.round(v), 0, 3)
         const L = lights[selectedLight]
-        if (L) { L.shape = lightShape; touched = true }
+        if (L) { L.shape = lightShape; setTouched(true) }
         updateLightUi()
         scheduleFrame()
         setStatus(['圆形：最通用的面光', '伞形灯：横向椭圆，像撑开的柔光伞',
@@ -454,7 +667,7 @@
         lightEdge = clamp(Math.round(v), 0, 100)
         if (lightEdgeEl) lightEdgeEl.value = String(lightEdge)
         if (lightEdgeVal) lightEdgeVal.textContent = String(lightEdge)
-        touched = hasEffect()
+        setTouched(hasEffect())
         scheduleFrame()
         setStatus('光边 ' + lightEdge + (lightEdge < 30 ? '：边缘较实' : (lightEdge > 75 ? '：非常柔和' : '')))
     }
@@ -462,7 +675,7 @@
     function setLightAngle(v) {
         lightAngle = clamp(Math.round(v), 0, 180)
         const L = lights[selectedLight]
-        if (L) { L.angle = lightAngle; touched = true }
+        if (L) { L.angle = lightAngle; setTouched(true) }
         updateLightUi()
         scheduleFrame()
         setStatus('光源角度 ' + lightAngle + '°')
@@ -477,6 +690,11 @@
             maskLastPoint = null
             maskCursorNorm = null
             updateMaskUi()
+        }
+        if (next && toneMode) setToneMode(null)
+        if (next && castPick) {
+            castPick = false
+            updateCastUi()
         }
         lightMode = next
         lightDrag = null
@@ -497,7 +715,7 @@
         pendingLight = null
         lightDrag = null
         selectedLight = -1
-        touched = hasEffect()
+        setTouched(hasEffect())
         updateLightUi()
         if (!lightMode && lightRow) lightRow.classList.add('hidden')
         updateBarMetrics()
@@ -511,7 +729,7 @@
         selectedLight = Math.min(selectedLight, lights.length - 1)
         pendingLight = null
         lightDrag = null
-        touched = hasEffect()
+        setTouched(hasEffect())
         updateLightUi()
         if (!lightMode && !lights.length && lightRow) lightRow.classList.add('hidden')
         updateBarMetrics()
@@ -606,7 +824,7 @@
                 L.r = clamp(lightMetrics(p, L).radius, 0.008, 4.0)
             }
             lightDrag.moved = true
-            touched = true
+            setTouched(true)
             scheduleFrame()
             return
         }
@@ -619,7 +837,7 @@
         if (lightDrag) {
             try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
             const moved = !!lightDrag.moved
-            if (moved) touched = true
+            if (moved) setTouched(true)
             lightDrag = null
             updateLightUi()
             scheduleFrame()
@@ -636,7 +854,7 @@
             } else {
                 lights.push({ x: L.x, y: L.y, r: L.r, shape: L.shape, kind: L.kind, angle: L.angle })
                 selectedLight = lights.length - 1
-                touched = true
+                setTouched(true)
                 selectLight(selectedLight)
                 setStatus('已加光源 ' + lights.length + ' / ' + LIGHT_MAX + ' · 拖中心可移出画面')
             }
@@ -654,7 +872,7 @@
         }
         lightDrag = null
         pendingLight = null
-        touched = hasEffect() || maskPainted
+        setTouched(hasEffect() || maskPainted)
         updateLightUi()
         scheduleFrame()
     }
@@ -929,7 +1147,7 @@
         addMaskStrokePoint(p.nu * maskW, p.nv * maskH)
         flushMaskPending()
         maskPainted = true
-        touched = true
+        setTouched(true)
         updateMaskUi()
         try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
         setStatus(mode === 'weaken'
@@ -1010,7 +1228,7 @@
         if (!active) return
         if (maskStroke) endMaskStroke()
         clearMaskPixels()
-        touched = hasEffect()
+        setTouched(hasEffect())
         updateMaskUi()
         updateBarMetrics()
         scheduleFrame()
@@ -1044,7 +1262,7 @@
         }
         maskStrokes.pop()
         rebuildMask()
-        touched = hasEffect() || maskPainted
+        setTouched(hasEffect() || maskPainted)
         updateMaskUi()
         scheduleFrame()
         setStatus(maskPainted
@@ -1121,6 +1339,11 @@
         const next = (mode === 'weaken' || mode === 'strengthen' || mode === 'even') ? mode : null
         if (maskStroke) endMaskStroke()
         if (next && lightMode) setLightMode(false)
+        if (next && toneMode) setToneMode(null)
+        if (next && castPick) {
+            castPick = false
+            updateCastUi()
+        }
         maskMode = next
         if (next) {
             maskLastPoint = null
@@ -1180,12 +1403,423 @@
         maskStrength = next
         if (maskStrengthEl) maskStrengthEl.value = String(next)
         if (maskStrengthVal) maskStrengthVal.textContent = String(next)
-        touched = hasEffect() || maskPainted
+        setTouched(hasEffect() || maskPainted)
         scheduleFrame()
         setStatus('减弱强度 ' + next + '%' + (next === 100 ? '：涂抹处完全回到原图' : ''))
     }
 
-    // ===== 覆盖层指针（打光 / 减弱蒙版 / 空格拖动） =====
+    // ===== 提亮 / 压暗 =====
+    // 和减弱蒙版共用笔刷形状，但记录的是带符号的明暗值：128 中性，提亮往上加、压暗往下减。
+    // 每一笔的力度在落笔时固化，之后拖滑杆只影响新笔迹，撤销 / 重建结果保持一致。
+    function toneScale() {
+        return W > 0 && toneW > 0 ? toneW / W : 1
+    }
+
+    function ensureToneCanvas() {
+        if (!(W > 0 && H > 0)) return false
+        let w = W
+        let h = H
+        const long = Math.max(W, H)
+        if (long > TONE_MAX) {
+            const s = TONE_MAX / long
+            w = Math.max(1, Math.round(W * s))
+            h = Math.max(1, Math.round(H * s))
+        }
+        if (toneCanvas && toneCtx && toneW === w && toneH === h) return true
+        toneCanvas = document.createElement('canvas')
+        toneCanvas.width = w
+        toneCanvas.height = h
+        toneW = w
+        toneH = h
+        toneCtx = toneCanvas.getContext('2d', { willReadFrequently: true })
+        if (!toneCtx) {
+            toneCanvas = null
+            toneW = 0
+            toneH = 0
+            return false
+        }
+        toneData = new Uint8ClampedArray(w * h)
+        toneData.fill(TONE_NEUTRAL)
+        toneImg = toneCtx.createImageData(w, h)
+        const td = toneImg.data
+        for (let i = 0; i < td.length; i += 4) {
+            td[i] = TONE_NEUTRAL
+            td[i + 1] = TONE_NEUTRAL
+            td[i + 2] = TONE_NEUTRAL
+            td[i + 3] = 255
+        }
+        toneCtx.putImageData(toneImg, 0, 0)
+        tonePending = null
+        toneDirty = null
+        toneNeedsFullUpload = true
+        return true
+    }
+
+    function toneDab(mx, my, stroke, sign) {
+        if (!toneData || !(stroke.rad > 0)) return null
+        const rad = stroke.rad
+        const inner = featherInner(rad, stroke.feather)
+        const soft = Math.max(1e-4, rad - inner)
+        const amount = clamp(stroke.flow, 0, 255)
+        if (!(amount > 0)) return null
+        const r2 = rad * rad
+        const x0 = Math.max(0, Math.floor(mx - rad))
+        const x1 = Math.min(toneW - 1, Math.ceil(mx + rad))
+        const y0 = Math.max(0, Math.floor(my - rad))
+        const y1 = Math.min(toneH - 1, Math.ceil(my + rad))
+        if (x1 < x0 || y1 < y0) return null
+        for (let y = y0; y <= y1; y++) {
+            const dy = y + 0.5 - my
+            const dy2 = dy * dy
+            if (dy2 >= r2) continue
+            const half = Math.sqrt(r2 - dy2)
+            const sx = Math.max(x0, Math.ceil(mx - half))
+            const ex = Math.min(x1, Math.floor(mx + half))
+            if (ex < sx) continue
+            let p = y * toneW + sx
+            for (let x = sx; x <= ex; x++, p++) {
+                const dx = x + 0.5 - mx
+                const dist = Math.sqrt(dx * dx + dy2)
+                if (dist >= rad) continue
+                const cov = dist <= inner ? 1 : Math.max(0, 1 - (dist - inner) / soft)
+                if (!(cov > 0)) continue
+                const v = toneData[p] + sign * amount * cov
+                toneData[p] = v < 0 ? 0 : (v > 255 ? 255 : v)
+            }
+        }
+        return { x0, y0, x1, y1 }
+    }
+
+    function syncToneRect(r) {
+        if (!toneCtx || !toneImg || !toneData || !r) return
+        const x0 = clamp(Math.floor(r.x0), 0, toneW - 1)
+        const y0 = clamp(Math.floor(r.y0), 0, toneH - 1)
+        const x1 = clamp(Math.ceil(r.x1), 0, toneW - 1)
+        const y1 = clamp(Math.ceil(r.y1), 0, toneH - 1)
+        if (x1 < x0 || y1 < y0) return
+        const d = toneImg.data
+        for (let y = y0; y <= y1; y++) {
+            let p = y * toneW + x0
+            let o = p * 4
+            for (let x = x0; x <= x1; x++, p++, o += 4) {
+                const v = toneData[p]
+                d[o] = v
+                d[o + 1] = v
+                d[o + 2] = v
+                d[o + 3] = 255
+            }
+        }
+        toneCtx.putImageData(toneImg, 0, 0, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+
+    function flushTonePending() {
+        if (!tonePending) return
+        const r = tonePending
+        tonePending = null
+        syncToneRect(r)
+    }
+
+    function markToneDirty(x0, y0, x1, y1) {
+        if (!toneDirty) {
+            toneDirty = { x0, y0, x1, y1 }
+            return
+        }
+        if (x0 < toneDirty.x0) toneDirty.x0 = x0
+        if (y0 < toneDirty.y0) toneDirty.y0 = y0
+        if (x1 > toneDirty.x1) toneDirty.x1 = x1
+        if (y1 > toneDirty.y1) toneDirty.y1 = y1
+    }
+
+    function applyTonePoint(mx, my) {
+        if (!toneStroke) return
+        const sign = toneStroke.mode === 'lighten' ? 1 : -1
+        const r = toneDab(mx, my, toneStroke, sign)
+        if (!r) return
+        markToneDirty(r.x0 - 2, r.y0 - 2, r.x1 + 2, r.y1 + 2)
+        if (!tonePending) {
+            tonePending = { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+        } else {
+            if (r.x0 < tonePending.x0) tonePending.x0 = r.x0
+            if (r.y0 < tonePending.y0) tonePending.y0 = r.y0
+            if (r.x1 > tonePending.x1) tonePending.x1 = r.x1
+            if (r.y1 > tonePending.y1) tonePending.y1 = r.y1
+        }
+    }
+
+    function addTonePoint(mx, my) {
+        if (!toneStroke) return
+        toneStroke.points.push({ x: mx, y: my })
+        applyTonePoint(mx, my)
+        toneLastPoint = { x: mx, y: my }
+    }
+
+    function effectiveToneMode() {
+        if (!toneMode) return null
+        if (!shiftDown) return toneMode
+        return toneMode === 'lighten' ? 'darken' : 'lighten'
+    }
+
+    function beginToneStroke(e) {
+        if (!toneCtx || !toneMode) return false
+        const p = normFromClient(e)
+        if (!p) return false
+        const mode = effectiveToneMode()
+        if (!mode) return false
+        const flow = clamp(toneStrength, 0, 100) / 100 * TONE_FLOW
+        if (!(flow > 0)) {
+            setStatus('力度是 0：先把「力度」调大再涂抹')
+            return false
+        }
+        e.preventDefault()
+        tonePointerId = e.pointerId
+        toneStroke = {
+            mode,
+            rad: Math.max(0.75, toneSize * 0.5 * toneScale()),
+            feather: toneFeather,
+            flow,
+            points: [],
+        }
+        toneStrokes.push(toneStroke)
+        if (toneStrokes.length > TONE_HISTORY_MAX) toneStrokes.shift()
+        toneLastPoint = null
+        addTonePoint(p.nu * toneW, p.nv * toneH)
+        flushTonePending()
+        toneHasAny = true
+        setTouched(true)
+        updateToneUi()
+        try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+        setStatus(mode === 'lighten'
+            ? '提亮：涂抹处变亮，暗部抬得多、高光保留层次（Shift 反向）'
+            : '压暗：涂抹处变暗，中高光压得明显、暗部保留结构（Shift 反向）')
+        scheduleFrame()
+        return true
+    }
+
+    function moveToneStroke(e) {
+        if (!toneStroke) return false
+        const p = normFromClient(e)
+        if (!p) {
+            toneLastPoint = null
+            scheduleFrame()
+            return false
+        }
+        const mx = p.nu * toneW
+        const my = p.nv * toneH
+        if (!toneLastPoint) {
+            addTonePoint(mx, my)
+            flushTonePending()
+            return true
+        }
+        const dx = mx - toneLastPoint.x
+        const dy = my - toneLastPoint.y
+        const dist = Math.sqrt(dx * dx + dy * dy)
+        const spacing = Math.max(1, toneStroke.rad * 0.12)
+        if (dist < spacing) return true
+        const steps = Math.floor(dist / spacing)
+        const ux = dx / dist
+        const uy = dy / dist
+        let cx = toneLastPoint.x
+        let cy = toneLastPoint.y
+        for (let k = 0; k < steps; k++) {
+            cx += ux * spacing
+            cy += uy * spacing
+            toneStroke.points.push({ x: cx, y: cy })
+            applyTonePoint(cx, cy)
+        }
+        toneLastPoint = { x: cx, y: cy }
+        flushTonePending()
+        scheduleFrame()
+        return true
+    }
+
+    function endToneStroke() {
+        if (!toneStroke) return
+        flushTonePending()
+        toneStroke = null
+        toneLastPoint = null
+        if (tonePointerId != null) {
+            try { overlay.releasePointerCapture(tonePointerId) } catch (err) { /* 忽略 */ }
+            tonePointerId = null
+        }
+        toneHasAny = toneStrokes.length > 0
+        updateToneUi()
+        scheduleFrame()
+    }
+
+    function clearTonePixels() {
+        toneStrokes = []
+        toneStroke = null
+        toneLastPoint = null
+        toneHasAny = false
+        tonePending = null
+        if (toneData) toneData.fill(TONE_NEUTRAL)
+        if (toneImg) {
+            const td = toneImg.data
+            for (let i = 0; i < td.length; i += 4) {
+                td[i] = TONE_NEUTRAL
+                td[i + 1] = TONE_NEUTRAL
+                td[i + 2] = TONE_NEUTRAL
+                td[i + 3] = 255
+            }
+            if (toneCtx) toneCtx.putImageData(toneImg, 0, 0)
+        }
+        toneDirty = null
+        toneNeedsFullUpload = true
+    }
+
+    function clearTone() {
+        if (!active) return
+        if (toneStroke) endToneStroke()
+        clearTonePixels()
+        setTouched(hasEffect())
+        updateToneUi()
+        updateBarMetrics()
+        scheduleFrame()
+        setStatus('已清空提亮 / 压暗笔迹；调色、光源与蒙版保持不变')
+    }
+
+    function rebuildTone() {
+        if (!toneData) return
+        toneData.fill(TONE_NEUTRAL)
+        for (const s of toneStrokes) {
+            const sign = s.mode === 'lighten' ? 1 : -1
+            for (const pt of s.points) toneDab(pt.x, pt.y, s, sign)
+        }
+        syncToneRect({ x0: 0, y0: 0, x1: toneW - 1, y1: toneH - 1 })
+        toneHasAny = toneStrokes.length > 0
+        tonePending = null
+        toneDirty = null
+        toneNeedsFullUpload = true
+        updateToneUi()
+    }
+
+    function undoTone() {
+        if (toneStroke) endToneStroke()
+        if (!toneStrokes.length) {
+            info('没有可撤销的提亮 / 压暗笔迹')
+            return
+        }
+        toneStrokes.pop()
+        rebuildTone()
+        setTouched(hasEffect())
+        scheduleFrame()
+        setStatus(toneStrokes.length
+            ? ('已撤销一笔，还剩 ' + toneStrokes.length + ' 笔')
+            : '已撤销最后一笔提亮 / 压暗')
+    }
+
+    function flushToneUpload() {
+        if (!gl || !toneCanvas) return
+        // WebGL 上下文恢复后纹理会丢，重新整张上传
+        if (!toneNeedsFullUpload && gl.toneReady && !gl.toneReady()) toneNeedsFullUpload = true
+        if (toneNeedsFullUpload) {
+            let ok = false
+            try { ok = gl.uploadTone(toneCanvas) } catch (e) { ok = false }
+            if (ok) {
+                toneNeedsFullUpload = false
+                toneDirty = null
+            }
+            return
+        }
+        if (toneDirty) {
+            let ok = false
+            try { ok = gl.updateTone(toneCanvas, toneDirty) } catch (e) { ok = false }
+            if (ok) toneDirty = null
+        }
+    }
+
+    function syncToneUi() {
+        if (toneSizeEl) toneSizeEl.value = String(Math.round(toneSize))
+        if (toneSizeVal) toneSizeVal.textContent = String(Math.round(toneSize))
+        if (toneFeatherEl) toneFeatherEl.value = String(Math.round(toneFeather))
+        if (toneFeatherVal) toneFeatherVal.textContent = String(Math.round(toneFeather))
+        if (toneStrengthEl) toneStrengthEl.value = String(Math.round(toneStrength))
+        if (toneStrengthVal) toneStrengthVal.textContent = String(Math.round(toneStrength))
+        updateToneUi()
+    }
+
+    function updateToneUi() {
+        if (toneBtn) {
+            toneBtn.classList.toggle('on', !!toneMode)
+            toneBtn.setAttribute('aria-pressed', toneMode ? 'true' : 'false')
+        }
+        if (dodgeBtn) {
+            dodgeBtn.classList.toggle('on', toneMode === 'lighten')
+            dodgeBtn.setAttribute('aria-pressed', toneMode === 'lighten' ? 'true' : 'false')
+        }
+        if (burnBtn) {
+            burnBtn.classList.toggle('on', toneMode === 'darken')
+            burnBtn.setAttribute('aria-pressed', toneMode === 'darken' ? 'true' : 'false')
+        }
+        if (toneRow) toneRow.classList.toggle('hidden', !(toneMode || toneHasAny))
+        if (toneUndoBtn) toneUndoBtn.disabled = !toneStrokes.length
+        if (toneHint) {
+            if (toneMode === 'lighten') toneHint.textContent = '提亮：涂抹处变亮，Shift 临时压暗'
+            else if (toneMode === 'darken') toneHint.textContent = '压暗：涂抹处变暗，Shift 临时提亮'
+            else if (toneHasAny) toneHint.textContent = '提亮 / 压暗：已涂 ' + toneStrokes.length + ' 笔'
+            else toneHint.textContent = '提亮 / 压暗：像重新打光，只改明暗不改色相'
+        }
+    }
+
+    function setToneMode(mode) {
+        if (!active) return
+        const next = (mode === 'lighten' || mode === 'darken') ? mode : null
+        if (toneStroke) endToneStroke()
+        if (next) {
+            if (lightMode) setLightMode(false)
+            if (maskMode) setMaskMode(null)
+            if (castPick) setCastPick(false)
+        }
+        toneMode = next
+        toneLastPoint = null
+        toneCursorNorm = null
+        updateToneUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        if (next === 'lighten') {
+            setStatus('提亮：在画面上涂抹，涂到处变亮（Shift 反向压暗）')
+        } else if (next === 'darken') {
+            setStatus('压暗：在画面上涂抹，涂到处变暗（Shift 反向提亮）')
+        } else {
+            setStatus(toneHasAny ? '已退出明暗笔刷；笔迹保留，按 1 / 2 继续' : '已关闭明暗笔刷')
+        }
+    }
+
+    function setToneSize(v) {
+        const next = clamp(Math.round(v), TONE_BRUSH_MIN, TONE_BRUSH_MAX)
+        if (next === toneSize) return
+        toneSize = next
+        if (toneSizeEl) toneSizeEl.value = String(next)
+        if (toneSizeVal) toneSizeVal.textContent = String(next)
+        scheduleFrame()
+        setStatus('笔刷 ' + next + ' px')
+    }
+
+    function setToneFeather(v) {
+        const next = clamp(Math.round(v), 0, 100)
+        if (next === toneFeather) return
+        toneFeather = next
+        if (toneFeatherEl) toneFeatherEl.value = String(next)
+        if (toneFeatherVal) toneFeatherVal.textContent = String(next)
+        scheduleFrame()
+        setStatus('羽化 ' + next)
+    }
+
+    function setToneStrength(v) {
+        const next = clamp(Math.round(v), 0, 100)
+        if (next === toneStrength) return
+        toneStrength = next
+        if (toneStrengthEl) toneStrengthEl.value = String(next)
+        if (toneStrengthVal) toneStrengthVal.textContent = String(next)
+        // 力度只影响之后的新笔迹，已经涂好的部分不变，所以这里不改未保存状态
+        scheduleFrame()
+        setStatus('提亮 / 压暗力度 ' + next + '%')
+    }
+
+    // ===== 覆盖层指针（打光 / 减弱蒙版 / 明暗笔刷 / 空格拖动） =====
     function onOverlayDown(e) {
         if (!active || !enabled || e.button !== 0) return
         if (spaceDown) {
@@ -1193,6 +1827,14 @@
             e.preventDefault()
             try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
             overlay.style.cursor = 'grabbing'
+            return
+        }
+        if (castPick) {
+            sampleNeutral(e)
+            return
+        }
+        if (toneMode) {
+            beginToneStroke(e)
             return
         }
         if (maskMode) {
@@ -1209,6 +1851,11 @@
             maskCursorNorm = p ? { nu: p.nu, nv: p.nv } : null
             if (e.shiftKey !== shiftDown) shiftDown = e.shiftKey
         }
+        if (toneMode) {
+            const p = normFromClient(e)
+            toneCursorNorm = p ? { nu: p.nu, nv: p.nv } : null
+            if (e.shiftKey !== shiftDown) shiftDown = e.shiftKey
+        }
         if (overlayPan) {
             const dx = e.clientX - overlayPan.x
             const dy = e.clientY - overlayPan.y
@@ -1218,11 +1865,13 @@
                 try { hook.panBy(dx, dy) } catch (err) { /* 忽略 */ }
             }
             scheduleFrame()
+        } else if (toneStroke) {
+            moveToneStroke(e)
         } else if (maskStroke) {
             moveMaskStroke(e)
         } else if (lightDrag || pendingLight) {
             onLightMove(e)
-        } else if (maskMode) {
+        } else if (maskMode || toneMode) {
             scheduleOverlay()
         }
     }
@@ -1235,6 +1884,11 @@
             scheduleOverlay()
             return
         }
+        if (toneStroke) {
+            endToneStroke()
+            try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+            return
+        }
         if (maskStroke) {
             endMaskStroke()
             try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
@@ -1244,11 +1898,17 @@
     }
 
     function onOverlayLeave() {
-        if (maskStroke || overlayPan || lightDrag || pendingLight) return
+        if (toneStroke || maskStroke || overlayPan || lightDrag || pendingLight) return
+        let dirty = false
         if (maskMode && maskCursorNorm) {
             maskCursorNorm = null
-            scheduleOverlay()
+            dirty = true
         }
+        if (toneMode && toneCursorNorm) {
+            toneCursorNorm = null
+            dirty = true
+        }
+        if (dirty) scheduleOverlay()
     }
 
     function onOverlayWheel(e) {
@@ -1260,9 +1920,12 @@
         if (e.deltaMode === 1) dy *= 16
         else if (e.deltaMode === 2) dy *= 400
         // Ctrl+滚轮调笔刷大小，和液化 / 磨皮保持一致；没有蒙版笔刷时仍用于缩放。
-        if ((e.ctrlKey || e.metaKey) && maskMode) {
+        if ((e.ctrlKey || e.metaKey) && (maskMode || toneMode)) {
             const k = Math.max(-2, Math.min(2, -dy / 100))
-            if (k) setBrushSize(brushSize * Math.pow(1.1, k))
+            if (k) {
+                if (maskMode) setBrushSize(brushSize * Math.pow(1.1, k))
+                else setToneSize(toneSize * Math.pow(1.1, k))
+            }
             return
         }
         // 普通滚轮缩放画面；调色 / 蒙版画布跟着主界面几何一起更新
@@ -1279,7 +1942,7 @@
         if (node && parseFloat(node.value) !== params[key]) node.value = String(params[key])
         const vn = vals[key]
         if (vn) vn.textContent = (key === 'clarity' ? String(params[key]) : (params[key] > 0 ? '+' : '') + params[key])
-        touched = hasEffect()
+        setTouched(hasEffect())
         scheduleFrame()
     }
 
@@ -1290,29 +1953,267 @@
             const vn = vals[k]
             if (vn) vn.textContent = (k === 'clarity' ? String(params[k]) : (params[k] > 0 ? '+' : '') + params[k])
         })
+        if (modeSelect) {
+            modeSelect.value = gradeMode
+            modeSelect.title = '调色模式：' + mode().name + ' — ' + mode().desc + '；选完仍可用滑块继续微调'
+        }
         if (lightStrengthEl) lightStrengthEl.value = String(lightStrength)
         if (lightStrengthVal) lightStrengthVal.textContent = String(lightStrength)
         if (lightTempEl) lightTempEl.value = String(lightTemp)
         if (lightTempVal) lightTempVal.textContent = (lightTemp > 0 ? '+' : '') + lightTemp
         syncMaskUi()
+        syncToneUi()
         updateLightUi()
+        updateCastUi()
     }
 
     function setStatus(msg) {
-        if (statusEl) statusEl.textContent = msg
+        if (statusEl) {
+            statusEl.textContent = msg
+            statusEl.title = msg
+        }
+    }
+
+    // ===== 去偏色 =====
+    function castStateText() {
+        if (!castMean) return '自动估计：缺少中性参考'
+        const prefix = castManual ? '手动取样：' : '自动估计：'
+        if (castGainDeviation() < 0.02) return prefix + '基本中性'
+        return prefix + describeCast(castMean) + (castStrength > 0 ? ' · 已中和' : '')
+    }
+
+    function updateCastUi() {
+        if (castBtn) {
+            castBtn.classList.toggle('on', castOpen || castHasEffect())
+            castBtn.setAttribute('aria-pressed', castOpen ? 'true' : 'false')
+        }
+        if (castRow) castRow.classList.toggle('hidden', !castOpen)
+        if (castStrengthEl && parseFloat(castStrengthEl.value) !== castStrength) {
+            castStrengthEl.value = String(castStrength)
+        }
+        if (castStrengthVal) castStrengthVal.textContent = String(castStrength)
+        if (castPickBtn) {
+            castPickBtn.classList.toggle('on', castPick)
+            castPickBtn.setAttribute('aria-pressed', castPick ? 'true' : 'false')
+        }
+        if (castStateEl) {
+            const txt = castStateText()
+            castStateEl.textContent = txt
+            castStateEl.title = txt
+        }
+    }
+
+    function setCastStrength(v) {
+        castStrength = clamp(Math.round(v), 0, 100)
+        setTouched(hasEffect())
+        updateCastUi()
+        scheduleFrame()
+        setStatus(castStrength > 0
+            ? ('去偏色强度 ' + castStrength + '%')
+            : '已关闭去偏色（参数保留，可再拖回来）')
+    }
+
+    // 重新按整张图估计偏色（离开去偏色后图片没变，结果和进入时一致）
+    function estimateCast() {
+        let st = null
+        try {
+            st = (gl && gl.computeLevels) ? gl.computeLevels(source)
+                : (root.GradeGL ? root.GradeGL.computeLevels(source) : null)
+        } catch (e) { st = null }
+        if (!st) return false
+        castGain = (st.gain || [1, 1, 1]).slice()
+        castMean = st.mean || null
+        return true
+    }
+
+    function applyCastAuto() {
+        if (!active) return
+        estimateCast()
+        castManual = false
+        castAnchor = null
+        castPick = false
+        castOpen = true
+        // 没有明显偏色时保持强度不变，避免出现「开着却没效果」的困惑
+        if (castGainDeviation() > 0.01 && castStrength < 1) castStrength = 60
+        setTouched(hasEffect())
+        syncUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus(!castMean
+            ? '去偏色：画面里缺少可参考的中性色，点「吸管」在画面里指一块白 / 灰处'
+            : (castHasEffect()
+                ? ('去偏色：' + describeCast(castMean) + '，已自动中和')
+                : '去偏色：画面基本中性，没有明显偏色'))
+    }
+
+    function toggleCastRow() {
+        if (!active) return
+        if (castOpen) {
+            castOpen = false
+            castPick = false
+            updateCastUi()
+            updateOverlayState()
+            updateBarMetrics()
+            scheduleOverlay()
+            setStatus(castHasEffect()
+                ? '已收起去偏色参数；效果保留，再点「去偏色」继续调整'
+                : '已关闭去偏色')
+            return
+        }
+        // 有手动取样时保留，不再用自动估计覆盖它
+        if (castManual) {
+            castOpen = true
+            if (castStrength < 1) castStrength = 60
+            setTouched(hasEffect())
+            syncUi()
+            updateOverlayState()
+            updateBarMetrics()
+            ensureBarFits()
+            scheduleFrame()
+            scheduleOverlay()
+            setStatus('去偏色：继续使用吸管取样结果')
+            return
+        }
+        applyCastAuto()
+    }
+
+    function setCastPick(on) {
+        if (!active) return
+        const next = !!on
+        if (next) {
+            if (lightMode) setLightMode(false)
+            if (maskMode) setMaskMode(null)
+            if (toneMode) setToneMode(null)
+            castOpen = true
+        }
+        castPick = next
+        updateCastUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleOverlay()
+        setStatus(next
+            ? '吸管：在画面里点一块本该是白 / 灰的地方（白墙、灰卡、白纸）'
+            : '已结束吸管取样')
+    }
+
+    // 吸管取样：取一小块区域的平均颜色，把三个通道拉到同一亮度
+    function sampleNeutral(e) {
+        if (!active || !source) return
+        const p = normFromClient(e)
+        if (!p) {
+            setStatus('吸管：请点在画面内')
+            return
+        }
+        e.preventDefault()
+        const sw = source.width
+        const sh = source.height
+        const cx = clamp(Math.round(p.nu * sw), 0, sw - 1)
+        const cy = clamp(Math.round(p.nv * sh), 0, sh - 1)
+        const rad = clamp(Math.round(Math.min(sw, sh) * 0.005), 2, 12)
+        const x0 = Math.max(0, cx - rad)
+        const y0 = Math.max(0, cy - rad)
+        const x1 = Math.min(sw, cx + rad + 1)
+        const y1 = Math.min(sh, cy + rad + 1)
+        const w = x1 - x0
+        const h = y1 - y0
+        if (!(w > 0 && h > 0)) return
+        let R = 0, G = 0, B = 0, N = 0
+        try {
+            const c = document.createElement('canvas')
+            c.width = w
+            c.height = h
+            const ctx = c.getContext('2d', { willReadFrequently: true })
+            ctx.drawImage(source, x0, y0, w, h, 0, 0, w, h)
+            const d = ctx.getImageData(0, 0, w, h).data
+            for (let i = 0; i < d.length; i += 4) {
+                if (d[i + 3] < 16) continue
+                R += Math.pow(d[i] / 255, 2.2)
+                G += Math.pow(d[i + 1] / 255, 2.2)
+                B += Math.pow(d[i + 2] / 255, 2.2)
+                N++
+            }
+        } catch (err) {
+            setStatus('吸管：取样失败，请再点一次')
+            return
+        }
+        if (!N) {
+            setStatus('吸管：这块区域是透明的，换一处')
+            return
+        }
+        R /= N; G /= N; B /= N
+        if (!(R + G + B > 0.004)) {
+            setStatus('吸管：这块太暗，换一块白 / 灰的地方')
+            return
+        }
+        const mean = (R + G + B) / 3
+        let gr = mean / Math.max(R, 1e-4)
+        let gg = mean / Math.max(G, 1e-4)
+        let gb = mean / Math.max(B, 1e-4)
+        // 手动取样允许比自动估计更大的幅度，但仍限制在合理范围，避免点到极端颜色后画面失控
+        gr = clamp(gr, 0.35, 2.8)
+        gg = clamp(gg, 0.35, 2.8)
+        gb = clamp(gb, 0.35, 2.8)
+        const y0v = 0.2126 * R + 0.7152 * G + 0.0722 * B
+        const y1v = 0.2126 * gr * R + 0.7152 * gg * G + 0.0722 * gb * B
+        if (y1v > 1e-6) {
+            const k = y0v / y1v
+            gr *= k; gg *= k; gb *= k
+        }
+        castGain = [gr, gg, gb]
+        castMean = [R, G, B]
+        castManual = true
+        castAnchor = { nu: p.nu, nv: p.nv }
+        castPick = false
+        castOpen = true
+        if (castStrength < 1) castStrength = 60
+        setTouched(hasEffect())
+        syncUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus(castGainDeviation() < 0.02
+            ? '吸管：取样点本来接近中性，没有明显偏色'
+            : ('吸管：' + describeCast(castMean) + '，已按取样点中和'))
     }
 
     function applyAuto() {
         if (!active) return
-        params.clarity = 45
-        params.contrast = 6
-        params.saturation = 8
+        const m = mode()
+        params.clarity = m.clarity
+        params.contrast = m.contrast
+        params.saturation = m.saturation
         params.brightness = 0
         params.temperature = 0
         syncUi()
-        touched = true
+        setTouched(true)
         scheduleFrame()
-        setStatus('已应用「通透」：压掉灰雾、找回黑白场，滑块可继续微调')
+        setStatus(gradeMode === 'auto'
+            ? '已应用「通透」：压掉灰雾、找回黑白场，滑块可继续微调'
+            : ('已应用「' + m.name + '」通透：' + m.desc))
+    }
+
+    // 切换模式：模式只决定通透内部各项的比例，同时给出一套起步参数；
+    // 之后滑块照常可调，模式一直生效（直到复位或再换一个）。
+    function setMode(value) {
+        if (!active) return
+        if (!MODES[value]) value = 'auto'
+        gradeMode = value
+        const m = mode()
+        params.clarity = m.clarity
+        params.contrast = m.contrast
+        params.saturation = m.saturation
+        params.brightness = 0
+        params.temperature = 0
+        syncUi()
+        setTouched(true)
+        scheduleFrame()
+        setStatus('调色模式：' + m.name + ' — ' + m.desc)
     }
 
     function resetAll() {
@@ -1332,16 +2233,34 @@
         maskStrength = 15
         maskCursorNorm = null
         maskPointerId = null
+        toneMode = null
+        toneStroke = null
+        toneLastPoint = null
+        tonePointerId = null
+        toneCursorNorm = null
+        toneSize = 260
+        toneFeather = 70
+        toneStrength = 35
+        castStrength = 0
+        castManual = false
+        castAnchor = null
+        castPick = false
+        castOpen = false
+        castGain = (levels.gain || [1, 1, 1]).slice()
         overlayPan = null
+        gradeMode = 'auto'
         clearMaskPixels()
+        clearTonePixels()
         syncUi()
-        touched = false
+        setTouched(false)
         updateLightUi()
+        updateToneUi()
+        updateCastUi()
         updateOverlayState()
         syncOverlayGeometry()
         updateBarMetrics()
         scheduleFrame()
-        setStatus('已复位：调色、光源与蒙版全部归零')
+        setStatus('已复位：去偏色、调色、光源、蒙版与明暗笔迹全部归零')
     }
 
     function bindRange(id, key) {
@@ -1412,8 +2331,9 @@
         comparing = false
         spaceDown = false
         cmpDown = false
-        touched = false
+        setTouched(false)
         params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0 }
+        gradeMode = 'auto'
         lights = []
         lightMode = false
         lightDrag = null
@@ -1438,13 +2358,35 @@
         maskNeedsFullUpload = false
         shiftDown = false
         overlayPan = null
+        castGain = [1, 1, 1]
+        castMean = null
+        castStrength = 0
+        castManual = false
+        castAnchor = null
+        castPick = false
+        castOpen = false
+        toneMode = null
+        toneStrokes = []
+        toneStroke = null
+        toneLastPoint = null
+        tonePointerId = null
+        toneCursorNorm = null
+        toneHasAny = false
+        toneSize = 260
+        toneFeather = 70
+        toneStrength = 35
         ensureMaskCanvas()
+        ensureToneCanvas()
+        clearTonePixels()
         syncUi()
         updateLightUi()
         levels = { black: 0, white: 1 }
         try {
             levels = (gl.computeLevels ? gl.computeLevels(source) : root.GradeGL.computeLevels(source))
         } catch (e) { /* 用默认 0 / 1 */ }
+        castGain = (levels.gain || [1, 1, 1]).slice()
+        castMean = levels.mean || null
+        updateCastUi()
         let ok = false
         try { ok = gl.uploadSource(source) } catch (e) { ok = false }
         if (!ok) {
@@ -1453,9 +2395,11 @@
             info('调色：底图读取失败')
             return false
         }
-        // 一开始传一张空白蒙版：没有涂抹时 shader 也能安全采样
+        // 一开始传一张空白蒙版 / 中性明暗图：没有涂抹时 shader 也能安全采样
         maskNeedsFullUpload = true
         flushMaskUpload()
+        toneNeedsFullUpload = true
+        flushToneUpload()
         hideUnderlying(true)
         if (canvas) canvas.style.pointerEvents = 'none'
         if (bar) bar.classList.remove('hidden')
@@ -1507,12 +2451,38 @@
         maskPending = null
         maskScratchA = null
         maskScratchB = null
+        castPick = false
+        castOpen = false
+        castManual = false
+        castAnchor = null
+        castStrength = 0
+        castGain = [1, 1, 1]
+        castMean = null
+        toneMode = null
+        toneStrokes = []
+        toneStroke = null
+        toneLastPoint = null
+        tonePointerId = null
+        toneCursorNorm = null
+        tonePending = null
+        toneDirty = null
+        toneNeedsFullUpload = false
+        toneHasAny = false
+        toneCanvas = null
+        toneCtx = null
+        toneW = 0
+        toneH = 0
+        toneData = null
+        toneImg = null
         updateMaskUi()
+        updateToneUi()
+        updateCastUi()
         if (raf) { try { cancelAnimationFrame(raf) } catch (e) { /* 忽略 */ } raf = 0 }
         if (overlayRaf) { try { cancelAnimationFrame(overlayRaf) } catch (e) { /* 忽略 */ } overlayRaf = 0 }
         if (gl) {
             try { gl.clear() } catch (e) { /* 忽略 */ }
             if (gl.dropMask) { try { gl.dropMask() } catch (e) { /* 忽略 */ } }
+            if (gl.dropTone) { try { gl.dropTone() } catch (e) { /* 忽略 */ } }
         }
         if (canvas) {
             canvas.style.display = 'none'
@@ -1536,7 +2506,7 @@
         source = null
         W = 0
         H = 0
-        touched = false
+        setTouched(false)
         try { document.documentElement.style.removeProperty('--grade-bar-h') } catch (e) { /* 忽略 */ }
         if (!silent) {
             if (hook && hook.render) hook.render()
@@ -1572,6 +2542,7 @@
             // 让提示先画出来，再做整图导出
             await new Promise((r) => setTimeout(r, 0))
             flushMaskUpload()
+            flushToneUpload()
             const p = uniforms()
             p.compare = 0
             p.maskView = 0
@@ -1597,7 +2568,7 @@
 
     function markSaved() {
         if (!active) return
-        touched = false
+        setTouched(false)
     }
     function markCommitted() { committed = true }
     function resetCommitted() { committed = false }
@@ -1637,6 +2608,7 @@
         bar = el('grade-bar')
         statusEl = el('grade-status')
         cmpBtn = el('grade-compare')
+        modeSelect = el('grade-mode')
         lightBtn = el('grade-light')
         lightRow = el('grade-light-row')
         lightStrengthEl = el('grade-light-strength')
@@ -1663,6 +2635,25 @@
         brushFeatherVal = el('grade-mask-feather-val')
         maskStrengthEl = el('grade-mask-strength')
         maskStrengthVal = el('grade-mask-strength-val')
+        castBtn = el('grade-cast')
+        castRow = el('grade-cast-row')
+        castStrengthEl = el('grade-cast-strength')
+        castStrengthVal = el('grade-cast-strength-val')
+        castPickBtn = el('grade-cast-pick')
+        castStateEl = el('grade-cast-state')
+        toneBtn = el('grade-tone')
+        toneRow = el('grade-tone-row')
+        toneHint = el('grade-tone-hint')
+        dodgeBtn = el('grade-dodge')
+        burnBtn = el('grade-burn')
+        toneSizeEl = el('grade-tone-size')
+        toneSizeVal = el('grade-tone-size-val')
+        toneFeatherEl = el('grade-tone-feather')
+        toneFeatherVal = el('grade-tone-feather-val')
+        toneStrengthEl = el('grade-tone-strength')
+        toneStrengthVal = el('grade-tone-strength-val')
+        toneUndoBtn = el('grade-tone-undo')
+        toneClearBtn = el('grade-tone-clear')
         vals.clarity = el('grade-clarity-val')
         vals.brightness = el('grade-brightness-val')
         vals.contrast = el('grade-contrast-val')
@@ -1683,6 +2674,9 @@
         if (autoBtn) {
             autoBtn.addEventListener('click', applyAuto)
             autoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (modeSelect) {
+            modeSelect.addEventListener('change', () => setMode(modeSelect.value))
         }
         const resetBtn = el('grade-reset')
         if (resetBtn) {
@@ -1727,6 +2721,59 @@
             maskClearBtn.addEventListener('click', clearMask)
             maskClearBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
+        if (castBtn) {
+            castBtn.addEventListener('click', toggleCastRow)
+            castBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (castPickBtn) {
+            castPickBtn.addEventListener('click', () => setCastPick(!castPick))
+            castPickBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        const castAutoBtn = el('grade-cast-auto')
+        if (castAutoBtn) {
+            castAutoBtn.addEventListener('click', applyCastAuto)
+            castAutoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (castStrengthEl) {
+            const sync = () => setCastStrength(parseFloat(castStrengthEl.value) || 0)
+            castStrengthEl.addEventListener('input', sync)
+            castStrengthEl.addEventListener('change', sync)
+        }
+        if (toneBtn) {
+            toneBtn.addEventListener('click', () => setToneMode(toneMode ? null : 'lighten'))
+            toneBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (dodgeBtn) {
+            dodgeBtn.addEventListener('click', () => setToneMode(toneMode === 'lighten' ? null : 'lighten'))
+            dodgeBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (burnBtn) {
+            burnBtn.addEventListener('click', () => setToneMode(toneMode === 'darken' ? null : 'darken'))
+            burnBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (toneUndoBtn) {
+            toneUndoBtn.addEventListener('click', undoTone)
+            toneUndoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (toneClearBtn) {
+            toneClearBtn.addEventListener('click', clearTone)
+            toneClearBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (toneSizeEl) {
+            const sync = () => setToneSize(parseFloat(toneSizeEl.value) || toneSize)
+            toneSizeEl.addEventListener('input', sync)
+            toneSizeEl.addEventListener('change', sync)
+        }
+        if (toneFeatherEl) {
+            const sync = () => setToneFeather(parseFloat(toneFeatherEl.value) || 0)
+            toneFeatherEl.addEventListener('input', sync)
+            toneFeatherEl.addEventListener('change', sync)
+        }
+        if (toneStrengthEl) {
+            const sync = () => setToneStrength(parseFloat(toneStrengthEl.value) || 0)
+            toneStrengthEl.addEventListener('input', sync)
+            toneStrengthEl.addEventListener('change', sync)
+        }
         if (brushSizeEl) {
             const sync = () => setBrushSize(parseFloat(brushSizeEl.value) || brushSize)
             brushSizeEl.addEventListener('input', sync)
@@ -1746,7 +2793,7 @@
             lightStrengthEl.addEventListener('input', () => {
                 lightStrength = clamp(Math.round(parseFloat(lightStrengthEl.value) || 0), 0, 100)
                 if (lightStrengthVal) lightStrengthVal.textContent = String(lightStrength)
-                touched = hasEffect()
+                setTouched(hasEffect())
                 scheduleFrame()
             })
         }
@@ -1754,7 +2801,7 @@
             lightTempEl.addEventListener('input', () => {
                 lightTemp = clamp(Math.round(parseFloat(lightTempEl.value) || 0), -100, 100)
                 if (lightTempVal) lightTempVal.textContent = (lightTemp > 0 ? '+' : '') + lightTemp
-                touched = hasEffect()
+                setTouched(hasEffect())
                 scheduleFrame()
             })
         }
@@ -1801,15 +2848,38 @@
                 if (!shiftDown) {
                     shiftDown = true
                     if (maskMode) scheduleFrame()
+                    if (toneMode) scheduleOverlay()
                 }
                 return
             }
             if (isTextInput()) return
             const cmd = e.ctrlKey || e.metaKey
-            if (cmd && !e.shiftKey && e.code === 'KeyZ' && maskStrokes.length) {
+            if (cmd && !e.shiftKey && e.code === 'KeyZ') {
+                // 明暗笔刷优先撤销自己的笔迹；否则撤销减弱蒙版
+                if ((toneMode && toneStrokes.length) || (!maskStrokes.length && toneStrokes.length)) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    undoTone()
+                    return
+                }
+                if (maskStrokes.length) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    undoMask()
+                    return
+                }
+            }
+            if (e.code === 'KeyW' && !cmd && !e.altKey) {
                 e.preventDefault()
                 e.stopPropagation()
-                undoMask()
+                toggleCastRow()
+                return
+            }
+            if ((e.code === 'Digit1' || e.code === 'Digit2') && !cmd && !e.altKey) {
+                e.preventDefault()
+                e.stopPropagation()
+                const want = e.code === 'Digit1' ? 'lighten' : 'darken'
+                setToneMode(toneMode === want ? null : want)
                 return
             }
             if (e.code === 'KeyB' && !cmd && !e.altKey) {
@@ -1837,10 +2907,12 @@
                 setMaskView(!maskView)
                 return
             }
-            if (maskMode && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+            if ((maskMode || toneMode) && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
                 e.preventDefault()
                 e.stopPropagation()
-                setBrushSize(brushSize * (e.code === 'BracketLeft' ? 0.9 : 1.1))
+                const k = e.code === 'BracketLeft' ? 0.9 : 1.1
+                if (maskMode) setBrushSize(brushSize * k)
+                else setToneSize(toneSize * k)
                 return
             }
             if (e.key === 'Escape') {
@@ -1860,6 +2932,13 @@
                     setStatus('已结束平移')
                     return
                 }
+                if (toneStroke) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    endToneStroke()
+                    setStatus('已结束本次涂抹')
+                    return
+                }
                 if (maskStroke) {
                     e.preventDefault()
                     e.stopPropagation()
@@ -1867,10 +2946,22 @@
                     setStatus('已结束本次涂抹')
                     return
                 }
+                if (castPick) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCastPick(false)
+                    return
+                }
                 if (lightMode) {
                     e.preventDefault()
                     e.stopPropagation()
                     setLightMode(false)
+                    return
+                }
+                if (toneMode) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setToneMode(null)
                     return
                 }
                 if (maskMode) {
@@ -1905,6 +2996,7 @@
             if (e.key === 'Shift') {
                 shiftDown = false
                 if (active && maskMode) scheduleFrame()
+                if (active && toneMode) scheduleOverlay()
                 return
             }
             if (e.code !== 'Space' || !spaceDown) return
@@ -1922,7 +3014,9 @@
             if (lightDrag || pendingLight) cancelLightDrag()
             overlayPan = null
             if (maskStroke) endMaskStroke()
+            if (toneStroke) endToneStroke()
             maskCursorNorm = null
+            toneCursorNorm = null
             updateOverlayState()
             refreshCompare()
         })
@@ -1940,6 +3034,7 @@
         return {
             active, enabled, committed, touched, busy,
             W, H, params: { ...params }, levels: { ...levels },
+            mode: gradeMode, modePreset: mode(),
             useGL: !!gl, comparing: comparing || spaceDown || cmpDown,
             lightMode, lightStrength, lightTemp,
             lightKind, lightShape, lightAngle, lightEdge, selectedLight,
@@ -1950,6 +3045,12 @@
             maskSize: [maskW, maskH],
             brushSize, brushFeather,
             maskReady: !!(gl && gl.maskReady && gl.maskReady()),
+            castStrength, castManual, castOpen, castAnchor,
+            castGain: (castGain || [1, 1, 1]).slice(),
+            castMean: castMean ? castMean.slice() : null,
+            toneMode, toneHasAny, toneStrength, toneSize, toneFeather,
+            toneStrokes: toneStrokes.length,
+            toneSizePx: [toneW, toneH],
         }
     }
 

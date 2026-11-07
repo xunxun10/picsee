@@ -1059,7 +1059,7 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 #inpaint-ai-prompt {
-    width: 300px;
+    width: 210px;
     max-width: calc(100vw - 220px);
     height: 24px;
     padding: 0 6px;
@@ -1092,7 +1092,8 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-/* 第二行右侧：AI 设置（云端 / 本地）与启动本地 AI，用竖线与提示词区分 */
+/* 第二行右侧：AI 设置（云端 / 本地）与启动本地 AI，用竖线与提示词区分。
+   里面的图标都保持 16px，按钮外框自然都是 34×26；不要单独缩小某个图标，否则按钮看起来大小不一 */
 .inpaint-ai-tools {
     display: inline-block;
     margin-left: 10px;
@@ -1237,13 +1238,17 @@ body.fullscreen #viewport { bottom: 0; }
     border-color: #d29100;
     color: #fff;
 }
+/* 高度上限必须和下面画布的 max-height 配套：画布 64vh + 上下 padding 8 + 1px 描边 = 64vh + 18px。
+   以前这里写死 66vh，窗口高度小于 900 时内容区比画布还矮 1~2px，图片区就多出一条竖向滚动条 */
 .ai-result-view {
-    max-height: 66vh;
+    max-height: calc(64vh + 18px);
     padding: 8px;
-    overflow: auto;
     border: 1px solid #ccc;
     border-radius: 4px;
     text-align: center;
+    /* 适应窗口时内容正好放得下，不需要滚动；亚像素取整偶尔多出 1px 也不让它冒滚动条，
+       放大后由 .zoomed 重新打开滚动 */
+    overflow: hidden;
 }
 .ai-result-view canvas {
     display: block;
@@ -1297,7 +1302,7 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-.ai-result-view.zoomed { text-align: left; cursor: grab; }
+.ai-result-view.zoomed { text-align: left; cursor: grab; overflow: auto; }
 .ai-result-view.zoomed canvas { max-width: none; max-height: none; margin: 0; }
 .ai-result-tools select {
     height: 24px;
@@ -1308,14 +1313,6 @@ body.fullscreen #viewport { bottom: 0; }
     color: #333;
     font-size: 12px;
     vertical-align: middle;
-}
-/* 说明文字高度固定（4 行）：发送图 / 遮罩 / 返回图的说明长短不一，切换时窗口不跳变；超长在框内滚动 */
-.ai-result-note {
-    height: 6.4em;
-    margin: 8px 0 0;
-    overflow-y: auto;
-    color: #777;
-    line-height: 1.6;
 }
 /* 提示词翻译确认：原文 / 译文两栏对照，窄窗口自动改成上下排列（不用 flex） */
 #dlg-ai-translate .modal-box { width: 720px; max-width: 92vw; max-height: 90vh; overflow-y: auto; }
@@ -1563,8 +1560,6 @@ body.fullscreen #viewport { bottom: 0; }
 #inpaint-bar #inpaint-ai-local-start.running { background: #eaf5ef; border-color: #a6cfb8; color: #2c7a52; }
 #inpaint-bar #inpaint-ai-local-start.running:hover { background: #e0f0e7; }
 #inpaint-bar #inpaint-ai-local-start:disabled { opacity: 0.45; cursor: default; }
-/* 日志按钮和齿轮并排，图标稍小一点，避免第二行过宽 */
-#inpaint-bar #inpaint-ai-local-log .ico { width: 15px; height: 15px; }
 #dlg-ai .ai-row-check {
     color: #666;
     font-size: 12px;
@@ -2140,6 +2135,8 @@ body.fullscreen #viewport { bottom: 0; }
     padding-right: 6px;
 }
 #grade-bar-hint { margin-right: 8px; }
+/* 调色模式下拉：四个选项，比一排按钮省宽度 */
+#grade-mode { width: 96px; }
 /* 笔刷大小可以到 1200，数值框比通用的 28px 稍宽 */
 #grade-mask-size-val { width: 38px; }
 #grade-mask-strength-val { width: 32px; }
@@ -2157,7 +2154,9 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 #grade-light-hint,
-#grade-mask-hint {
+#grade-mask-hint,
+#grade-cast-hint,
+#grade-tone-hint {
     display: inline-block;
     max-width: 420px;
     margin-right: 8px;
@@ -2169,12 +2168,29 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     white-space: nowrap;
 }
-/* 打光行标题只保留「打光」，参数直接从种类开始，不再占用一整行提示 */
-#grade-light-hint {
+/* 打光 / 去偏色 / 明暗行标题只保留短标题，参数直接从滑块开始 */
+#grade-light-hint,
+#grade-cast-hint,
+#grade-tone-hint {
     max-width: none;
     color: #444;
     font-weight: 600;
 }
+/* 去偏色的估计结果：和磨皮的识别状态同一套外观 */
+#grade-cast-state {
+    display: inline-block;
+    width: 190px;
+    margin-right: 6px;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#grade-tone-size-val { width: 38px; }
 /* 打光行的撤销 / 清除是按钮，和滑块拉开一点距离，避免看起来像行尾文字 */
 #grade-light-row .btn {
     padding: 2px 10px;

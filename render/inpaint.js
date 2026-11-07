@@ -10,7 +10,10 @@
 // 开启「加强」（闪电图标）后插件在普通流程上再加结构优先初始化（Criminisi 优先级）、
 // 粗层更大补丁、独立迭代表和更宽羽化，结构和接缝更连贯但更慢；
 // 勾选「AI 填充」后，应用改为把遮罩附近的 ROI + 黑白遮罩上传到云端局部重绘
-// （默认阿里云百炼通义万相 2.1，主进程负责请求与下载），再把结果按遮罩贴回 ROI。
+// （默认阿里云百炼通义万相 2.1，主进程负责请求与下载），再把结果按遮罩贴回 ROI；
+// 「填充全图」把整张图片涂成移除遮罩，并把整张原图（按长边上限缩放）作为 ROI 上传，再由 AI 整图重绘。
+// AI 返回后可以点「改范围」调整贴回遮罩，再点「重贴」用同一张返回图重新贴回（不重新调用模型），
+// 「保存返回图」把未贴回、未裁剪的 ROI 原图另存为图片。
 // 每次应用的结果都会叠加保留（可继续涂抹其他区域，新结果以已填充的画面为纹理来源），
 // 再点「保存」才会按原图分辨率写入原图目录的 inpainted 子文件夹（文件已在 inpainted 里时直接覆盖原文件，
 // 覆盖后会立即重新载入并以新图作为后续填充的基线）。退出时原图通常不受影响。
@@ -274,11 +277,15 @@
     // 点开时再解码，避免长期占用几十 MB 的 canvas 内存。
     let aiViews = { cloud: null, local: null }
     let aiViewEl = null
+    let aiFullBtnEl = null       // 操作条上的「填充全图」：一次把整张图涂成遮罩并交给 AI
+    let aiRangeEl = null         // AI 返回后「改范围」：调整贴回遮罩，用同一张返回图重新贴回
+    // 改范围编辑中的状态：{ patch, snapshot: { maskStrokes, sourceStrokes, eraseStrokes } }
+    // patch.repasteHidden 为真时暂时不显示这次 AI 结果，露出原图和红色遮罩方便调整。
+    let aiRepaste = null
     let aiResultDlg = null
     let aiResultViewEl = null
     let aiResultCanvasEl = null
     let aiResultMetaEl = null
-    let aiResultNoteEl = null
     let aiResultBgEl = null
     let aiResultMaskEl = null
     let aiResultSplitEl = null
@@ -620,6 +627,11 @@
         aiLocalEl.classList.toggle('on', !!on)
         aiLocalEl.title = label
         aiLocalEl.setAttribute('aria-label', label)
+    }
+    // 「AI 设置」里的「上传整张图片」是保存下来的默认值：普通「应用」时也把整张原图发给 AI，
+    // 但仍然只重绘红色遮罩内的像素。操作条上的「填充全图」不受它影响，始终整图遮罩 + 整图上传。
+    function aiFullOn() {
+        return !!(aiFullEl && aiFullEl.checked)
     }
     // 本地 AI 在「查看」窗口里显示的名称（跟着当前模型类型）
     function localModelLabel() {
@@ -1213,6 +1225,9 @@
         }
         aiViewEl.classList.toggle('hidden', !has)
         aiViewEl.disabled = !has
+        // 保存返回图放在「查看」窗口里，这里只同步窗口内按钮的可用状态
+        const resultSaveEl = el('ai-result-save')
+        if (resultSaveEl) resultSaveEl.disabled = !has || busy
         if (has) {
             aiViewEl.title = '查看上次' + (v.engine === 'local' ? '本地' : '云端') +
                 ' AI 的发送图、遮罩和返回图（返回 ' + v.width + '×' + v.height +
@@ -1362,6 +1377,11 @@
     }
     function updateAiStatus() {
         if (!active || busy) return
+        if (aiRepaste) {
+            if (altDown) setStatus('改范围：Alt 在 AI 模式下不选参考区域；直接涂抹增删红色遮罩')
+            else setStatus('改范围：调整红色遮罩后点「重贴」；再点「改范围」取消')
+            return
+        }
         if (copyOn) {
             if (copySrc) {
                 setStatus(altDown
@@ -2805,6 +2825,9 @@
     function saveMaskNow() {
         if (!active || !file || !maskW || !maskH) return
         if (!hook || !hook.invoke) return
+        // 落盘前顺手清掉已经没用的擦除笔迹：以前这类笔迹会被写进记录，
+        // 下次进入恢复出一份「有笔迹但画面空白」的遮罩
+        pruneDeadErases()
         let points = 0
         for (const st of maskStrokes) points += st.points.length
         for (const st of sourceStrokes) points += st.points.length
@@ -2852,7 +2875,16 @@
             if (st.seq > maxSeq) maxSeq = st.seq
         }
         strokeSeq = Math.max(strokeSeq, maxSeq)
-        if (!maskStrokes.length && !sourceStrokes.length && !eraseStrokes.length) return 0
+        // 旧记录里可能只剩「擦除」笔迹（先涂红、再擦掉、然后应用）：它们已经擦不到任何东西，
+        // 恢复出来画面上什么都没有，却会提示一句「已恢复上次的遮罩」。直接丢掉并清掉这份记录
+        pruneDeadErases()
+        if (!maskStrokes.length && !sourceStrokes.length && !eraseStrokes.length) {
+            try {
+                const c = hook.invoke({ type: 'inpaint-mask-clear', path: file })
+                if (c && typeof c.catch === 'function') c.catch(() => { /* 忽略 */ })
+            } catch (e) { /* 忽略 */ }
+            return 0
+        }
         rebuildMask()
         updateButtons()
         return maskStrokes.length + sourceStrokes.length + eraseStrokes.length
@@ -2886,6 +2918,9 @@
     // 用户主动退出填充：有未保存结果时先确认；silent=true 时退出后由调用方负责重绘
     async function requestExit(opts) {
         if (!active) return true
+        // 改范围编辑中退出：先恢复原来的 AI 结果，再按正常流程提示保存 / 放弃，
+        // 避免把已经应用的返回图当成未确认的临时状态一起丢掉。
+        if (aiRepaste) cancelAiRepaste(true)
         if (unsavedResults && !(await confirmDiscard())) return false
         exit(!!(opts && opts.silent))
         return true
@@ -2894,6 +2929,20 @@
     function allStrokes() {
         const bySeq = (a, b) => a.seq - b.seq
         return maskStrokes.concat(sourceStrokes, eraseStrokes).sort(bySeq)
+    }
+    // 擦除笔迹只会擦掉「比它更早画出来」的红色 / 蓝色笔迹：应用之后红色移除笔迹会清空，
+    // 之前用来擦它的擦除笔迹就再没有作用了。留着不但白占一份回退，退出时还会被写进
+    // 「最近一次遮罩」，下次进入只恢复回一道看不见的擦除笔迹（提示已恢复，画面上什么都没有）。
+    function pruneDeadErases() {
+        if (!eraseStrokes.length) return
+        let first = Infinity
+        for (const st of maskStrokes) if (st.seq < first) first = st.seq
+        for (const st of sourceStrokes) if (st.seq < first) first = st.seq
+        if (!isFinite(first)) {
+            eraseStrokes = []
+            return
+        }
+        eraseStrokes = eraseStrokes.filter((st) => st.seq > first)
     }
     // 撤销 / 清除后按笔迹全量重建，避免依赖增量绘制的中间状态
     function rebuildMask() {
@@ -2957,6 +3006,8 @@
             // 只贴各次应用的 ROI：其余像素与原图相同，不必复制整张结果图
             const s = dw / maskW
             for (const p of resultPatches) {
+                // 改范围期间暂时隐藏这次 AI 结果，露出原图方便看清贴回范围
+                if (p.repasteHidden) continue
                 ctx.drawImage(p.canvas, -dw / 2 + p.x * s, -dh / 2 + p.y * s, p.w * s, p.h * s)
             }
         }
@@ -3005,6 +3056,24 @@
     }
 
     // ===== 按钮状态 =====
+    // 「改范围」只对最近一次 AI 填充生效：只保留最近一个 patch 的返回图数据，
+    // 后续再做本机填充 / 复制时这个入口会隐藏，避免改动已被覆盖的旧结果。
+    function lastAiPatch() {
+        const p = resultPatches[resultPatches.length - 1]
+        return p && p.aiRaw ? p : null
+    }
+    function updateAiRangeBtn(locked) {
+        if (!aiRangeEl) return
+        const p = aiRepaste ? aiRepaste.patch : lastAiPatch()
+        const can = !!p
+        aiRangeEl.classList.toggle('hidden', !can)
+        aiRangeEl.disabled = !can || !!locked
+        aiRangeEl.classList.toggle('on', !!aiRepaste)
+        aiRangeEl.setAttribute('aria-pressed', aiRepaste ? 'true' : 'false')
+        aiRangeEl.title = aiRepaste
+            ? '改范围已开启：调整红色遮罩后点「重贴」用同一张返回图重新贴回（不重新调用 AI）；再点一次取消并恢复原结果'
+            : '改范围：AI 返回后调整贴回用的红色遮罩，再点「重贴」用同一张返回图重新贴回（不重新调用 AI）'
+    }
     function updateButtons() {
         const hasWork = !!(resultPatches.length || maskStrokes.length || sourceStrokes.length ||
             eraseStrokes.length)
@@ -3014,8 +3083,11 @@
         if (clearEl) clearEl.disabled = locked || !hasWork
         if (applyEl) {
             applyEl.disabled = locked
-            applyEl.textContent = locked ? '处理中…' : '应用'
+            // 改范围时「应用」变成「重贴」：直接用上次 AI 返回图按新遮罩贴回，不再调用模型
+            applyEl.textContent = locked ? '处理中…' : (aiRepaste ? '重贴' : '应用')
         }
+        updateAiRangeBtn(locked)
+        if (aiFullBtnEl) aiFullBtnEl.disabled = busy || !!aiRepaste
         if (saveEl) saveEl.disabled = locked || !resultPatches.length
         if (brushEl) brushEl.disabled = locked
         if (repeatEl) {
@@ -3044,9 +3116,10 @@
             copyEl.disabled = locked
             copyEl.title = copyTitle()
         }
-        if (aiEl) aiEl.disabled = busy
+        // 改范围期间不允许切换云端 / 本地 AI，避免编辑中的遮罩被切模式重置
+        if (aiEl) aiEl.disabled = busy || !!aiRepaste
         if (aiSetEl) aiSetEl.disabled = busy
-        if (aiLocalEl) aiLocalEl.disabled = busy
+        if (aiLocalEl) aiLocalEl.disabled = busy || !!aiRepaste
         if (aiLocalSetEl) aiLocalSetEl.disabled = busy
         if (aiLocalStartEl) aiLocalStartEl.disabled = busy || localStartPending || (localStatus.starting && !localStatus.adopted)
         if (aiPromptEl) aiPromptEl.disabled = busy
@@ -3529,7 +3602,7 @@
     // apply() 还没真正占用 busy 的间隙里不能继续落笔，否则可能并发跑两次填充。
     function autoApplyAfterStroke() {
         // 只在普通填充（本机 PatchMatch）下自动应用：AI 填充按次调用，必须手动确认
-        if (!repeatOn || aiAnyOn() || autoApplyLock || busy) return
+        if (!repeatOn || aiAnyOn() || aiRepaste || autoApplyLock || busy) return
         if (!maskStrokes.length || !maskBox) return
         autoApplyLock = true
         updateButtons()
@@ -3583,6 +3656,8 @@
     }
     async function apply() {
         if (!active || busy || !maskCanvas || !fullImage) return
+        // 改范围：这次「应用」改为用上次 AI 返回图按新遮罩重新贴回，不调用模型
+        if (aiRepaste) { await applyAiRepaste(); return }
         if (localAiOn()) { await applyLocalAi(); return }
         if (aiOn()) { await applyAi(); return }
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
@@ -3689,6 +3764,8 @@
             sourceStrokes = sourceStrokes.slice()
             eraseStrokes = eraseStrokes.slice()
             curStroke = null
+            // 红色笔迹已经消费掉，之前用来擦它的擦除笔迹也不再有用
+            pruneDeadErases()
             rebuildMask()
             refreshUnsaved()
             saveMaskNow()
@@ -3754,6 +3831,7 @@
         if (v.persisted) parts.push('上次结果')
         if (v.width !== v.roiW || v.height !== v.roiH) parts.push('贴回时缩放')
         if (v.useFull) parts.push('整图上传')
+        if (v.repasted) parts.push('改范围重贴')
         if (v.elapsedMs) parts.push('用时 ' + Math.round(v.elapsedMs / 1000) + ' 秒')
         return parts.join(' · ')
     }
@@ -4194,24 +4272,6 @@
         const bg = (aiResultBgEl && aiResultBgEl.value) || 'checker'
         aiResultViewEl.className = 'ai-result-view bg-' + bg
     }
-    // 当前视图的说明文字：发送图 / 遮罩 / 返回图各说各的，避免把遮罩当成返回图
-    function aiViewNoteText() {
-        const v = aiViewFor
-        if (!v) return ''
-        if (aiViewMode === 'base') {
-            return '这是实际发送给 AI 的 ROI 图（JPEG 压缩，不含遮罩）。Flux / SD / 云端会再上传一张遮罩，按它在遮罩内重绘；Qwen 没有遮罩输入，只按整块 ROI 编辑，遮罩只用于贴回。'
-        }
-        if (aiViewMode === 'mask') {
-            return '贴回用的黑白遮罩：白色是要替换的区域（红色涂抹范围按原图分辨率向外扩约 3px 后缩放到上传尺寸）。所有引擎都用同一份二值遮罩贴回；Flux / SD / 云端还把它作为重绘条件，Qwen 只按它裁剪返回图。'
-        }
-        return '这是' + (v.engine === 'local' ? '本地 AI（ComfyUI）' : '云端 AI') +
-            '直接返回的 ROI 原图（未贴回、未裁剪），棋盘格处表示透明。' +
-            '软件只把红色遮罩内的像素贴回原图（按原图分辨率合成，边缘 1px 羽化），并在贴回前自动对齐这张返回图和原图的位置、明暗、颜色，' +
-            '所以贴回结果会比这张图暗或亮一些；' +
-            '遮罩外的原图以及返回图里的透明像素都会保留，阴影若落在遮罩外，把物体投影一起涂进红色区域再应用。' +
-            '勾选「对比原图」后左半边显示发送给 AI 的原图（ROI），拖动中间的竖线调整分界，可直接对照重绘前后。' +
-            'Ctrl + 滚轮或下方「＋ / －」可放大到 100% 检查细节，双击图片在 100% 与适应窗口之间切换。'
-    }
     function syncAiViewTabs() {
         const tabs = [
             ['base', aiResultBaseTabEl],
@@ -4235,7 +4295,6 @@
             aiResultSplitEl.disabled = aiViewMode !== 'result' || !hasBase
             if (!hasBase) aiResultSplitEl.checked = false
         }
-        if (aiResultNoteEl) aiResultNoteEl.textContent = aiViewNoteText()
     }
     function setAiViewMode(mode) {
         aiViewMode = mode
@@ -4442,6 +4501,21 @@
         if (aiResultDlg) aiResultDlg.classList.add('hidden')
         aiViewFor = null
     }
+    // 弹窗默认用 translate(-50%, -50%) 居中：窗口高度和弹窗高度差是奇数时，弹窗会停在
+    // 半像素上，12px 小字和 1px 描边就会被拉伸成两份，看起来发虚。打开后按实际尺寸
+    // 取整成 left / top（窗口尺寸变化时再校正一次），关闭时不用还原，下次打开重新计算。
+    function snapAiResultDlg() {
+        if (!aiResultDlg || aiResultDlg.classList.contains('hidden')) return
+        const box = aiResultDlg.querySelector('.modal-box')
+        if (!box) return
+        box.style.transform = 'none'
+        box.style.left = '0px'
+        box.style.top = '0px'
+        const w = box.offsetWidth
+        const h = box.offsetHeight
+        box.style.left = Math.round((window.innerWidth - w) / 2) + 'px'
+        box.style.top = Math.round((window.innerHeight - h) / 2) + 'px'
+    }
     async function openAiResultView() {
         if (!active || !aiResultDlg || !hasAiView()) return
         const v = currentAiView()
@@ -4449,8 +4523,8 @@
         aiViewFor = v
         const seq = aiViewSeq
         aiResultDlg.classList.remove('hidden')
+        snapAiResultDlg()
         if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v) + ' · 正在解码…'
-        if (aiResultNoteEl) aiResultNoteEl.textContent = ''
         if (aiResultMaskEl) {
             aiResultMaskEl.checked = false
             aiResultMaskEl.disabled = !v.maskBytes
@@ -4493,11 +4567,14 @@
             if (aiResultMetaEl) aiResultMetaEl.textContent = aiViewMetaText(v)
             // 每次打开都从返回图开始，再按需切到发送图 / 遮罩
             setAiViewMode('result')
+            // 图片解码后画布才有尺寸，弹窗高度这时才定下来：下一帧再对齐到整数像素
+            requestAnimationFrame(snapAiResultDlg)
         } catch (e) {
             if (seq !== aiViewSeq) return
             if (aiResultMetaEl) {
                 aiResultMetaEl.textContent = aiViewMetaText(v) + ' · 解码失败：' + ((e && e.message) || e)
             }
+            requestAnimationFrame(snapAiResultDlg)
         }
         setTimeout(() => {
             const btn = el('ai-result-close')
@@ -4507,11 +4584,449 @@
         }, 0)
     }
 
+    // ===== 保存 AI 返回图 =====
+    // 把 AI 返回的 ROI 原图（未贴回、未裁剪）另存到用户选择的位置。
+    // 默认放在原图同目录、文件名后加 -ai；扩展名和返回图编码一致时直接写原始字节，
+    // 用户改成另一种格式时再解码重编码（存 JPEG 会先铺白底，避免透明处变黑）。
+    async function saveAiView() {
+        if (!active || busy) return
+        const v = aiViewFor || currentAiView()
+        const rawBytes = asBytes(v && v.bytes)
+        if (!rawBytes || !rawBytes.length) {
+            info('还没有 AI 返回图可保存：请先完成一次 AI 填充')
+            return
+        }
+        const mime = v.mime || 'image/png'
+        const defExt = /jpe?g/i.test(mime) ? 'jpg' : 'png'
+        const f = file || (hook && hook.currentFile ? hook.currentFile() : '')
+        const defPath = f
+            ? splitPath(f).dir + splitPath(f).sep + baseName(f) + '-ai.' + defExt
+            : 'ai-result.' + defExt
+        const resultSaveEl = el('ai-result-save')
+        if (resultSaveEl) resultSaveEl.disabled = true
+        try {
+            const picked = await hook.invoke({ type: 'pick-save-path', defaultPath: defPath, filterExt: defExt })
+            if (!picked || picked.canceled || !picked.filePath) return
+            let outPath = picked.filePath
+            let ext = extName(outPath)
+            // 用户没写扩展名时按返回图本身的格式补上
+            if (!['png', 'jpg', 'jpeg'].includes(ext)) {
+                outPath += '.' + defExt
+                ext = defExt
+            }
+            const jpg = ext === 'jpg' || ext === 'jpeg'
+            let out = null
+            if ((jpg && defExt === 'jpg') || (!jpg && defExt === 'png')) {
+                // 格式一致：直接写 AI 返回的原始字节，不重新压缩
+                out = rawBytes
+            } else {
+                const img = await decodeAiImage(new Blob([rawBytes], { type: mime }))
+                const w = img.width || img.naturalWidth || v.width
+                const h = img.height || img.naturalHeight || v.height
+                const c = document.createElement('canvas')
+                c.width = w
+                c.height = h
+                const ctx = c.getContext('2d')
+                if (jpg) {
+                    ctx.fillStyle = '#fff'
+                    ctx.fillRect(0, 0, w, h)
+                }
+                ctx.drawImage(img, 0, 0, w, h)
+                if (img && typeof img.close === 'function') img.close()
+                out = await canvasToBytes(c, jpg ? 'image/jpeg' : 'image/png',
+                    jpg ? IMG_QUALITY.ULTRA : undefined)
+            }
+            const r = await hook.invoke({ type: 'save-format-bin', path: outPath, bytes: out })
+            if (!r || !r.ok) {
+                info('保存 AI 返回图失败：' + ((r && r.err) || '写入文件出错'))
+                return
+            }
+            const label = splitPath(outPath).name
+            setStatus('AI 返回图已保存：' + label)
+            info('AI 返回图已保存：' + outPath)
+        } catch (e) {
+            info('保存 AI 返回图失败：' + ((e && e.message) || e))
+        } finally {
+            if (resultSaveEl) resultSaveEl.disabled = !hasAiView()
+        }
+    }
+
+    // 由当前红色移除笔迹生成两份遮罩：
+    //   maskFull   = 原图分辨率 ROI 内的二值遮罩（贴回裁剪用，外扩约 3px）
+    //   maskUpload = 缩放到上传尺寸的二值遮罩（上传 / 对齐 / 影调估计用）
+    // 「改范围重贴」也复用同一份逻辑：改完红色笔迹后重新生成遮罩，再按它裁剪同一张返回图。
+    function buildAiMaskInfo(box, rw, rh, aw, ah) {
+        if (!maskCanvas || !maskBox) throw new Error('没有可用的移除区域，请重新涂抹红色遮罩')
+        const GROW_FULL = 3   // 原图像素：盖住抗锯齿、暗边和 1~2px 投影
+        const mbx0 = Math.max(0, maskBox.x0 - GROW_FULL - 2 - box.x0)
+        const mby0 = Math.max(0, maskBox.y0 - GROW_FULL - 2 - box.y0)
+        const mbx1 = Math.min(rw - 1, maskBox.x1 + GROW_FULL + 2 - box.x0)
+        const mby1 = Math.min(rh - 1, maskBox.y1 + GROW_FULL + 2 - box.y0)
+        const mbw = mbx1 - mbx0 + 1
+        const mbh = mby1 - mby0 + 1
+
+        // 只裁遮罩附近的一块，避免整张 ROI 再占一份 RGBA
+        const maskRaw = document.createElement('canvas')
+        maskRaw.width = mbw
+        maskRaw.height = mbh
+        const mrctx = maskRaw.getContext('2d', { willReadFrequently: true })
+        mrctx.drawImage(maskCanvas, box.x0 + mbx0, box.y0 + mby0, mbw, mbh, 0, 0, mbw, mbh)
+        let maskCount = 0
+        const md = mrctx.getImageData(0, 0, mbw, mbh)
+        for (let i = 0; i < mbw * mbh; i++) {
+            // 只把「确实还在」的红色算作遮罩：擦掉一半的笔迹（alpha 很低）不再整块生效
+            const on = md.data[i * 4 + 3] >= 64 && md.data[i * 4] >= md.data[i * 4 + 2]
+            const v = on ? 255 : 0
+            md.data[i * 4] = v
+            md.data[i * 4 + 1] = v
+            md.data[i * 4 + 2] = v
+            md.data[i * 4 + 3] = v
+            if (on) maskCount++
+        }
+        if (!maskCount) throw new Error('没有可用的移除区域，请重新涂抹红色遮罩')
+        mrctx.putImageData(md, 0, 0)
+
+        // 外扩：模糊出灰边后按低阈值二值化，等效于向外膨胀约 1.1 倍模糊半径。
+        // 结果仍是纯黑白：上传给模型的遮罩不做灰度过渡，避免边界出现半原图 / 半噪声。
+        const maskFull = document.createElement('canvas')
+        maskFull.width = mbw
+        maskFull.height = mbh
+        const mgctx = maskFull.getContext('2d', { willReadFrequently: true })
+        try { mgctx.filter = 'blur(' + GROW_FULL + 'px)' } catch (e) { /* 旧内核忽略：保持原遮罩 */ }
+        mgctx.drawImage(maskRaw, 0, 0)
+        const mgd = mgctx.getImageData(0, 0, mbw, mbh)
+        for (let i = 0; i < mbw * mbh; i++) {
+            const v = mgd.data[i * 4] >= 32 ? 255 : 0
+            mgd.data[i * 4] = v
+            mgd.data[i * 4 + 1] = v
+            mgd.data[i * 4 + 2] = v
+            // 透明处必须回到 0：贴回时按 alpha 叠加，黑色像素若保留 alpha 会变成整块遮罩
+            mgd.data[i * 4 + 3] = v
+        }
+        mgctx.putImageData(mgd, 0, 0)
+        maskRaw.width = 0
+        maskRaw.height = 0
+
+        // 上传遮罩：把同一份全分辨率遮罩缩到上传尺寸，再压回纯黑白。
+        // 云端要求黑白图；ComfyUI 的 LoadImageMask 取红通道，结果相同。
+        const maskUpload = document.createElement('canvas')
+        maskUpload.width = aw
+        maskUpload.height = ah
+        const muctx = maskUpload.getContext('2d', { willReadFrequently: true })
+        muctx.fillStyle = '#000'
+        muctx.fillRect(0, 0, aw, ah)
+        muctx.imageSmoothingEnabled = true
+        muctx.drawImage(maskFull, 0, 0, mbw, mbh,
+            mbx0 * aw / rw, mby0 * ah / rh, mbw * aw / rw, mbh * ah / rh)
+        const mud = muctx.getImageData(0, 0, aw, ah)
+        let uploadCount = 0
+        for (let i = 0; i < aw * ah; i++) {
+            const v = mud.data[i * 4] >= 64 ? 255 : 0
+            mud.data[i * 4] = v
+            mud.data[i * 4 + 1] = v
+            mud.data[i * 4 + 2] = v
+            mud.data[i * 4 + 3] = 255
+            if (v) uploadCount++
+        }
+        if (!uploadCount) throw new Error('涂抹区域太小，缩放到上传尺寸后消失了；请把区域涂大一些')
+        muctx.putImageData(mud, 0, 0)
+        return { mbx0, mby0, mbw, mbh, maskFull, maskUpload, maskData: mud.data }
+    }
+
+    // 把 AI 返回图贴回 ROI：解码 -> 对齐位置 -> 对齐影调 -> 按遮罩裁边 -> 合成到 src 上。
+    // src 是「原图 + 这次之前已应用的填充结果」的 ROI（原图分辨率），返回新的 patch canvas。
+    async function composeAiPatch(opts) {
+        const { bytes, mime, rw, rh, aw, ah, src, aiBase, maskInfo } = opts
+        const bmp = await decodeAiImage(new Blob([bytes], { type: mime || 'image/png' }))
+        // 远端可能返回和上传 ROI 不同的宽高（例如补成正方形）；记下原始尺寸，
+        // 「查看」里会标明贴回时是否发生缩放，方便判断接缝 / 变形。
+        const remoteW = bmp.width || bmp.naturalWidth || aw
+        const remoteH = bmp.height || bmp.naturalHeight || ah
+        // 有些返回图带半透明像素：直接叠到原图上会让下面的水印透出来，看起来像残影。
+        // 这里把「有内容」的像素统一改成不透明（alpha>0 -> 255），透明像素仍保留原图。
+        const aiResult = document.createElement('canvas')
+        aiResult.width = aw
+        aiResult.height = ah
+        const arctx = aiResult.getContext('2d', { willReadFrequently: true })
+        arctx.drawImage(bmp, 0, 0, aw, ah)
+        try {
+            const aid = arctx.getImageData(0, 0, aw, ah)
+            for (let i = 0; i < aw * ah; i++) {
+                if (aid.data[i * 4 + 3] > 0) aid.data[i * 4 + 3] = 255
+            }
+            arctx.putImageData(aid, 0, 0)
+        } catch (e) { /* 读像素失败时保留原透明通道 */ }
+        // 贴回前先对齐返回图和原图的影调：云端只改遮罩内，通常估出来就是 0；
+        // 本地模型（Flux 的 VAE 往返约 −7.5% 对比度、Qwen 按区域重绘）不修正会在平滑区域留下补丁状色块。
+        // 几何也先对齐：返回图偶尔整体大 / 小 1% 左右，直接按比例贴回会让砖缝等直线错开几像素。
+        let pasteAi = aiResult
+        try {
+            const align = estimateAiAlign(aiResult, aiBase, maskInfo.maskUpload, aw, ah)
+            if (align) pasteAi = warpAiAlign(aiResult, align, aw, ah, aiBase)
+        } catch (e) { /* 估计失败就按原样贴回 */ }
+        try { matchAiTone(pasteAi, aiBase, maskInfo.maskData, aw, ah) } catch (e) { /* 失败就按原样贴回 */ }
+
+        const patch = document.createElement('canvas')
+        patch.width = rw
+        patch.height = rh
+        const pctx = patch.getContext('2d')
+        pctx.drawImage(src, 0, 0)
+
+        // 原分辨率裁剪块：AI 结果 -> 按遮罩裁边 -> 贴回 patch 的对应位置
+        const crop = document.createElement('canvas')
+        crop.width = maskInfo.mbw
+        crop.height = maskInfo.mbh
+        const cctx = crop.getContext('2d')
+        cctx.imageSmoothingEnabled = true
+        cctx.drawImage(pasteAi,
+            maskInfo.mbx0 * aw / rw, maskInfo.mby0 * ah / rh,
+            maskInfo.mbw * aw / rw, maskInfo.mbh * ah / rh,
+            0, 0, maskInfo.mbw, maskInfo.mbh)
+        cctx.globalCompositeOperation = 'destination-in'
+        // 全分辨率 1px 羽化：只柔化接缝；遮罩已外扩 3px，不会把水印边缘混回来
+        try { cctx.filter = 'blur(1px)' } catch (e) { /* 旧内核忽略 */ }
+        cctx.drawImage(maskInfo.maskFull, 0, 0)
+        cctx.globalCompositeOperation = 'source-over'
+        pctx.drawImage(crop, maskInfo.mbx0, maskInfo.mby0)
+        if (bmp && typeof bmp.close === 'function') bmp.close()
+        return { canvas: patch, remoteW, remoteH }
+    }
+
+    // ===== AI 返回后改范围（用同一张返回图重新贴回，不重新调用模型） =====
+    // 进入：隐藏这次 AI 结果、把它当时用的红色笔迹还原到画布上，用户可继续涂抹 / 擦除。
+    // 应用：按新遮罩重新裁剪同一张返回图；取消：恢复原结果和进入前的笔迹。
+    function enterAiRepaste() {
+        if (!active || busy) return
+        if (aiRepaste) { cancelAiRepaste(); return }
+        const p = lastAiPatch()
+        if (!p) {
+            info('改范围只对最近一次 AI 填充生效：请先完成一次 AI 填充，或回退到这次结果后再试')
+            return
+        }
+        aiRepaste = {
+            patch: p,
+            snapshot: {
+                maskStrokes: maskStrokes,
+                sourceStrokes: sourceStrokes,
+                eraseStrokes: eraseStrokes,
+            },
+        }
+        // 暂时不显示这次 AI 结果，露出原图 + 红色遮罩，方便看清贴回范围
+        p.repasteHidden = true
+        // 还原这次 AI 实际用过的红色笔迹；seq 接到最新，回退优先撤销这些笔迹而不是整次填充。
+        // 填充全图的返回图没有局部遮罩，从整张红图开始，让用户擦掉不想重贴的部分。
+        maskStrokes = p.aiWhole ? [wholeMaskStroke()] : (p.maskStrokes || []).slice()
+        for (const st of maskStrokes) st.seq = ++strokeSeq
+        curStroke = null
+        rebuildMask()
+        refreshUnsaved()
+        saveMaskNow()
+        updateButtons()
+        scheduleSync()
+        setStatus('改范围：调整红色遮罩后点「重贴」（不会重新调用 AI）')
+        info('已进入改范围：隐藏这次 AI 结果并还原它的红色遮罩；调整后点「重贴」，再点「改范围」取消')
+    }
+    function cancelAiRepaste(quiet) {
+        if (!aiRepaste) return
+        const r = aiRepaste
+        aiRepaste = null
+        r.patch.repasteHidden = false
+        maskStrokes = r.snapshot.maskStrokes
+        sourceStrokes = r.snapshot.sourceStrokes
+        eraseStrokes = r.snapshot.eraseStrokes
+        curStroke = null
+        rebuildMask()
+        refreshUnsaved()
+        saveMaskNow()
+        updateButtons()
+        scheduleSync()
+        updateAiStatus()
+        if (!quiet) info('已取消改范围：这次 AI 贴回结果保持不变')
+    }
+    async function applyAiRepaste() {
+        if (!active || busy || !aiRepaste) return
+        const r = aiRepaste
+        const p = r.patch
+        const raw = p.aiRaw
+        if (!raw || !raw.bytes || !raw.bytes.length) {
+            info('上次 AI 返回图已不可用，请取消改范围后重新应用')
+            return
+        }
+        if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
+        // 返回图只覆盖上次的 ROI：新范围超出这块区域的部分没有像素可用，直接提示而不是悄悄漏掉
+        const box = raw.box
+        const bx1 = box.x0 + box.rw - 1
+        const by1 = box.y0 + box.rh - 1
+        if (maskBox.x0 < box.x0 - 2 || maskBox.y0 < box.y0 - 2 ||
+            maskBox.x1 > bx1 + 2 || maskBox.y1 > by1 + 2) {
+            info('新涂抹范围超出了上次 AI 返回图覆盖的区域：请缩小到上次范围内，或取消改范围后重新点「应用」调用 AI')
+            setStatus('改范围：新范围超出上次返回图，请缩小')
+            return
+        }
+        busy = true
+        updateButtons()
+        setStatus('正在按新范围重贴（不重新调用 AI）…')
+        const token = session
+        try {
+            // 1) 这次 AI 结果下面的底图：原图 + 它之前已应用的填充结果
+            const src = document.createElement('canvas')
+            src.width = box.rw
+            src.height = box.rh
+            const sctx = src.getContext('2d')
+            sctx.drawImage(fullImage, box.x0, box.y0, box.rw, box.rh, 0, 0, box.rw, box.rh)
+            const idx = resultPatches.indexOf(p)
+            for (let i = 0; i < idx; i++) {
+                const q = resultPatches[i]
+                const ix0 = Math.max(box.x0, q.x)
+                const iy0 = Math.max(box.y0, q.y)
+                const ix1 = Math.min(box.x0 + box.rw, q.x + q.w)
+                const iy1 = Math.min(box.y0 + box.rh, q.y + q.h)
+                if (ix1 <= ix0 || iy1 <= iy0) continue
+                sctx.drawImage(q.canvas,
+                    ix0 - q.x, iy0 - q.y, ix1 - ix0, iy1 - iy0,
+                    ix0 - box.x0, iy0 - box.y0, ix1 - ix0, iy1 - iy0)
+            }
+
+            // 2) 发送给 AI 的 ROI 原图（用于对齐 / 影调估计）：重新解码当时保存的 JPEG
+            const baseBmp = await decodeAiImage(new Blob([raw.baseBytes], { type: raw.baseMime || 'image/jpeg' }))
+            const aiBase = document.createElement('canvas')
+            aiBase.width = raw.aw
+            aiBase.height = raw.ah
+            const bctx = aiBase.getContext('2d', { willReadFrequently: true })
+            bctx.fillStyle = '#fff'
+            bctx.fillRect(0, 0, raw.aw, raw.ah)
+            bctx.imageSmoothingEnabled = true
+            bctx.drawImage(baseBmp, 0, 0, raw.aw, raw.ah)
+            if (baseBmp && typeof baseBmp.close === 'function') baseBmp.close()
+
+            // 3) 按当前红色遮罩重新生成贴回遮罩，重新裁剪同一张返回图
+            const maskInfo = buildAiMaskInfo(box, box.rw, box.rh, raw.aw, raw.ah)
+            const out = await composeAiPatch({
+                bytes: raw.bytes,
+                mime: raw.mime,
+                rw: box.rw,
+                rh: box.rh,
+                aw: raw.aw,
+                ah: raw.ah,
+                src,
+                aiBase,
+                maskInfo,
+            })
+            src.width = 0
+            src.height = 0
+            if (!active || token !== session) return
+
+            p.canvas = out.canvas
+            p.maskStrokes = maskStrokes.filter((st) => !st.full)
+            p.aiWhole = maskStrokes.some((st) => st.full)
+            p.sourceStrokes = sourceStrokes.slice()
+            p.eraseStrokes = eraseStrokes.slice()
+            p.repasteHidden = false
+            aiRepaste = null
+            // 与普通应用一致：只清红色移除笔迹，蓝色参考区保留
+            maskStrokes = []
+            sourceStrokes = sourceStrokes.slice()
+            eraseStrokes = eraseStrokes.slice()
+            curStroke = null
+            pruneDeadErases()
+            // 重贴改的是已应用结果的像素，数量不变；已经保存过时也要重新标记为「未保存」
+            if (savedPatchCount >= resultPatches.length) savedPatchCount = resultPatches.length - 1
+            rebuildMask()
+            refreshUnsaved()
+            saveMaskNow()
+            // 「查看」里的遮罩同步成实际贴回范围，并标明这是返回后改过范围的
+            const engine = p.aiEngine
+            const v = aiViews[engine]
+            try {
+                if (v) {
+                    const maskBytes = await canvasToBytes(maskInfo.maskUpload, 'image/png', 1)
+                    if (active && token === session && aiViews[engine] === v) {
+                        v.maskBytes = maskBytes
+                        v.repasted = true
+                        persistAiView(engine, v)
+                        updateAiViewBtn()
+                        if (aiResultDlg && !aiResultDlg.classList.contains('hidden')) closeAiResultView()
+                    }
+                }
+            } catch (e) { /* 遮罩记录失败不影响重贴结果 */ }
+            setStatus('已按新范围重贴（未重新调用 AI），可保存或继续涂抹')
+            info('已按新范围重贴：没有重新调用 AI，返回图与原来相同，只改了实际贴回的范围')
+        } catch (e) {
+            info('重贴失败：' + ((e && e.message) || e))
+            setStatus('重贴失败')
+        } finally {
+            if (active && token === session) {
+                busy = false
+                updateButtons()
+                scheduleSync()
+            }
+        }
+    }
+
     // AI 填充：把 ROI 做成「原图 + 遮罩（黑白 / 灰度）」交给云端（通义万相）或本机 ComfyUI，
     // 结果按遮罩贴回 ROI。只取遮罩内的像素，遮罩外保持原图（模型即使改了背景也不会写到画面里）。
     async function applyAi() { return applyAiEngine(false) }
     async function applyLocalAi() { return applyAiEngine(true) }
-    async function applyAiEngine(isLocal) {
+    // 「填充全图」：一次完成三件事——把整张图片涂成红色遮罩、把整张原图发给 AI、按遮罩整图贴回。
+    // 遮罩用一个覆盖全图的大圆点笔迹表示，这样回退、「改范围」、写盘都和普通涂抹走同一套逻辑。
+    function wholeMaskStroke() {
+        const r = Math.max(1, Math.sqrt(maskW * maskW + maskH * maskH) / 2)
+        return {
+            points: [{ x: maskW / 2, y: maskH / 2, gap: false }],
+            width: Math.ceil(r * 2) + 8,
+            kind: 'mask',
+            seq: ++strokeSeq,
+            // 标记成一次性整图遮罩：回退 / 改范围时按整图处理，不混进用户自己画的笔迹
+            full: true,
+        }
+    }
+    async function fillWholeImage() {
+        if (!active || busy || !maskCanvas || !fullImage) return
+        if (aiRepaste) {
+            info('改范围编辑中：请先点「重贴」，或再点「改范围」取消后再用「填充全图」')
+            return
+        }
+        const isLocal = localAiOn()
+        if (!isLocal && !aiOn()) {
+            info('填充全图用的是 AI 填充：请先点「AI」或「本地 AI」启用一种，再点「填充全图」')
+            setStatus('填充全图：请先启用 AI 填充')
+            return
+        }
+        // 先记下用户原来的遮罩：调用失败时恢复，不让整张红图留在画面上
+        // （必须复制数组：下面会把整图笔迹 push 进 maskStrokes，直接存引用会把它一起带进来）
+        const before = {
+            maskStrokes: maskStrokes.slice(),
+            sourceStrokes: sourceStrokes.slice(),
+            eraseStrokes: eraseStrokes.slice(),
+        }
+        const dot = wholeMaskStroke()
+        maskStrokes.push(dot)
+        curStroke = null
+        rebuildMask()
+        refreshUnsaved()
+        updateButtons()
+        scheduleSync()
+        setStatus('填充全图：已涂抹整张图片，正在把整张原图发给 AI…')
+        info('填充全图：整张图片都会作为移除区域，整张原图（按长边上限缩放）发给 AI；耗时和费用 / 显存占用都比局部填充更高')
+        try {
+            await applyAiEngine(isLocal, true)
+        } catch (e) {
+            // apply 内部已经提示过失败原因，这里只负责把临时遮罩恢复回去
+        } finally {
+            // 失败 / 被拦截时 apply 不会清空笔迹：撤掉临时加上的整图笔迹，恢复用户原来的遮罩
+            if (active && maskStrokes.indexOf(dot) >= 0) {
+                maskStrokes = before.maskStrokes
+                sourceStrokes = before.sourceStrokes
+                eraseStrokes = before.eraseStrokes
+                rebuildMask()
+                refreshUnsaved()
+                saveMaskNow()
+                updateButtons()
+                scheduleSync()
+            }
+        }
+    }
+    async function applyAiEngine(isLocal, forceFull) {
         if (!active || busy || !maskCanvas || !fullImage) return
         if (!maskStrokes.length || !maskBox) { info('请先涂抹要移除的区域'); return }
         // 本地模型提示词检查放在读取配置之后：Qwen 允许动作指令，Flux / SD 仍要求正向内容，
@@ -4583,7 +5098,8 @@
         }
 
         const token = session
-        const useFull = !!(aiFullEl && aiFullEl.checked)
+        // 全量上传：forceFull（填充全图）优先；普通「应用」沿用「AI 设置」里保存的默认值
+        const useFull = !!forceFull || aiFullOn()
         const baseBox = maskBox
         let box
         if (useFull) {
@@ -4629,15 +5145,23 @@
         // 极端细长的 ROI 无法同时满足「短边 >= 512」和「长边 <= 4096」：
         // 硬把短边拉到 512 会改变长宽比，贴回后内容明显变形；提示分段处理更可靠。
         if (Math.max(rw, rh) > Math.min(rw, rh) * (AI_API_MAX_SIDE / AI_MIN_SIDE)) {
-            info('涂抹区域过于细长（长宽比超过 8:1），AI 填充会把短边放大到 512 像素，贴回后内容会变形；请分成两段涂抹，或缩小涂抹范围')
-            setStatus('AI 填充：区域过于细长，请分段处理')
+            if (forceFull) {
+                info('整张图片过于细长（长宽比超过 8:1），AI 填充无法在保持比例的同时满足最小 512 像素；请先裁剪成接近常规比例的图片')
+                setStatus('填充全图：图片过于细长')
+            } else {
+                info('涂抹区域过于细长（长宽比超过 8:1），AI 填充会把短边放大到 512 像素，贴回后内容会变形；请分成两段涂抹，或缩小涂抹范围')
+                setStatus('AI 填充：区域过于细长，请分段处理')
+            }
             return
         }
 
         busy = true
         updateButtons()
-        setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') +
-            (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）')) + '…')
+        // 「填充全图」和普通整图上传的耗时提示分开写，避免用户以为只是上传整图
+        const scopeText = forceFull
+            ? '（整图填充）'
+            : (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）'))
+        setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') + scopeText + '…')
         let aiCallStarted = false
         let aiCallCounted = false
 
@@ -4657,82 +5181,10 @@
                     ix0 - box.x0, iy0 - box.y0, ix1 - ix0, iy1 - iy0)
             }
 
-            // 2) 遮罩：只按原图分辨率生成一次（外扩 + 二值化）。
+            // 2) 遮罩：只按原图分辨率生成一次（外扩 + 二值化），同时得到上传尺寸的遮罩。
             //    上传遮罩（Flux / SD）和贴回遮罩都由这一份几何按比例缩放得到，行为一致；
             //    外扩量也固定按原图像素计算，不随上传分辨率放大或缩小。
-            const GROW_FULL = 3   // 原图像素：盖住抗锯齿、暗边和 1~2px 投影
-            const mbx0 = Math.max(0, maskBox.x0 - GROW_FULL - 2 - box.x0)
-            const mby0 = Math.max(0, maskBox.y0 - GROW_FULL - 2 - box.y0)
-            const mbx1 = Math.min(rw - 1, maskBox.x1 + GROW_FULL + 2 - box.x0)
-            const mby1 = Math.min(rh - 1, maskBox.y1 + GROW_FULL + 2 - box.y0)
-            const mbw = mbx1 - mbx0 + 1
-            const mbh = mby1 - mby0 + 1
-
-            // 只裁遮罩附近的一块，避免整张 ROI 再占一份 RGBA
-            const maskRaw = document.createElement('canvas')
-            maskRaw.width = mbw
-            maskRaw.height = mbh
-            const mrctx = maskRaw.getContext('2d', { willReadFrequently: true })
-            mrctx.drawImage(maskCanvas, box.x0 + mbx0, box.y0 + mby0, mbw, mbh, 0, 0, mbw, mbh)
-            let maskCount = 0
-            const md = mrctx.getImageData(0, 0, mbw, mbh)
-            for (let i = 0; i < mbw * mbh; i++) {
-                // 只把「确实还在」的红色算作遮罩：擦掉一半的笔迹（alpha 很低）不再整块生效
-                const on = md.data[i * 4 + 3] >= 64 && md.data[i * 4] >= md.data[i * 4 + 2]
-                const v = on ? 255 : 0
-                md.data[i * 4] = v
-                md.data[i * 4 + 1] = v
-                md.data[i * 4 + 2] = v
-                md.data[i * 4 + 3] = v
-                if (on) maskCount++
-            }
-            if (!maskCount) throw new Error('没有可用的移除区域，请重新涂抹红色遮罩')
-            mrctx.putImageData(md, 0, 0)
-
-            // 外扩：模糊出灰边后按低阈值二值化，等效于向外膨胀约 1.1 倍模糊半径。
-            // 结果仍是纯黑白：上传给模型的遮罩不做灰度过渡，避免边界出现半原图 / 半噪声。
-            const maskFull = document.createElement('canvas')
-            maskFull.width = mbw
-            maskFull.height = mbh
-            const mgctx = maskFull.getContext('2d', { willReadFrequently: true })
-            try { mgctx.filter = 'blur(' + GROW_FULL + 'px)' } catch (e) { /* 旧内核忽略：保持原遮罩 */ }
-            mgctx.drawImage(maskRaw, 0, 0)
-            const mgd = mgctx.getImageData(0, 0, mbw, mbh)
-            for (let i = 0; i < mbw * mbh; i++) {
-                const v = mgd.data[i * 4] >= 32 ? 255 : 0
-                mgd.data[i * 4] = v
-                mgd.data[i * 4 + 1] = v
-                mgd.data[i * 4 + 2] = v
-                // 透明处必须回到 0：贴回时按 alpha 叠加，黑色像素若保留 alpha 会变成整块遮罩
-                mgd.data[i * 4 + 3] = v
-            }
-            mgctx.putImageData(mgd, 0, 0)
-            maskRaw.width = 0
-            maskRaw.height = 0
-
-            // 上传遮罩：把同一份全分辨率遮罩缩到上传尺寸，再压回纯黑白。
-            // 云端要求黑白图；ComfyUI 的 LoadImageMask 取红通道，结果相同。
-            const maskUpload = document.createElement('canvas')
-            maskUpload.width = aw
-            maskUpload.height = ah
-            const muctx = maskUpload.getContext('2d', { willReadFrequently: true })
-            muctx.fillStyle = '#000'
-            muctx.fillRect(0, 0, aw, ah)
-            muctx.imageSmoothingEnabled = true
-            muctx.drawImage(maskFull, 0, 0, mbw, mbh,
-                mbx0 * aw / rw, mby0 * ah / rh, mbw * aw / rw, mbh * ah / rh)
-            const mud = muctx.getImageData(0, 0, aw, ah)
-            let uploadCount = 0
-            for (let i = 0; i < aw * ah; i++) {
-                const v = mud.data[i * 4] >= 64 ? 255 : 0
-                mud.data[i * 4] = v
-                mud.data[i * 4 + 1] = v
-                mud.data[i * 4 + 2] = v
-                mud.data[i * 4 + 3] = 255
-                if (v) uploadCount++
-            }
-            if (!uploadCount) throw new Error('涂抹区域太小，缩放到上传尺寸后消失了；请把区域涂大一些')
-            muctx.putImageData(mud, 0, 0)
+            const maskInfo = buildAiMaskInfo(box, rw, rh, aw, ah)
 
             // 3) 源图缩放到上传尺寸：原图用 JPEG 控制体积，遮罩用 PNG 保持纯黑白
             const aiBase = document.createElement('canvas')
@@ -4749,11 +5201,10 @@
             // 支持遮罩条件；本地只有 Flux Fill / SD 用遮罩做条件（Qwen 是整块 ROI 编辑模型，遮罩只在
             // 贴回时使用）。两种方式都直接上传原图 + 遮罩即可。预填会把 PatchMatch 的纹理 / 结构错误
             // 一起喂给模型，大块水印下反而更乱。
-            setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') +
-                (useFull ? '（整图上传）' : (isLocal ? '（首次可能 1~5 分钟）' : '（通常 10~30 秒）')) + '…')
+            setStatus((isLocal ? '本地 AI 正在填充' : 'AI 正在填充') + scopeText + '…')
             const [imgBytes, maskBytes] = await Promise.all([
                 canvasToBytes(aiBase, 'image/jpeg', 0.92),
-                canvasToBytes(maskUpload, 'image/png', 1),
+                canvasToBytes(maskInfo.maskUpload, 'image/png', 1),
             ])
             ensureAiPrompt(isLocal ? 'local' : 'cloud')
             saveCfg()
@@ -4800,66 +5251,48 @@
 
             // 4) 贴回：AI 结果只铺进遮罩（原分辨率裁剪块），遮罩外保留原 ROI。
             //    合成在全分辨率上做，羽化也只有 1px，不会再随上传缩放被放大成几像素宽。
-            const bmp = await decodeAiImage(new Blob([bytes], { type: res.mime || 'image/png' }))
-            // 远端可能返回和上传 ROI 不同的宽高（例如补成正方形）；记下原始尺寸，
-            // 「查看」里会标明贴回时是否发生缩放，方便判断接缝 / 变形。
-            const remoteW = bmp.width || bmp.naturalWidth || aw
-            const remoteH = bmp.height || bmp.naturalHeight || ah
-            // 有些返回图带半透明像素：直接叠到原图上会让下面的水印透出来，看起来像残影。
-            // 这里把「有内容」的像素统一改成不透明（alpha>0 -> 255），透明像素仍保留原图。
-            const aiResult = document.createElement('canvas')
-            aiResult.width = aw
-            aiResult.height = ah
-            const arctx = aiResult.getContext('2d', { willReadFrequently: true })
-            arctx.drawImage(bmp, 0, 0, aw, ah)
-            try {
-                const aid = arctx.getImageData(0, 0, aw, ah)
-                for (let i = 0; i < aw * ah; i++) {
-                    if (aid.data[i * 4 + 3] > 0) aid.data[i * 4 + 3] = 255
-                }
-                arctx.putImageData(aid, 0, 0)
-            } catch (e) { /* 读像素失败时保留原透明通道 */ }
-            // 贴回前先对齐返回图和原图的影调：云端只改遮罩内，通常估出来就是 0；
-            // 本地模型（Flux 的 VAE 往返约 −7.5% 对比度、Qwen 按区域重绘）不修正会在平滑区域留下补丁状色块。
-            // 几何也先对齐：返回图偶尔整体大 / 小 1% 左右，直接按比例贴回会让砖缝等直线错开几像素。
-            let pasteAi = aiResult
-            try {
-                const align = estimateAiAlign(aiResult, aiBase, maskUpload, aw, ah)
-                if (align) pasteAi = warpAiAlign(aiResult, align, aw, ah, aiBase)
-            } catch (e) { /* 估计失败就按原样贴回 */ }
-            try { matchAiTone(pasteAi, aiBase, mud.data, aw, ah) } catch (e) { /* 失败就按原样贴回 */ }
-
-            const patch = document.createElement('canvas')
-            patch.width = rw
-            patch.height = rh
-            const pctx = patch.getContext('2d')
-            pctx.drawImage(src, 0, 0)
+            const out = await composeAiPatch({
+                bytes,
+                mime: res.mime || 'image/png',
+                rw,
+                rh,
+                aw,
+                ah,
+                src,
+                aiBase,
+                maskInfo,
+            })
+            const patch = out.canvas
+            const remoteW = out.remoteW
+            const remoteH = out.remoteH
             // src 只用于给 patch 打底，后面不再需要，及时释放以降低大图的峰值内存
             src.width = 0
             src.height = 0
 
-            // 原分辨率裁剪块：AI 结果 -> 按遮罩裁边 -> 贴回 patch 的对应位置
-            const crop = document.createElement('canvas')
-            crop.width = mbw
-            crop.height = mbh
-            const cctx = crop.getContext('2d')
-            cctx.imageSmoothingEnabled = true
-            cctx.drawImage(pasteAi,
-                mbx0 * aw / rw, mby0 * ah / rh, mbw * aw / rw, mbh * ah / rh,
-                0, 0, mbw, mbh)
-            cctx.globalCompositeOperation = 'destination-in'
-            // 全分辨率 1px 羽化：只柔化接缝；遮罩已外扩 3px，不会把水印边缘混回来
-            try { cctx.filter = 'blur(1px)' } catch (e) { /* 旧内核忽略 */ }
-            cctx.drawImage(maskFull, 0, 0)
-            cctx.globalCompositeOperation = 'source-over'
-            pctx.drawImage(crop, mbx0, mby0)
-            if (bmp && typeof bmp.close === 'function') bmp.close()
-
+            // 只保留最近一次 AI 结果的原始数据供「改范围」重贴；更早的返回图不再需要，
+            // 清掉引用避免多次 AI 填充后一直占着内存。
+            for (const old of resultPatches) {
+                if (old.aiRaw) old.aiRaw = null
+            }
             resultPatches.push({
                 canvas: patch, x: box.x0, y: box.y0, w: rw, h: rh,
-                maskStrokes, sourceStrokes, eraseStrokes, seq: ++strokeSeq,
+                // 填充全图的整图遮罩只是一次性动作：回退时恢复用户原本的笔迹，而不是整张红图
+                maskStrokes: maskStrokes.filter((st) => !st.full),
+                sourceStrokes, eraseStrokes, seq: ++strokeSeq,
+                // 「改范围」时从整张红图开始，让用户擦掉不想重贴的部分
+                aiWhole: maskStrokes.some((st) => st.full),
                 // 撤销这次填充时同步清掉「查看」里对应的返回图
                 aiEngine: isLocal ? 'local' : 'cloud',
+                // 改范围重贴需要：返回图原始字节、ROI 几何、上传尺寸、发送图（对齐 / 影调用）
+                aiRaw: {
+                    bytes,
+                    mime: res.mime || 'image/png',
+                    box: { x0: box.x0, y0: box.y0, rw, rh },
+                    aw,
+                    ah,
+                    baseBytes: imgBytes,
+                    baseMime: 'image/jpeg',
+                },
             })
             // 和普通填充一致：只清红色移除笔迹，蓝色参考区保留（AI 不使用参考区，
             // 但切回普通填充时还能接着用）；用副本接续，避免改动这次填充的回退快照
@@ -4867,6 +5300,7 @@
             sourceStrokes = sourceStrokes.slice()
             eraseStrokes = eraseStrokes.slice()
             curStroke = null
+            pruneDeadErases()
             rebuildMask()
             refreshUnsaved()
             saveMaskNow()
@@ -4893,9 +5327,10 @@
             // 写一份到磁盘：退出填充 / 关闭软件后，下次进入仍能通过「查看」看到这张返回图
             persistAiView(isLocal ? 'local' : 'cloud', aiViews[isLocal ? 'local' : 'cloud'])
             updateAiViewBtn()
-            setStatus((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
+            const doneText = forceFull ? '整图填充完成' : (isLocal ? '本地 AI 填充完成' : 'AI 填充完成')
+            setStatus(doneText +
                 (ms ? '（' + Math.round(ms / 1000) + ' 秒）' : '') + '，可保存或继续涂抹')
-            info((isLocal ? '本地 AI 填充完成' : 'AI 填充完成') +
+            info(doneText +
                 (ms ? '，用时 ' + Math.round(ms / 1000) + ' 秒' : ''))
         } catch (e) {
             if (aiCallStarted && !aiCallCounted) recordAiCall(false)
@@ -4916,6 +5351,8 @@
         if (!active || busy || !resultPatches.length) return
         const f = file || (hook && hook.currentFile ? hook.currentFile() : '')
         if (!f) { info('请先打开一张图片'); return }
+        // 改范围期间这次 AI 结果暂时隐藏，不能直接保存；先重贴或取消
+        if (aiRepaste) { info('改范围编辑中：请先点「重贴」，或再点「改范围」取消后再保存'); return }
         // 有还没应用的移除笔迹时先提示：保存只写入已应用的结果，避免用户以为新笔迹也被处理了
         if (maskStrokes.length) { info('还有未应用的遮罩，请先点「应用」或回退撤销'); return }
         busy = true
@@ -4928,7 +5365,10 @@
             out.height = maskH
             const ctx = out.getContext('2d')
             ctx.drawImage(fullImage, 0, 0)
-            for (const p of resultPatches) ctx.drawImage(p.canvas, p.x, p.y)
+            for (const p of resultPatches) {
+                if (p.repasteHidden) continue
+                ctx.drawImage(p.canvas, p.x, p.y)
+            }
 
             const ext = outputExt(f)
             const mime = ext === 'jpg' ? 'image/jpeg' : (ext === 'webp' ? 'image/webp' : 'image/png')
@@ -4984,6 +5424,8 @@
     // ===== 撤销 / 清除 =====
     function undo() {
         if (!active || busy) return
+        // 改范围编辑中回退 = 取消这次编辑，保留原来的 AI 结果，避免把整次填充撤掉
+        if (aiRepaste) { cancelAiRepaste(); return }
         const lastMask = maskStrokes[maskStrokes.length - 1]
         const lastSource = sourceStrokes[sourceStrokes.length - 1]
         const lastErase = eraseStrokes[eraseStrokes.length - 1]
@@ -5010,6 +5452,7 @@
             // 下一次回退先逐笔撤销它们，而不是越过它们去撤销更早的填充
             const restored = maskStrokes.concat(sourceStrokes, eraseStrokes).sort((a, b) => a.seq - b.seq)
             for (const st of restored) st.seq = ++strokeSeq
+            pruneDeadErases()
             rebuildMask()
             savedPatchCount = Math.min(savedPatchCount, resultPatches.length)
             refreshUnsaved()
@@ -5034,6 +5477,8 @@
         if (lastErase && lastErase.seq === last) eraseStrokes.pop()
         else if (lastSource && lastSource.seq === last) sourceStrokes.pop()
         else maskStrokes.pop()
+        // 撤销掉最后一条红色 / 蓝色笔迹后，之前擦它的擦除笔迹也就没用了
+        pruneDeadErases()
         if (!maskStrokes.length && !sourceStrokes.length && !eraseStrokes.length && !resultPatches.length) {
             updateAiStatus()
         }
@@ -5045,6 +5490,7 @@
     }
     function clear() {
         if (!active || busy) return
+        aiRepaste = null
         maskStrokes = []
         sourceStrokes = []
         eraseStrokes = []
@@ -5228,6 +5674,7 @@
         loadSharedPrefs()
         curStroke = null
         resultPatches = []
+        aiRepaste = null
         unsavedResults = false
         savedPatchCount = 0
         overwroteOriginal = false
@@ -5318,6 +5765,7 @@
         curStroke = null
         strokePointer = null
         resultPatches = []
+        aiRepaste = null
         aiViews = { cloud: null, local: null }
         closeAiResultView()
         closePromptHistory()
@@ -5386,11 +5834,14 @@
     function paintResults(ctx) {
         if (!ctx || !ctx.canvas || !resultPatches.length || !maskW || !maskH) return false
         if (ctx.canvas.width !== maskW || ctx.canvas.height !== maskH) return false
+        // 改范围编辑中的 patch 也一起贴上：切换子模式压平 / 统一保存时保留原来的 AI 结果，
+        // 不会因为暂时隐藏而丢掉（改范围只影响屏幕预览和保存前的提示）。
         for (const p of resultPatches) ctx.drawImage(p.canvas, p.x, p.y)
         return true
     }
-    // 还有没点「应用」的移除笔迹（保存前提示，避免用户以为新笔迹也被处理）
-    function hasPendingMask() { return !!(active && maskStrokes.length) }
+    // 还有没点「应用」的移除笔迹（保存前提示，避免用户以为新笔迹也被处理）；
+    // 改范围编辑中也算：这次 AI 结果暂时隐藏，保存会漏掉它，必须先重贴或取消。
+    function hasPendingMask() { return !!(active && (maskStrokes.length || aiRepaste)) }
     // 内容编辑统一保存成功后调用：结果已写进 edited，清除「未保存」提醒
     function markSaved() {
         if (!active) return
@@ -5477,12 +5928,13 @@
         aiProgressEl = el('inpaint-ai-progress')
         aiProgressTextEl = el('inpaint-ai-progress-text')
         aiDlgStatusEl = el('ai-dlg-status')
+        aiFullBtnEl = el('inpaint-ai-full')
+        aiRangeEl = el('inpaint-ai-range')
         aiViewEl = el('inpaint-ai-view')
         aiResultDlg = el('dlg-ai-result')
         aiResultViewEl = el('ai-result-view')
         aiResultCanvasEl = el('ai-result-canvas')
         aiResultMetaEl = el('ai-result-meta')
-        aiResultNoteEl = el('ai-result-note')
         aiResultBgEl = el('ai-result-bg')
         aiResultMaskEl = el('ai-result-mask')
         aiResultSplitEl = el('ai-result-split')
@@ -5582,9 +6034,15 @@
         if (colorChipEl) colorChipEl.addEventListener('click', rearmColorRange)
         if (aiEl) aiEl.addEventListener('click', () => setAiMode(!aiOn()))
         if (aiSetEl) aiSetEl.addEventListener('click', openAiSettings)
+        if (aiFullBtnEl) aiFullBtnEl.addEventListener('click', fillWholeImage)
+        if (aiRangeEl) aiRangeEl.addEventListener('click', enterAiRepaste)
         if (aiViewEl) aiViewEl.addEventListener('click', openAiResultView)
         if (aiResultDlg) {
             el('ai-result-close').addEventListener('click', closeAiResultView)
+            // 窗口大小变化后重新对齐整数像素（画布尺寸变了，弹窗高度也会变）
+            window.addEventListener('resize', snapAiResultDlg)
+            const aiResultSaveEl = el('ai-result-save')
+            if (aiResultSaveEl) aiResultSaveEl.addEventListener('click', saveAiView)
             if (aiResultBgEl) aiResultBgEl.addEventListener('change', applyAiResultBg)
             if (aiResultMaskEl) aiResultMaskEl.addEventListener('change', drawAiView)
             if (aiResultSplitEl) aiResultSplitEl.addEventListener('change', drawAiView)
@@ -5697,7 +6155,16 @@
             window.electronAPI.OnComfyuiStatus(handleComfyuiStatus)
         }
         if (aiPromptEl) aiPromptEl.addEventListener('input', saveCfg)
-        if (aiFullEl) aiFullEl.addEventListener('change', saveCfg)
+        if (aiFullEl) {
+            aiFullEl.addEventListener('change', () => {
+                saveCfg()
+                if (active && !busy) {
+                    setStatus(aiFullOn()
+                        ? '默认已改为上传整张图片：普通「应用」也会把整张原图发给 AI（仍只重绘遮罩内）'
+                        : '默认已改为只上传涂抹区域附近（「填充全图」始终上传整张图片）')
+                }
+            })
+        }
         if (aiPromptResetEl) {
             aiPromptResetEl.addEventListener('click', () => {
                 if (!aiPromptEl) return

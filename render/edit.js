@@ -5,9 +5,9 @@
 //     #edit-base-canvas 底图上，再启动下一个子模式，所以切换不会丢失编辑效果。
 //   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和各子模式图标连成一列；
 //     子模式自己的控件仍留在各自的操作条里。
-//   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前标注」，输出到原图目录的
-//     edited 子文件夹（当前图片本身就在 edited 里时直接覆盖原文件）；具体合成与
-//     写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
+//   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前标注」，写回原图位置；
+//     保存前把原图备份到同目录的 edited 子文件夹（当前图片本身就在 edited 里时
+//     直接覆盖原文件）；具体合成与写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
 //   - 右键菜单的入口保持不变，点击后进入内容编辑并切到对应子模式。
 //
 // 压平策略：
@@ -33,7 +33,8 @@
 //   ContentEdit.editKey(e)         操作条内的 Enter / Ctrl+S / Esc 统一交给内容编辑处理
 //   ContentEdit.save()             统一保存（实际合成在 hook.save 里）
 //   ContentEdit.requestExit(opts)  请求退出（填充有未保存结果时先确认）
-//   ContentEdit.exit(silent)       直接退出（silent=true 时由调用方负责重绘）
+//   ContentEdit.exit(silent)       直接退出（silent=true 时由调用方负责重绘；返回 Promise，
+//                                  保存过的话会等重新读盘完成，避免退出时闪一下旧画面）
 (function (root) {
     'use strict'
 
@@ -341,8 +342,10 @@
     }
 
     // silent=true 时由调用方负责后续重绘（翻页 / 切模式等）
+    // onExit 可能返回 Promise（例如保存后要重新读盘）：先等它完成再重绘，
+    // 避免退出瞬间先闪一下旧画面，再把新结果换上来。
     function exit(silent) {
-        if (!active) return
+        if (!active) return Promise.resolve()
         active = false
         starting = false
         startToken++
@@ -356,14 +359,28 @@
         if (started.draw && Draw.isActive()) Draw.exit(true)
         if (started.watermark && Watermark.isActive()) Watermark.exit(true)
         started = { draw: false, watermark: false, inpaint: false, liquify: false, retouch: false, grade: false }
-        clearBase()
         if (Retouch.resetCommitted) Retouch.resetCommitted()
         if (Grade.resetCommitted) Grade.resetCommitted()
-        if (hook && hook.onExit) hook.onExit()
-        if (!silent) {
-            if (hook && hook.render) hook.render()
-            info('已退出内容编辑')
+        let pending = null
+        if (hook && hook.onExit) {
+            try { pending = hook.onExit() } catch (e) { pending = null }
         }
+        const token = startToken
+        // 等读盘期间保留编辑底图（它就是保存出来的画面），读盘完成后再一起撤掉，
+        // 否则会先露出下面那张旧图，闪一下才换成新结果
+        const done = () => {
+            if (token !== startToken) return      // 期间又进入了内容编辑，交给新会话处理
+            clearBase()
+            if (!silent) {
+                if (hook && hook.render) hook.render()
+                info('已退出内容编辑')
+            }
+        }
+        if (pending && typeof pending.then === 'function') {
+            return Promise.resolve(pending).catch(() => { /* 重载失败时仍照常重绘 */ }).then(done)
+        }
+        done()
+        return Promise.resolve()
     }
 
     // 用户主动退出 / 切图 / 切模式前调用：填充有已应用未保存的结果时先确认
@@ -388,7 +405,7 @@
         } finally {
             exiting = false
         }
-        exit(!!(opts && opts.silent))
+        await exit(!!(opts && opts.silent))
         return true
     }
 

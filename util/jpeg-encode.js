@@ -5,8 +5,9 @@
 //   只能用 Chromium 内置量化表按 q 缩放，与原图的量化表无关，于是要么画质掉一档，要么体积涨数倍
 //   （实测 1312x736 的原图 101KB，q=1.0 重编码后 436KB）。本模块在重编码时**沿用原图的量化表
 //   (DQT) 与原图的霍夫曼表 (DHT)**，因此压缩强度、体积与原图同级，画质差异仅在解码/重编码
-//   的 ±1 灰度级量级；同时把原图的 APPn 段（JFIF/EXIF/ICC 等）原样搬过去，只把 EXIF 的
+//   的 ±1 灰度级量级；同时把原图的 APPn 段（JFIF/EXIF 等）搬过去，只把 EXIF 的
 //   Orientation 置回 1 —— 像素已经真的转过了，不能再让显示端转第二次。
+//   ICC 只保留 sRGB 的配置：像素来自 canvas（sRGB），宽色域配置照搬会让颜色偏艳。
 //
 // 输出始终是基线 JPEG（SOF0），像素数据真旋转、无需任何 EXIF 支持即可正确显示。
 (function (root, factory) {
@@ -366,6 +367,7 @@
         bb.u16(0xFFD8)                                  // SOI
 
         for (const seg of src.apps) {                   // APPn/COM 原样搬，EXIF 朝向清零
+            if (!keepAppSegment(seg)) continue
             if (seg[1] === 0xE1) bb.arr(forceOrientationNormal(seg))
             else bb.arr(seg)
         }
@@ -479,5 +481,21 @@
         return bb.out()
     }
 
-    return { parseSource, encodeRotated, rotateRGBA, buildPlane, pickMode, fdct, ZIGZAG }
+    // APPn 段取舍：canvas 解码 / 合成后的像素已经是 sRGB 色彩空间，
+    // 这里只保留 sRGB 的 ICC 配置；Adobe RGB / Display P3 等宽色域配置照搬会让
+    // 重新打开时颜色偏艳（像素值被当成宽色域解释）。MPF 等记录文件偏移的 APP2
+    // 重编码后也会失效，一并丢掉。EXIF（APP1）与其它 APPn 原样保留。
+    function keepAppSegment(seg) {
+        if (!seg || seg.length < 4 || seg[0] !== 0xFF) return false
+        if (seg[1] !== 0xE2) return true
+        let tag = ''
+        for (let i = 4; i < 16 && i < seg.length; i++) tag += String.fromCharCode(seg[i])
+        if (tag.indexOf('ICC_PROFILE') !== 0) return false
+        for (let i = 4; i + 3 < seg.length; i++) {
+            if (seg[i] === 0x73 && seg[i + 1] === 0x52 && seg[i + 2] === 0x47 && seg[i + 3] === 0x42) return true
+        }
+        return false
+    }
+
+    return { parseSource, encodeRotated, rotateRGBA, buildPlane, pickMode, fdct, ZIGZAG, forceOrientationNormal, keepAppSegment }
 })

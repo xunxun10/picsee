@@ -141,6 +141,7 @@ function Get(msg) {
                 engine,
                 model: typeof e.model === 'string' ? e.model.slice(0, 200) : '',
                 useFull: !!e.useFull,
+                repasted: !!e.repasted,
                 elapsedMs: Number(e.elapsedMs) || 0,
                 at: Number(e.at) || 0,
                 maskBytes,
@@ -200,6 +201,8 @@ function Save(msg) {
             engine,
             model: typeof src.model === 'string' ? src.model.slice(0, 200) : '',
             useFull: !!src.useFull,
+            // 返回后在「改范围」里重新贴回过：遮罩文件记录的是实际贴回范围，不再是上传时的遮罩
+            repasted: !!src.repasted,
             elapsedMs: Number(src.elapsedMs) || 0,
             at: Number(src.at) || Date.now(),
             mask: maskBytes && maskBytes.length ? names.mask : '',
