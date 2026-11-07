@@ -6,8 +6,8 @@
 //   - 统一的「保存」与「退出」也放在左侧竖向图标列下方，和各子模式图标连成一列；
 //     子模式自己的控件仍留在各自的操作条里。
 //   - 保存按原图分辨率合成「底图 + 填充结果 + 水印 + 当前标注」，写回原图位置；
-//     保存前把原图备份到同目录的 edited 子文件夹（当前图片本身就在 edited 里时
-//     直接覆盖原文件）；具体合成与写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
+//     保存前把原图备份到同目录的 edited.src 子文件夹（当前图片本身就在 edited.src
+//     / 旧版 edited 里时直接覆盖原文件）；具体合成与写文件留在 renderer（涉及全尺寸加载、旋转与主进程调用）。
 //   - 右键菜单的入口保持不变，点击后进入内容编辑并切到对应子模式。
 //
 // 压平策略：
@@ -108,6 +108,23 @@
 
     function getBaseCanvas() {
         return base && base.width > 0 ? base : null
+    }
+
+    // 放大把整张底图换成了新尺寸（2 倍）：只换像素与宽高，屏幕几何仍跟随 #img-single，
+    // 因为放大保持宽高比，CSS 尺寸不用改。返回是否替换成功。
+    function replaceBase(canvas) {
+        if (!active || !base || !canvas) return false
+        const w = canvas.width | 0
+        const h = canvas.height | 0
+        if (!w || !h) return false
+        base.width = w
+        base.height = h
+        const ctx = base.getContext('2d')
+        ctx.clearRect(0, 0, w, h)
+        ctx.imageSmoothingEnabled = true
+        ctx.drawImage(canvas, 0, 0, w, h)
+        sync()
+        return true
     }
 
     // ===== 压平当前子模式 =====
@@ -478,7 +495,7 @@
     }
 
     root.ContentEdit = {
-        init, start, switchTo, isActive, currentSub, getBaseCanvas, sync,
+        init, start, switchTo, isActive, currentSub, getBaseCanvas, replaceBase, sync,
         editKey, save, requestExit, exit,
     }
 })(typeof self !== 'undefined' ? self : this)

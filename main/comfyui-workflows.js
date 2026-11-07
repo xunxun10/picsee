@@ -31,6 +31,65 @@ const DEFAULT_QWEN_GGUF_BASE_UNET = 'qwen_image_2.1_Q4_K_M.gguf'
 const DEFAULT_QWEN_GGUF_UNET = 'qwen_image_2.1_turbo_Q4_K_M.gguf'
 const DEFAULT_QWEN_GGUF_CLIP = 'Qwen3-VL-8B-Instruct-Q4_K_M.gguf'
 
+// 模型下载信息：就绪检查发现文件缺失时，把下载页和应放的相对目录一起交给界面弹框。
+// 优先用 ModelScope（国内可直接访问）；file 是仓库里的实际文件名，和程序默认名不一致时
+// 用 note 提醒改名（或改设置里的模型名），否则 ComfyUI 仍然找不到。
+const MODEL_DOWNLOADS = {
+    [DEFAULT_UNET]: {
+        url: 'https://www.modelscope.cn/models/1038lab/FLUX.1-Fill-dev_fp8',
+        file: 'FLUX.1-Fill-dev_fp8.safetensors',
+        note: '仓库里的文件叫 FLUX.1-Fill-dev_fp8.safetensors，下载后改名为 flux1-fill-dev-fp8.safetensors，或在设置里填写实际文件名。',
+    },
+    [DEFAULT_CLIP_L]: {
+        url: 'https://www.modelscope.cn/models/AI-ModelScope/flux_text_encoders',
+        file: 'clip_l.safetensors',
+    },
+    [DEFAULT_T5]: {
+        url: 'https://www.modelscope.cn/models/AI-ModelScope/flux_text_encoders',
+        file: 't5xxl_fp8_e4m3fn.safetensors',
+    },
+    [DEFAULT_VAE]: {
+        url: 'https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell',
+        file: 'ae.safetensors',
+    },
+    [DEFAULT_QWEN_UNET]: {
+        url: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1',
+        file: 'diffusion_models/qwen_image_2.1_int8_convrot.safetensors',
+    },
+    [DEFAULT_QWEN_TURBO_UNET]: {
+        url: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1',
+        file: 'diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors',
+    },
+    [DEFAULT_QWEN_CLIP]: {
+        url: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1',
+        file: 'text_encoders/qwen3vl_8b_int8_convrot.safetensors',
+    },
+    [DEFAULT_QWEN_VAE]: {
+        url: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1',
+        file: 'vae/qwen_image_2.1_vae_bf16.safetensors',
+    },
+    [DEFAULT_QWEN_GGUF_UNET]: {
+        url: 'https://www.modelscope.cn/models/Abiray/Qwen-Image-2.1-Turbo-GGUF',
+        file: 'qwen_image_2.1_turbo_Q4_K_M.gguf',
+    },
+    [DEFAULT_QWEN_GGUF_BASE_UNET]: {
+        url: 'https://www.modelscope.cn/models/Abiray/Qwen-Image-2.1-GGUF',
+        file: 'qwen_image_2.1_Q4_K_M.gguf',
+    },
+    [DEFAULT_QWEN_GGUF_CLIP]: {
+        url: 'https://www.modelscope.cn/models/Qwen/Qwen3-VL-8B-Instruct-GGUF',
+        file: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
+        note: '仓库里的文件叫 Qwen3VL-8B-Instruct-Q4_K_M.gguf（第二个单词少一个短横线），下载后改名为 Qwen3-VL-8B-Instruct-Q4_K_M.gguf，或在设置里填写实际文件名。',
+    },
+}
+
+// Flux Fill 的 GGUF 权重目前只有 Hugging Face 上的社区量化，ModelScope 没有镜像。
+const FLUX_GGUF_DOWNLOAD = {
+    url: 'https://huggingface.co/YarvixPA/FLUX.1-Fill-dev-GGUF',
+    file: 'flux1-fill-dev-Q4_K.gguf',
+    note: 'Flux Fill 的 GGUF 版权重暂未上架 ModelScope，需要从 Hugging Face 下载；下载后把文件放进 models\\diffusion_models。',
+}
+
 // Turbo checkpoint 内置的固定 sigma 表（8 步）：官方模板用 ManualSigmas 原样传入。
 // 改步数或换成普通 scheduler 会明显掉质量，所以 Turbo 流程把 steps / CFG 锁死。
 const TURBO_STEPS = 8
@@ -42,8 +101,8 @@ function qwenPromptText(prompt) {
     return (String(prompt || '').trim() || QWEN_DEFAULT_PROMPT).slice(0, MAX_PROMPT_LEN)
 }
 
-function modelSpec(field, label, node, input, folder) {
-    return { field, label, node, input, folder }
+function modelSpec(field, label, node, input, folder, download) {
+    return { field, label, node, input, folder, download: download || null }
 }
 
 // 加载节点按流程固定：safetensors 用 ComfyUI 自带 loader，GGUF 用 ComfyUI-GGUF 的 loader，
@@ -121,6 +180,7 @@ function buildFlux(loaders) {
                     positive: ['9', 0],
                     negative: ['9', 1],
                     latent_image: ['9', 2],
+                    // 普通填充固定 1.0；高清修复（SeedVR2）走独立工作流，不经过这里
                     denoise: 1.0,
                 },
             },
@@ -257,14 +317,20 @@ class Workflow {
         const nodes = []
         for (const m of this.modelSpecs) if (!nodes.includes(m.node)) nodes.push(m.node)
         for (const n of this.extraNodes) if (!nodes.includes(n)) nodes.push(n)
-        const models = this.modelSpecs.map((m) => ({
-            field: m.field,
-            label: m.label,
-            folder: m.folder,
-            node: m.node,
-            input: m.input,
-            name: String((cfg && cfg[m.field]) || ''),
-        }))
+        const defaults = this.defaults || {}
+        const models = this.modelSpecs.map((m) => {
+            const name = String((cfg && cfg[m.field]) || '')
+            return {
+                field: m.field,
+                label: m.label,
+                folder: m.folder,
+                node: m.node,
+                input: m.input,
+                name,
+                // 下载信息按「方案默认文件名」取：用户手填其它量化版时，仍能指向同一个仓库
+                download: m.download || MODEL_DOWNLOADS[defaults[m.field]] || MODEL_DOWNLOADS[name] || null,
+            }
+        })
         return { nodes, models, plugin: this.plugin }
     }
 
@@ -317,7 +383,7 @@ const WORKFLOW_LIST = [
         usesMask: true,
         defaults: { vae: DEFAULT_VAE },
         modelSpecs: [
-            modelSpec('unet', '扩散模型', 'UnetLoaderGGUF', 'unet_name', 'models/diffusion_models'),
+            modelSpec('unet', '扩散模型', 'UnetLoaderGGUF', 'unet_name', 'models/diffusion_models', FLUX_GGUF_DOWNLOAD),
             modelSpec('clipL', 'CLIP-L', 'DualCLIPLoaderGGUF', 'clip_name1', 'models/text_encoders'),
             modelSpec('t5', 'T5 文本编码器', 'DualCLIPLoaderGGUF', 'clip_name2', 'models/text_encoders'),
             modelSpec('vae', 'VAE', 'VAELoader', 'vae_name', 'models/vae'),

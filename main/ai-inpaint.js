@@ -1,15 +1,21 @@
-// AI 填充（主进程）：阿里云百炼「通义万相 2.1」局部重绘。
+// AI 填充（主进程）：阿里云百炼「千问图像编辑 2.1」局部重绘。
 //
 // 为什么不是 DeepSeek：DeepSeek API 目前只提供文本 / 图片理解，没有图像生成或
-// 图像编辑接口，无法返回填充后的像素。这里使用支持「原图 + 黑白遮罩」的
-// wanx2.1-imageedit，按张后付费（官方价约 0.14 元/张），只把遮罩区域交给服务端。
+// 图像编辑接口，无法返回填充后的像素。这里使用 qwen-image-2.1 系列做指令编辑，
+// 按成功生成张数后付费（turbo 约 0.10 元/张，pro 约 0.25 元/张）。
 //
-// 调用流程（HTTP 异步任务）：
-//   1. POST {endpoint}/services/aigc/image2image/image-synthesis
-//      input.function = description_edit_with_mask
-//      base_image_url / mask_image_url 支持 data:image/...;base64,...
-//   2. 轮询 GET {endpoint}/tasks/{task_id}，完成后返回图片 URL
+// 调用流程（Qwen 系列，同步返回）：
+//   1. POST {endpoint}/services/aigc/multimodal-generation/generation
+//      input.messages[0].content = [ {image: 原图 ROI}, {text: 提示词} ]
+//      parameters.size = "宽*高"（512*512 ~ 2048*2048）
+//   2. 响应 output.choices[0].message.content[].image 是临时 URL
 //   3. 主进程下载结果图片，把二进制交给渲染进程贴回 ROI
+//
+// 注意：Qwen 图像编辑没有原生 mask 参数，和本地 Qwen-Image 2.1 一样只上传 ROI +
+// 提示词，由模型重画整块区域；渲染进程贴回时再按遮罩裁剪，遮罩外不受影响。
+//
+// 兼容：模型名不是 qwen-image 开头（wan* 系列，如 wanx2.1-imageedit）时，走旧的
+// 「万相 + 原生遮罩」异步任务接口，方便以后换成其他万相模型。
 //
 // API Key 只保存在主进程：优先用 Electron safeStorage 加密，系统不支持时退回
 // 明文（文件权限 0600）。渲染进程只能拿到 hasKey / 末四位提示，拿不到完整 Key。
@@ -20,12 +26,19 @@ const { app, net, safeStorage } = require('electron')
 
 const CONFIG_FILE = 'ai-inpaint.json'
 const DEFAULT_ENDPOINT = 'https://dashscope.aliyuncs.com/api/v1'
-const DEFAULT_MODEL = 'wanx2.1-imageedit'
-const DEFAULT_PROMPT = '将涂抹区域替换为与周围环境自然衔接的干净背景，保持原有光照、亮度、色彩、纹理和透视一致，不要出现新的物体、黑色阴影或暗角。'
+const DEFAULT_MODEL = 'qwen-image-2.1-turbo'
+const DEFAULT_PROMPT = '去掉涂抹区域内的物体、人物、文字和水印，用周围原有的背景纹理自然补全，保持原有光照、亮度、色彩和透视与周围一致，不要留下边缘痕迹，不要出现新的物体。'
+// 旧版本的默认提示词（万相时期）；升级后如果用户没改过，就换成新的默认写法
+const OLD_DEFAULT_PROMPT = '将涂抹区域替换为与周围环境自然衔接的干净背景，保持原有光照、亮度、色彩、纹理和透视一致，不要出现新的物体、黑色阴影或暗角。'
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_PROMPT_LEN = 800
 const TASK_TIMEOUT_MS = 120000
 const POLL_INTERVAL_MS = 2000
+// Qwen 编辑是同步接口，单次通常 5~30 秒；给足 3 分钟避免网络慢时误判超时
+const QWEN_TIMEOUT_MS = 180000
+// Qwen 图像编辑输出的尺寸范围：单边 512~2048、总像素不超过 2048²，宽高比 1:8~8:1
+const QWEN_MIN_SIDE = 512
+const QWEN_MAX_SIDE = 2048
 
 function configPath() {
     return path.join(app.getPath('userData'), CONFIG_FILE)
@@ -34,7 +47,16 @@ function configPath() {
 function readRaw() {
     try {
         const o = JSON.parse(fs.readFileSync(configPath(), 'utf8') || '{}')
-        return o && typeof o === 'object' ? o : {}
+        if (!o || typeof o !== 'object') return {}
+        // 旧版本的默认模型是 wanx2.1-imageedit，会被写进配置；升级后静默迁到千问。
+        // 保存过一次设置（modelMigrated）后就不再覆盖，用户想用万相可以自己填回去。
+        if (!o.modelMigrated && (!o.model || o.model === 'wanx2.1-imageedit')) {
+            o.model = DEFAULT_MODEL
+        }
+        if (!o.promptMigrated && o.prompt === OLD_DEFAULT_PROMPT) {
+            o.prompt = DEFAULT_PROMPT
+        }
+        return o
     } catch (e) {
         return {}
     }
@@ -71,6 +93,7 @@ function normalizeEndpoint(v) {
     // 允许直接粘贴完整接口地址；先去掉接口后缀，再处理兼容模式前缀
     s = s.replace(/\/images\/generations$/i, '')
     s = s.replace(/\/services\/aigc\/image2image\/image-synthesis$/i, '')
+    s = s.replace(/\/services\/aigc\/multimodal-generation\/generation$/i, '')
     s = s.replace(/\/tasks\/[^/]+$/i, '')
     s = s.replace(/\/compatible-mode(?:\/v1)?$/i, '/api/v1')
     s = s.replace(/\/+$/, '')
@@ -112,7 +135,7 @@ function SaveConfig(msg) {
     const newKey = String((msg && msg.apiKey) || '').trim()
     if (newKey) key = newKey
 
-    const next = { endpoint, model, prompt }
+    const next = { endpoint, model, prompt, modelMigrated: true, promptMigrated: true }
     if (key) {
         let encrypted = false
         try {
@@ -318,8 +341,12 @@ async function Run(msg, onProgress) {
     const width = Number(msg && msg.width) | 0
     const height = Number(msg && msg.height) | 0
     if (!image || !mask) return { ok: false, err: 'AI 填充参数不完整' }
+    const qwen = isQwenModel(config.model)
     if (width < 512 || height < 512 || width > 4096 || height > 4096) {
         return { ok: false, err: 'AI 填充区域尺寸需在 512~4096 像素之间' }
+    }
+    if (qwen && (width > QWEN_MAX_SIDE || height > QWEN_MAX_SIDE)) {
+        return { ok: false, err: '千问模型单边最多 2048 像素，请缩小涂抹范围后重试' }
     }
     if (image.length > MAX_IMAGE_BYTES || mask.length > MAX_IMAGE_BYTES) {
         return { ok: false, err: '上传图块超过 10MB，请缩小涂抹范围后重试' }
@@ -327,41 +354,17 @@ async function Run(msg, onProgress) {
     const prompt = String((msg && msg.prompt) || raw.prompt || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN)
     const started = Date.now()
 
-    const body = {
-        model: config.model,
-        input: {
-            function: 'description_edit_with_mask',
-            prompt,
-            base_image_url: 'data:' + mimeOf(image) + ';base64,' + image.toString('base64'),
-            mask_image_url: 'data:' + mimeOf(mask) + ';base64,' + mask.toString('base64'),
-        },
-        parameters: { n: 1, watermark: false },
-    }
-
     const emit = (data) => emitProgress(onProgress, msg, Object.assign({
         elapsedMs: Date.now() - started,
     }, data))
 
     try {
         emit({ stage: 'uploading' })
-        const created = await createTask(config, body)
-        let output = created.output
-        if (output.task_status === 'SUCCEEDED') {
-            emit({ stage: 'downloading', taskStatus: 'SUCCEEDED' })
+        let img
+        if (qwen) {
+            img = await runQwenEdit(config, { image, width, height, prompt }, emit)
         } else {
-            emit({
-                stage: output.task_status === 'RUNNING' ? 'running' : 'queued',
-                taskStatus: output.task_status,
-            })
-            output = await waitTask(config, created.taskId, started, emit)
-            emit({ stage: 'downloading', taskStatus: 'SUCCEEDED' })
-        }
-        const results = Array.isArray(output.results) ? output.results : []
-        const hit = results.find((r) => r && r.url)
-        if (!hit) throw new Error(errText({ output }, 'AI 填充完成但没有返回图片'))
-        const img = await request(hit.url, { timeout: 60000 })
-        if (img.statusCode < 200 || img.statusCode >= 300) {
-            throw new Error('下载 AI 结果失败（HTTP ' + img.statusCode + '）')
+            img = await runWanMask(config, { image, mask, width, height, prompt }, started, emit)
         }
         emit({ stage: 'done' })
         return {
@@ -377,6 +380,147 @@ async function Run(msg, onProgress) {
         emit({ stage: 'error', err })
         return { ok: false, err }
     }
+}
+
+// 模型名以 qwen-image 开头时走千问图像编辑（同步多模态接口）
+function isQwenModel(model) {
+    return /^qwen-image/i.test(String(model || '').trim())
+}
+
+// Qwen 编辑的 size 参数：在 512² ~ 2048² 内保持比例，长边补到 1024 以上以保证细节，
+// 最后对齐到 16 的倍数（接口本身也会把输出调到最近的 16 倍数）。
+function qwenSize(width, height) {
+    let w = Math.max(1, Math.round(width))
+    let h = Math.max(1, Math.round(height))
+    const long = Math.max(w, h)
+    if (long < 1024) {
+        const k = 1024 / long
+        w *= k
+        h *= k
+    }
+    const long2 = Math.max(w, h)
+    if (long2 > QWEN_MAX_SIDE) {
+        const k = QWEN_MAX_SIDE / long2
+        w *= k
+        h *= k
+    }
+    const px = w * h
+    if (px > QWEN_MAX_SIDE * QWEN_MAX_SIDE) {
+        const k = Math.sqrt((QWEN_MAX_SIDE * QWEN_MAX_SIDE) / px)
+        w *= k
+        h *= k
+    }
+    if (Math.min(w, h) < QWEN_MIN_SIDE) {
+        const k = QWEN_MIN_SIDE / Math.min(w, h)
+        w *= k
+        h *= k
+    }
+    // 极细长的 ROI 再压回 8:1，避免接口报宽高比错误
+    const ratio = Math.max(w / h, h / w)
+    if (ratio > 8) {
+        if (w > h) h = w / 8
+        else w = h / 8
+    }
+    // 短边下限可能把长边顶回 2048 以上（只有长宽比 >4:1 才会遇到），最后再兜一次
+    const long3 = Math.max(w, h)
+    if (long3 > QWEN_MAX_SIDE) {
+        const k = QWEN_MAX_SIDE / long3
+        w *= k
+        h *= k
+    }
+    return {
+        w: Math.max(QWEN_MIN_SIDE, Math.round(w / 16) * 16),
+        h: Math.max(QWEN_MIN_SIDE, Math.round(h / 16) * 16),
+    }
+}
+
+// 千问图像编辑：仿照本地 Qwen-Image 2.1 的做法，只上传 ROI + 提示词，模型重画整块
+// 区域，贴回时按遮罩裁剪。返回前把结果图的 URL 下载成 Buffer。
+async function runQwenEdit(config, args, emit) {
+    const size = qwenSize(args.width, args.height)
+    // 和本地 Qwen-Image 2.1 保持一致：接口没有遮罩输入，只上传 ROI 和提示词，
+    // 模型会重画整块区域，贴回时再按遮罩裁剪，所以提示词要按整块区域应该变成什么样来写。
+    const prompt = String(args.prompt || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN)
+
+    const body = {
+        model: config.model,
+        input: {
+            messages: [{
+                role: 'user',
+                content: [
+                    { image: 'data:' + mimeOf(args.image) + ';base64,' + args.image.toString('base64') },
+                    { text: prompt },
+                ],
+            }],
+        },
+        parameters: {
+            n: 1,
+            watermark: false,
+            // 提示词已经写得很具体，关闭自动改写避免模型自由发挥
+            prompt_extend: false,
+            size: size.w + '*' + size.h,
+        },
+    }
+
+    // 同步接口：请求发出后基本都在生成，先切成「生成中」，避免整个等待期都显示上传
+    emit({ stage: 'running' })
+    const res = await request(config.endpoint + '/services/aigc/multimodal-generation/generation', {
+        method: 'POST',
+        timeout: QWEN_TIMEOUT_MS,
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + config.apiKey,
+        },
+        body: Buffer.from(JSON.stringify(body), 'utf8'),
+    })
+    const json = parseJson(res.body)
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw new Error(errText(json, 'AI 填充失败（HTTP ' + res.statusCode + '）'))
+    }
+    const choices = (json && json.output && json.output.choices) || []
+    const content = (choices[0] && choices[0].message && choices[0].message.content) || []
+    const hit = Array.isArray(content) ? content.find((c) => c && c.image) : null
+    if (!hit) throw new Error(errText(json, 'AI 填充完成但没有返回图片'))
+
+    emit({ stage: 'downloading' })
+    const img = await request(hit.image, { timeout: 60000 })
+    if (img.statusCode < 200 || img.statusCode >= 300) {
+        throw new Error('下载 AI 结果失败（HTTP ' + img.statusCode + '）')
+    }
+    return img
+}
+
+// 万相系（wan*）：原生遮罩 + 异步任务接口。qwen-image* 以外的模型都走这里，
+// 以后换成其他支持 description_edit_with_mask 的万相模型时不用改代码。
+async function runWanMask(config, args, started, emit) {
+    const body = {
+        model: config.model,
+        input: {
+            function: 'description_edit_with_mask',
+            prompt: args.prompt,
+            base_image_url: 'data:' + mimeOf(args.image) + ';base64,' + args.image.toString('base64'),
+            mask_image_url: 'data:' + mimeOf(args.mask) + ';base64,' + args.mask.toString('base64'),
+        },
+        parameters: { n: 1, watermark: false },
+    }
+    const created = await createTask(config, body)
+    let output = created.output
+    if (output.task_status !== 'SUCCEEDED') {
+        emit({
+            stage: output.task_status === 'RUNNING' ? 'running' : 'queued',
+            taskStatus: output.task_status,
+        })
+        output = await waitTask(config, created.taskId, started, emit)
+    }
+    emit({ stage: 'downloading', taskStatus: 'SUCCEEDED' })
+    const results = Array.isArray(output.results) ? output.results : []
+    const hit = results.find((r) => r && r.url)
+    if (!hit) throw new Error(errText({ output }, 'AI 填充完成但没有返回图片'))
+    const img = await request(hit.url, { timeout: 60000 })
+    if (img.statusCode < 200 || img.statusCode >= 300) {
+        throw new Error('下载 AI 结果失败（HTTP ' + img.statusCode + '）')
+    }
+    return img
 }
 
 // ===== 提示词翻译（中文 → 英文）=====
@@ -935,4 +1079,6 @@ async function Translate(msg) {
 module.exports = {
     GetConfig, SaveConfig, Run, Translate,
     DEFAULT_ENDPOINT, DEFAULT_MODEL, DEFAULT_PROMPT,
+    // 纯函数，供尺寸 / 模型判断测试使用
+    isQwenModel, qwenSize, normalizeEndpoint,
 }

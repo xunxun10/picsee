@@ -369,6 +369,13 @@ function normalizeConfig(raw) {
         timeoutSec: clampInt(r.timeoutSec, 30, 3600, 900),
         autoStart: r.autoStart !== false,
         startArgs: String(r.startArgs == null ? '' : r.startArgs).slice(0, 500),
+        // 放大用的放大模型（models/upscale_models 下的文件名）。
+        // 只按这里指定的模型运行；没配置或没安装时由 comfyui-enhance.js 返回 needModel，界面提示安装。
+        upscaleModel: str(r.upscaleModel, '', 300),
+        // 高清修复（SeedVR2）：扩散模型（models/diffusion_models）和配套 VAE（models/vae）。
+        // 同样只按配置运行，缺失时提示安装。
+        seedvrModel: str(r.seedvrModel, '', 300),
+        seedvrVae: str(r.seedvrVae, '', 300),
     }
 }
 
@@ -988,6 +995,10 @@ function ListModels(dir) {
     }
     return {
         ok: true,
+        dirs: {
+            unets: path.join(comfy, 'models', 'diffusion_models'),
+            vaes: path.join(comfy, 'models', 'vae'),
+        },
         unets: scan([path.join(comfy, 'models', 'diffusion_models'), path.join(comfy, 'models', 'unet')],
             (f) => /\.(safetensors|sft|ckpt|gguf)$/i.test(f)),
         clips: scan([path.join(comfy, 'models', 'text_encoders'), path.join(comfy, 'models', 'clip')],
@@ -1074,6 +1085,27 @@ async function OpenDir() {
         if (!dir || !fs.existsSync(dir)) return { ok: false, err: 'ComfyUI 目录不存在' }
         const err = await shell.openPath(dir)
         return err ? { ok: false, err } : { ok: true }
+    } catch (e) {
+        return { ok: false, err: (e && e.message) || String(e) }
+    }
+}
+
+// 打开模型子目录（如 models/diffusion_models），供「缺少模型」弹框直接定位到存放位置。
+// 只接受 models 下的相对路径，避免渲染进程传入任意路径；目录不存在时先创建再打开。
+async function OpenModelDir(msg) {
+    try {
+        const dir = resolveComfyDir(readConfig().dir)
+        if (!dir || !fs.existsSync(dir)) return { ok: false, err: '请先在「本地 AI 设置」里选择 ComfyUI 目录' }
+        const rel = String((msg && msg.dir) || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+        const parts = rel ? rel.split('/') : []
+        if (parts.some((p) => !p || p === '.' || p === '..')) return { ok: false, err: '模型目录不合法' }
+        if (parts.length && parts[0] !== 'models') return { ok: false, err: '模型目录不合法' }
+        const target = path.join(dir, ...(parts.length ? parts : ['models']))
+        try {
+            fs.mkdirSync(target, { recursive: true })
+        } catch (e) { /* 创建失败时交给 openPath 返回具体错误 */ }
+        const err = await shell.openPath(target)
+        return err ? { ok: false, err } : { ok: true, path: target }
     } catch (e) {
         return { ok: false, err: (e && e.message) || String(e) }
     }
@@ -1619,9 +1651,31 @@ module.exports = {
     ReadLog,
     OpenLog,
     OpenDir,
+    OpenModelDir,
     CheckReady,
     CleanupTempOutputs: pruneTempOutputs,
     setStatusListener,
     DEFAULT_URL,
     DEFAULT_PROMPT,
+    // 供 comfyui-enhance.js / comfyui-seedvr.js（放大 / 高清修复）复用底层
+    // HTTP / 上传 / 轮询助手，避免把 ComfyUI 调用再抄一遍；只导出无状态的内部函数。
+    __internals: {
+        readConfig,
+        resolveComfyDir,
+        baseUrl,
+        request,
+        parseJson,
+        probe,
+        uploadImage,
+        toBuffer,
+        mimeOf,
+        hasNode,
+        collectImages,
+        queueState,
+        trackTempOutput,
+        logTail,
+        promptError,
+        clampNum,
+        Start,
+    },
 }

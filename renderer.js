@@ -1220,8 +1220,17 @@
         // 操作条内的 Enter / Esc 交给内容编辑统一处理（保存 / 退出）
         editKey: (e) => ContentEdit.editKey(e),
         widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        // 填充里普通滚轮缩放、空格 / 中键拖动平移：只改主界面平移量，覆盖层和底图跟着走
+        panBy: (dx, dy) => {
+            panX += dx
+            panY += dy
+            applyPan()
+        },
+        zoomAt: (factor, px, py) => zoomAt(factor, px, py),
         // 覆盖保存后重读文件（显示与全尺寸基线），见 reloadInpaintFile
         reloadFile: reloadInpaintFile,
+        // 高清 / 放大换整张底图时同步内容编辑的底图，否则屏幕上还是旧画面
+        replaceBase: (canvas) => ContentEdit.replaceBase(canvas),
     })
 
     // ============ 液化 ============
@@ -1324,8 +1333,13 @@
         return false
     }
     // ============ 内容编辑统一保存 ============
-    // 结果写回原图位置：保存前把原图备份到同目录的 edited 子文件夹（扩展名改变时原图移入、
-    // 结果写到同目录同名的新扩展名文件）；当前图片本身就在 edited 里时直接覆盖原文件。
+    // 结果写回原图位置：保存前把原图备份到同目录的 edited.src 子文件夹（扩展名改变时原图移入、
+    // 结果写到同目录同名的新扩展名文件）；当前图片本身就在 edited.src（或旧版 edited）里时
+    // 直接覆盖原文件。
+    // 备份目录放的是「编辑前的原图」，所以用 .src 后缀和编辑结果区分。
+    const EDIT_BACKUP_DIR = 'edited.src'
+    // 旧版本用的 edited：仍识别为备份目录，避免在老备份里再套一层 edited.src。
+    const EDIT_BACKUP_DIR_LEGACY = 'edited'
     // 与保存画面不同，这里不弹保存对话框：和原来的水印 / 填充保存保持一致，一次点按直接落盘。
     function splitPathParts(p) {
         const s = String(p || '')
@@ -1354,7 +1368,8 @@
     function editSavePlan(file, ext, backupName) {
         const sp = splitPathParts(file)
         const dirName = sp.dir ? splitPathParts(sp.dir).name.toLowerCase() : ''
-        const inBackup = !!sp.dir && dirName === String(backupName).toLowerCase()
+        const backupNames = [backupName, EDIT_BACKUP_DIR_LEGACY].map((n) => String(n).toLowerCase())
+        const inBackup = !!sp.dir && backupNames.indexOf(dirName) >= 0
         const sameExt = sameOutputExt(file, ext)
         return {
             outPath: sameExt ? file : sp.dir + sp.sep + baseNameNoExt(file) + '.' + ext,
@@ -1557,8 +1572,8 @@
             let bytes = ext === 'jpg' ? await encodeContentJpeg(c, f) : null
             if (!bytes) bytes = await canvasToBytes(c, mime)
             if (!bytes) { info('保存失败：图片编码出错'); return }
-            // 原图先备份到 edited，结果写回原图位置（扩展名改变时写同目录同名新扩展名）
-            const plan = editSavePlan(f, ext, 'edited')
+            // 原图先备份到 edited.src，结果写回原图位置（扩展名改变时写同目录同名新扩展名）
+            const plan = editSavePlan(f, ext, EDIT_BACKUP_DIR)
             const r = await API.Invoke({
                 type: 'save-format-bin',
                 path: plan.outPath,

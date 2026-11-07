@@ -15,6 +15,8 @@ const InpaintPrefs = require('./main/inpaint-prefs')
 const InpaintMask = require('./main/inpaint-mask')
 const InpaintAiView = require('./main/inpaint-ai-view')
 const Comfyui = require('./main/comfyui')
+const ComfyuiEnhance = require('./main/comfyui-enhance')
+const ComfyuiSeedvr = require('./main/comfyui-seedvr')
 
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
@@ -889,7 +891,7 @@ function createWindow() {
                     type: 'warning',
                     title: '内容编辑结果尚未保存',
                     message: '内容编辑结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」回到软件，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited 子文件夹。',
+                    detail: '可以点「返回保存」回到软件，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited.src 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,
@@ -1142,7 +1144,7 @@ async function HandleInvoke(msg) {
             }
             case 'open-bailian-console': {
                 // AI 填充设置里的固定入口：打开百炼控制台 / API-KEY 页面，不接收任意 URL。
-                // API Key 页面固定到华北2（北京），与 wanx2.1-imageedit 的地域要求一致。
+                // API Key 页面固定到华北2（北京），与千问 / 万相模型的地域要求一致。
                 const url = (msg && msg.page === 'api-key')
                     ? 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key'
                     : 'https://bailian.console.aliyun.com/'
@@ -1194,7 +1196,7 @@ async function HandleInvoke(msg) {
                     type: 'warning',
                     title: '内容编辑结果尚未保存',
                     message: '内容编辑结果还没有保存，退出后会丢失。',
-                    detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited 子文件夹。',
+                    detail: '可以点「返回保存」，再点内容编辑操作条上的「保存」；结果会写回原图位置，原图自动备份到同目录的 edited.src 子文件夹。',
                     buttons: ['返回保存', '放弃并退出'],
                     defaultId: 0,
                     cancelId: 0,
@@ -1221,7 +1223,8 @@ async function HandleInvoke(msg) {
                 return await AiInpaint.Translate(msg)
             case 'ai-inpaint-run': {
                 // AI 填充：渲染进程上传遮罩附近的 ROI（base 图 + 黑白遮罩），
-                // 主进程调用通义万相局部重绘并下载结果，Key 不会进入渲染进程。
+                // 主进程调用千问图像编辑（或模型名为 wan* 时的万相接口）并下载结果，
+                // Key 不会进入渲染进程。
                 // 创建任务 / 排队 / 生成 / 下载的进度通过独立事件回传，渲染端显示阶段和耗时。
                 return await AiInpaint.Run(msg, (p) => {
                     if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
@@ -1251,6 +1254,8 @@ async function HandleInvoke(msg) {
                 return Comfyui.ReadLog(msg && msg.bytes)
             case 'comfyui-open-dir':
                 return await Comfyui.OpenDir()
+            case 'comfyui-open-model-dir':
+                return await Comfyui.OpenModelDir(msg)
             case 'comfyui-pick-dir': {
                 const { canceled, filePaths } = await dialog.showOpenDialog(G_MAIN_WINDOW, {
                     title: '选择 ComfyUI 目录（整合包根目录或 ComfyUI 目录）',
@@ -1263,6 +1268,26 @@ async function HandleInvoke(msg) {
                 // 本地 AI 填充：把 ROI 原图 + 黑白遮罩交给本机 ComfyUI 的 Flux Fill。
                 // 启动 / 上传 / 排队 / 生成 / 下载阶段通过 ai-inpaint-progress 回传。
                 return await Comfyui.Run(msg, (p) => {
+                    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
+                    const wc = G_MAIN_WINDOW.webContents
+                    if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)
+                })
+            case 'comfyui-upscale-run':
+                // 高清 / 放大：整图交给 ComfyUI 的放大模型输出 2 倍尺寸。
+                // 高清的低强度重绘在渲染端先走 comfyui-run，再调这里放大。
+                // 放大模型只按 comfyui.json 的 upscaleModel 来，缺失时返回 needModel 供渲染端提示安装。
+                return await ComfyuiEnhance.Run(msg, (p) => {
+                    if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
+                    const wc = G_MAIN_WINDOW.webContents
+                    if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)
+                })
+            case 'comfyui-upscale-models':
+                // 本地 AI 设置的「放大模型」下拉：读取 ComfyUI 实时列表（含额外模型目录）。
+                return await ComfyuiEnhance.ListModels()
+            case 'comfyui-seedvr-run':
+                // 高清修复：SeedVR2 一步扩散修复整图并输出 2 倍尺寸。
+                // 模型只按 comfyui.json 的 seedvrModel / seedvrVae 来，缺失时返回 needModel。
+                return await ComfyuiSeedvr.Run(msg, (p) => {
                     if (!G_MAIN_WINDOW || G_MAIN_WINDOW.isDestroyed()) return
                     const wc = G_MAIN_WINDOW.webContents
                     if (wc && !wc.isDestroyed()) wc.send('ai-inpaint-progress', p)

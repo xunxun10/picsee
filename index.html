@@ -50,7 +50,7 @@
       <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，自动做双曲线明暗均衡；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
       <button class="edit-rail-btn" data-sub="grade" title="调色：通透去灰 / 去雾，亮度、对比度、饱和度、色温" aria-label="调色"><svg class="ico"><use href="#ico-grade" /></svg></button>
       <span class="edit-rail-sep" aria-hidden="true"></span>
-      <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter / Ctrl+S，按原图分辨率写回原图位置，原图备份到 edited 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
+      <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter / Ctrl+S，按原图分辨率写回原图位置，原图备份到 edited.src 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="edit-rail-btn edit-rail-exit" id="edit-exit" title="退出内容编辑（Esc，未保存的编辑会被丢弃）" aria-label="退出内容编辑"><svg class="ico"><use href="#ico-exit" /></svg></button>
     </div>
 
@@ -88,13 +88,15 @@
       <symbol id="ico-exit" viewBox="0 0 24 24">
         <line x1="6.5" y1="6.5" x2="17.5" y2="17.5" /><line x1="17.5" y1="6.5" x2="6.5" y2="17.5" />
       </symbol>
-      <!-- AI 填充：图标内直接写 AI 字样，用作启停开关（fill / stroke 需内联指定，use 的阴影内容不受外部选择器影响） -->
+      <!-- AI 填充（云端 / 在线）：云朵 + 向上箭头，表示上传到在线服务；与本地 AI 的显示器图标对应 -->
       <symbol id="ico-ai" viewBox="0 0 24 24">
-        <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="16" font-weight="700" font-family="Segoe UI, Arial, Helvetica, sans-serif" fill="currentColor" stroke="none">AI</text>
+        <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
+        <path d="M12 16.8V9.6M9.4 12.2L12 9.6l2.6 2.6" />
       </symbol>
-      <!-- 本地 AI：显示器图标，表示在本机 ComfyUI 运行 -->
+      <!-- 本地 AI：显示器图标 + 屏幕内的 AI 字样，表示在本机 ComfyUI 运行 -->
       <symbol id="ico-local-ai" viewBox="0 0 24 24">
         <rect x="3" y="4" width="18" height="12" rx="1.5" /><line x1="8" y1="20" x2="16" y2="20" /><line x1="12" y1="16" x2="12" y2="20" />
+        <text x="12" y="10" text-anchor="middle" dominant-baseline="central" font-size="9" font-weight="700" font-family="Segoe UI, Arial, Helvetica, sans-serif" fill="currentColor" stroke="none">AI</text>
       </symbol>
       <!-- 重启本地服务：环形箭头 -->
       <symbol id="ico-restart" viewBox="0 0 24 24">
@@ -259,6 +261,16 @@
         <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" />
         <rect x="7.2" y="7.2" width="9.6" height="9.6" rx="1.3" fill="currentColor" stroke="none" />
       </symbol>
+      <!-- 放大：四角向外展开（整图放大 2 倍） -->
+      <symbol id="ico-upscale" viewBox="0 0 24 24">
+        <path d="M9 3.5H5.5A2 2 0 0 0 3.5 5.5V9M15 3.5h3.5A2 2 0 0 1 20.5 5.5V9M20.5 15v3.5a2 2 0 0 1-2 2H15M9 20.5H5.5a2 2 0 0 1-2-2V15" />
+        <path d="M9.5 14.5l5-5M14.5 9.5h-3.2M14.5 9.5v3.2" />
+      </symbol>
+      <!-- 高清修复：中心菱形 + 向外的星芒（SeedVR2 扩散修复） -->
+      <symbol id="ico-restore" viewBox="0 0 24 24">
+        <path d="M12 2.8v3.4M12 17.8v3.4M2.8 12h3.4M17.8 12h3.4M5.5 5.5l2.4 2.4M16.1 16.1l2.4 2.4M18.5 5.5l-2.4 2.4M7.9 16.1l-2.4 2.4" />
+        <path d="M12 7.4l1.7 2.9 2.9 1.7-2.9 1.7-1.7 2.9-1.7-2.9L7.4 12l2.9-1.7z" fill="currentColor" stroke="none" />
+      </symbol>
       <!-- 改范围：画笔，表示重新涂抹贴回范围 -->
       <symbol id="ico-brush" viewBox="0 0 24 24">
         <path d="M9.06 11.9l8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08" />
@@ -303,7 +315,7 @@
       <label class="wm-field">颜色<input type="color" id="wm-color" value="#ffffff"></label>
       <button class="btn" id="wm-cancel" title="取消水印：从当前画面移除水印并跳过保存，保留文字与参数（Ctrl+Z）" aria-label="取消水印">取消水印</button>
     </div>
-    <!-- 内容填充操作条：移除 / 参考笔刷涂抹后应用，擦除开关可修掉画错的笔迹；普通填充下按住 Alt 涂抹可直接替换参考区域；复制开关可把画笔圆圈里的内容贴到别处；结果先预览在画面上，点左侧图标列的「保存」才写入 edited 文件夹（已在 edited 里时直接覆盖原文件） -->
+    <!-- 内容填充操作条：移除 / 参考笔刷涂抹后应用，擦除开关可修掉画错的笔迹；普通填充下按住 Alt 涂抹可直接替换参考区域；复制开关可把画笔圆圈里的内容贴到别处；结果先预览在画面上，点左侧图标列的「保存」才写回原文件、原图备份到 edited.src 文件夹（已在 edited.src / 旧版 edited 里时直接覆盖原文件） -->
     <div id="inpaint-bar" class="hidden">
       <span id="inpaint-bar-hint" title="按住拖动操作条，双击回到顶部居中">内容填充</span>
       <span class="inpaint-modes" role="group" aria-label="笔刷模式">
@@ -315,9 +327,9 @@
       <button class="inpaint-color-chip hidden" id="inpaint-color-chip" title="当前颜色范围，点击可重新取色" aria-label="当前颜色范围，点击重新取色"></button>
       <button class="btn inpaint-mini" id="inpaint-copy" aria-pressed="false" title="复制（开关）：开启后第一次点击选择复制区域（画笔圆圈范围），之后每次点击或按 Enter 都把这块内容贴到鼠标位置，粘贴内容随鼠标预览；方向键可 1px 微调粘贴位置，按住右键左右拖动旋转；按住 Alt 点击可重新选择源区域；结果与填充结果一起预览 / 保存 / 回退" aria-label="复制"><svg class="ico"><use href="#ico-copy" /></svg></button>
       <button class="btn inpaint-mini" id="inpaint-repeat" aria-pressed="false" title="多次应用（开关）：开启后每次松开鼠标就自动应用本次涂抹的移除区域，可逐个修补多个位置；参考 / 擦除笔迹不会触发（按住 Alt 涂抹可随时替换参考区域）。只在普通填充下生效，AI 填充需手动点「应用」" aria-label="多次应用"><svg class="ico"><use href="#ico-repeat" /></svg></button>
-      <label class="inpaint-field">笔刷<input type="number" id="inpaint-brush" min="4" max="300" step="2" value="40" title="笔刷直径（按屏幕像素计，Ctrl+滚轮快速调整）"></label>
+      <label class="inpaint-field">笔刷<input type="number" id="inpaint-brush" min="4" max="300" step="2" value="40" title="笔刷直径（按屏幕像素计，Ctrl+滚轮快速调整；普通滚轮缩放画面，按住空格或鼠标中键拖动平移）"></label>
       <button class="btn inpaint-mini" id="inpaint-boost" aria-pressed="false" title="加强（开关）：在普通流程上增加结构优先初始化（强边缘 / 长直线先从边界接上）、粗层更大补丁、更多迭代，并用两个随机种子各跑一遍、按边界接缝评分取更连贯的一轮，结构和接缝更稳、弯曲边界更顺、凸起 / 凹陷更少，耗时约为普通的 3~4 倍；只在普通填充下生效" aria-label="加强"><svg class="ico"><use href="#ico-boost" /></svg></button>
-      <button class="btn" id="inpaint-ai" aria-pressed="false" title="AI 填充：已关闭，点击启用（需先在「AI 设置」填写 API Key，按张计费）" aria-label="AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
+      <button class="btn" id="inpaint-ai" aria-pressed="false" title="云端 AI 填充（阿里云百炼）：已关闭，点击启用（图片会上传到云端，按张计费；需先在「AI 设置」填写 API Key）" aria-label="云端 AI 填充：已关闭"><svg class="ico"><use href="#ico-ai" /></svg></button>
       <button class="btn" id="inpaint-ai-local" aria-pressed="false" title="本地 AI 填充（ComfyUI + Flux Fill / Qwen-Image 2.1）：已关闭，点击启用" aria-label="本地 AI 填充：已关闭"><svg class="ico"><use href="#ico-local-ai" /></svg></button>
       <span id="inpaint-status">涂抹要移除的区域</span>
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考 / 擦除笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
@@ -326,10 +338,9 @@
       <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
       <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
         <label for="inpaint-ai-prompt">AI 提示词</label>
-        <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="提示词保存在应用数据目录，多开实例共用；留空使用默认语句" placeholder="描述涂抹区域要生成什么；留空使用默认语句">
-        <button class="btn inpaint-mini" id="inpaint-ai-reset" title="恢复默认提示词">默认</button>
+        <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="云端 AI（阿里云百炼）：ROI 和提示词会上传到云端；提示词保存在应用数据目录，多开实例共用；留空使用默认语句" placeholder="云端 AI（阿里云百炼）：写这块区域应该变成什么样，例如 去掉水印并补成周围的墙面纹理；留空使用默认语句">
         <button class="btn inpaint-mini" id="inpaint-ai-translate" title="把提示词翻译成英文（英文通常更稳），翻译后可对照确认再应用">EN</button>
-        <button class="btn inpaint-mini" id="inpaint-ai-history" title="提示词历史：点一条填入输入框，可逐条删除；默认只看当前模型">历史</button>
+        <button class="btn inpaint-mini" id="inpaint-ai-history" title="提示词：上方是常用提示词和「恢复默认」，下方是实际用过的提示词；点一条填入，可逐条删除；默认只看当前模型">历史</button>
         <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
         <span id="inpaint-ai-progress" class="inpaint-ai-progress hidden">
           <i class="ai-progress-dot"></i><span id="inpaint-ai-progress-text">准备中…</span>
@@ -338,14 +349,28 @@
           <select id="inpaint-ai-step" title="本地 AI 采样步数：推荐值来自「配置方案」，修改后立即保存，下次应用生效"></select>
         </label>
         <span id="inpaint-ai-tools" class="inpaint-ai-tools">
-          <button class="btn" id="inpaint-ai-full" title="填充全图：一次把整张图片涂成移除遮罩，并把整张原图（按长边上限缩放）发给 AI 重绘整张图；比局部填充更慢，费用 / 显存占用更高，可在回退里撤销。注意：它始终上传整张图片，与「AI 设置 → 上传整张图片」的默认值无关" aria-label="填充全图（整张图片交给 AI 填充）"><svg class="ico"><use href="#ico-fill-all" /></svg></button>
+          <button class="btn" id="inpaint-ai-full" aria-pressed="false" title="填充全图（开关）：单独选中时，画面上会立即铺满整图遮罩（只改遮罩，不调用 AI），再点「应用」才把整张原图（按长边上限缩放）发给 AI 重绘；比局部填充更慢，费用 / 显存占用更高，可在回退里撤销。始终上传整张图片，与「AI 设置 → 上传整张图片」的默认值无关；再点一次取消并恢复原遮罩。和高清修复同时选中时，它表示让高清修复处理整张图，不会铺上 AI 填充用的整图遮罩" aria-label="填充全图（整张图片交给 AI 填充；和高清修复并存时表示修复整图）"><svg class="ico"><use href="#ico-fill-all" /></svg></button>
+          <button class="btn hidden" id="inpaint-ai-seedvr" aria-pressed="false" title="高清修复（开关）：点一下选中，再点「应用」用 SeedVR2 修复。默认只修复红色涂抹区域，需要先涂红；同时选中「填充全图」时修复整张图。输出保持原尺寸（不放大），模型内部先放大 2 倍再缩回，细节比原尺寸直接修复清楚；适合糊图、压缩痕迹、人像和文字。再点一次取消；模型在「本地 AI 设置 → 高清修复」里指定，缺失时会提示安装" aria-label="高清修复（SeedVR2：默认修复遮罩区域，选中填充全图时修复整图）"><svg class="ico"><use href="#ico-restore" /></svg></button>
+          <button class="btn hidden" id="inpaint-ai-upscale" aria-pressed="false" title="放大（开关）：点一下选中，第三行出现放大策略；选好策略后点「应用」或「开始放大」才真正执行（再点这个按钮可以取消）。输出长宽各 2 倍并替换当前编辑底图，不重绘、不改内容；放大模型本身会顺带带来部分清晰 / 锐化 / 去噪效果，但不会去掉物体或改变画面内容。保存后才写入文件，Ctrl+Z 可撤销这一次" aria-label="放大（选中后显示策略与开始按钮）"><svg class="ico"><use href="#ico-upscale" /></svg></button>
+          <span class="ai-tool-sep" aria-hidden="true"></span>
           <button class="btn hidden" id="inpaint-ai-range" aria-pressed="false" title="改范围：AI 返回后调整贴回用的红色遮罩，再点「重贴」用同一张返回图重新贴回（不重新调用 AI）；再点一次取消" aria-label="改范围（调整 AI 贴回范围）"><svg class="ico"><use href="#ico-brush" /></svg></button>
-          <button class="btn hidden" id="inpaint-ai-view" title="查看上次 AI 的发送图、遮罩和返回图（云端 / 本地，不参与合成，可叠加遮罩检查阴影 / 接缝，也可拖动竖线对比原图）" aria-label="查看 AI 填充详情"><svg class="ico"><use href="#ico-view" /></svg></button>
+          <button class="btn hidden" id="inpaint-ai-view" title="查看上次 AI 的发送图、遮罩和返回图，或高清修复（区域 / 整图）/ 放大的结果（不参与合成，可叠加遮罩检查阴影 / 接缝，也可拖动竖线对比处理前）" aria-label="查看 AI 填充详情"><svg class="ico"><use href="#ico-view" /></svg></button>
           <button class="btn" id="inpaint-ai-set" title="AI 填充设置（云端）：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-set" title="本地 AI 设置：ComfyUI 目录 / 模型 / 启停与配置方案" aria-label="本地 AI 设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
           <button class="btn" id="inpaint-ai-local-start" title="重启本地 AI（ComfyUI）；未运行时点击启动" aria-label="重启本地 AI"><svg class="ico"><use href="#ico-restart" /></svg></button>
         </span>
+      </div>
+      <!-- 第三行：放大策略。每个策略固定绑定一个放大模型（选择策略 = 把配置里的放大模型改成它），
+           只在本地 AI 开启时显示；模型没安装时提示安装并打开设置。 -->
+      <div id="inpaint-ai-strategy-row" class="inpaint-ai-row hidden">
+        <span class="inpaint-ai-strategy-label" title="放大策略决定「放大」用哪个模型：通用 = RealESRGAN_x2（原生 2 倍、最快、照片和压缩图都稳）；文字线稿 = SwinIR_4x（4 倍生成再缩回 2 倍，截图 / 文字 / 线稿边缘最干净）；干净原图 = ESRGAN_4x（只在没有压缩痕迹的 PNG / AI 原图 / 干净降采样图上细节最接近真值）；二次元 = RealESRGAN_x4plus_anime_6B（动漫插画的线条和色块）。选择策略会写入「本地 AI 设置 → 放大模型」，也可以在那里手动改选">放大策略</span>
+        <button class="btn inpaint-mini" id="inpaint-ai-strategy-general" aria-pressed="false" title="通用：RealESRGAN_x2.pth，原生 2 倍，照片和压缩图都稳，速度最快（512×384 约 1.7 秒）">通用</button>
+        <button class="btn inpaint-mini" id="inpaint-ai-strategy-text" aria-pressed="false" title="文字线稿：SwinIR_4x.pth，4 倍生成后缩回 2 倍，截图 / 文字 / 线稿边缘最干净（比通用慢约 4 倍）">文字线稿</button>
+        <button class="btn inpaint-mini" id="inpaint-ai-strategy-clean" aria-pressed="false" title="干净原图：ESRGAN_4x.pth，4 倍生成后缩回 2 倍，只适合没有压缩痕迹的 PNG / AI 原图 / 干净降采样图（细节最接近真值）；有 JPEG 压缩痕迹时请用「通用」，否则会把色块一起放大。比通用慢约 4 倍">干净原图</button>
+        <button class="btn inpaint-mini" id="inpaint-ai-strategy-anime" aria-pressed="false" title="二次元：RealESRGAN_x4plus_anime_6B.pth，动漫插画的线条和色块，速度接近通用">二次元</button>
+        <button class="btn primary" id="inpaint-ai-strategy-run" title="按当前选中的放大策略开始放大（也可以直接点「应用」）：输出长宽各 2 倍（像素数 4 倍）并替换当前编辑底图，不重绘；放大模型会顺带带来部分清晰 / 锐化效果，但不会改变画面内容。保存后才写入文件，Ctrl+Z 可撤销">开始放大</button>
+        <span id="inpaint-ai-strategy-model" class="inpaint-ai-strategy-model"></span>
       </div>
     </div>
     <!-- 液化操作条：9 个手动工具 | 人脸优化 | 撤销 / 重做 / 全部还原 / 丢弃本轮（几个组之间各有一条细竖线，按钮只用图标，名称见 title）；
@@ -876,7 +901,7 @@
     </div>
   </div>
 
-  <!-- AI 填充设置：默认接阿里云百炼「通义万相 2.1」局部重绘，按量后付费 -->
+  <!-- AI 填充设置：默认接阿里云百炼「千问图像编辑 2.1」，按量后付费 -->
   <div id="dlg-ai" class="modal hidden">
     <div class="modal-box">
       <div class="modal-title">AI 填充设置
@@ -884,15 +909,22 @@
       </div>
       <div class="modal-body ai-body">
         <div class="ai-tip-wrap hidden" id="ai-tip">
-          <p class="ai-tip">使用阿里云百炼「通义万相 2.1」局部重绘（wanx2.1-imageedit）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按张后付费约 0.14 元/张，新用户通常有 500 张免费额度。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
+          <p class="ai-tip">使用阿里云百炼「千问图像编辑 2.1」（默认 <code>qwen-image-2.1-turbo</code>，也可填 <code>qwen-image-2.1-pro</code>）：只上传涂抹区域附近的图块，返回后仅贴回涂抹区域。需华北2（北京）地域，按成功生成的张数后付费：turbo 约 0.10 元/张、pro 约 0.25 元/张，以控制台实际价格为准。API Key 申请：<a href="#" id="ai-key-link">百炼 API-KEY 页面</a>；开通 / 充值：<a href="#" id="ai-console-link">百炼控制台</a>。DeepSeek 不支持图像编辑，请勿处理敏感图片。</p>
           <p class="ai-tip">服务地址填控制台里的 API Host（通常以 <code>/api/v1</code> 结尾），粘贴 <code>.../compatible-mode/v1</code> 会自动转换；默认只传遮罩附近 ROI，背景复杂时可勾选「上传整张图片」（更慢、会完整上传原图，大图会缩放）。</p>
-          <p class="ai-tip">启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在应用数据目录（多开实例共用），点「默认」恢复；点「历史」查看用过的提示词，点一条即可填入，默认只看当前模型。</p>
+          <p class="ai-tip">千问图像编辑没有原生 mask 参数：只上传原图 ROI 和提示词，模型会重画整块 ROI，软件最后只把遮罩内的结果贴回原图（和本地 Qwen 一样）。所以提示词要按「整块区域应该变成什么样」来写，例如「去掉水印并补成周围的墙面纹理」。仍想用万相的原生遮罩时，把模型名填成 <code>wanx2.1-imageedit</code>（以后换其他万相模型也可以直接填）。</p>
+          <p class="ai-tip">启用 AI 按钮后操作条下方出现「AI 提示词」，修改后保存在应用数据目录（多开实例共用）；点「历史」打开提示词弹框，里面可「恢复默认」，上方还有按当前模型筛选的常用提示词，下方是用过的提示词，点一条即可填入。</p>
         </div>
         <label class="ai-row">百炼 API Host（通常以 /api/v1 结尾）
           <input type="text" id="ai-endpoint" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/api/v1">
         </label>
         <label class="ai-row">百炼模型
-          <input type="text" id="ai-model" spellcheck="false" placeholder="wanx2.1-imageedit">
+          <select id="ai-model-preset" title="选一个常用模型会自动填入下面的模型名；选「自定义」可填其他模型（例如其他万相模型）">
+            <option value="qwen-image-2.1-turbo">千问图像编辑 2.1 Turbo（默认，约 0.10 元/张）</option>
+            <option value="qwen-image-2.1-pro">千问图像编辑 2.1 Pro（效果更好，约 0.25 元/张）</option>
+            <option value="wanx2.1-imageedit">万相 2.1（原生遮罩接口，约 0.14 元/张）</option>
+            <option value="">自定义 / 其他模型…</option>
+          </select>
+          <input type="text" id="ai-model" spellcheck="false" placeholder="qwen-image-2.1-turbo">
         </label>
         <label class="ai-row ai-row-check" title="保存下来的默认值：勾选后普通「应用」也会把整张原图发给 AI（仍只重绘红色遮罩内）。操作条上的「填充全图」不受此开关影响，始终整图遮罩 + 整图上传"><input type="checkbox" id="ai-full"> 上传整张图片（默认值：上下文更多，但更慢，且会完整上传原图）</label>
         <label class="ai-row">API Key
@@ -954,20 +986,21 @@
           <li>注册 / 登录阿里云，完成实名认证。</li>
           <li>进入「大模型服务平台百炼」，地域选「华北2（北京）」，开通服务。</li>
           <li>在 <a href="#" id="ai-help-key-link">百炼 API-KEY 页面</a> 创建 Key，复制以 <code>sk-</code> 开头的完整字符串。</li>
-          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。</li>
+          <li>回到本软件：右键「内容填充」→ 点 AI 按钮启用 AI 填充（第二行右侧会出现齿轮按钮）→ 点云端齿轮打开「AI 设置」→ 填 Key 保存。服务地址填 API Host，如 <code>https://dashscope.aliyuncs.com/api/v1</code> 或业务空间专属地址；粘贴 <code>/compatible-mode/v1</code> 会自动转为 <code>/api/v1</code>。「百炼模型」下拉可快速选千问 turbo / pro 或万相 2.1，选「自定义 / 其他模型…」可直接填其他模型名。</li>
         </ol>
         <p class="ai-help-sec">2. 收费情况</p>
         <ul>
-          <li><code>wanx2.1-imageedit</code> 按成功生成的张数后付费，约 <b>0.14 元/张</b>，新用户通常有 <b>500 张免费额度</b>（有效期 90 天），以控制台实际价格为准。</li>
+          <li><code>qwen-image-2.1-turbo</code> 按成功生成的张数后付费，约 <b>0.10 元/张</b>；<code>qwen-image-2.1-pro</code> 约 <b>0.25 元/张</b>。千问图像模型目前没有免费额度，可用性 / 活动以控制台为准。</li>
           <li>每点一次「应用」消耗一张，任务失败通常不计费；操作条显示本次运行的调用次数和阶段耗时，成功 / 失败统计可在设置里查看并清零。</li>
         </ul>
         <p class="ai-help-sec">3. 效果与注意事项</p>
         <ul>
           <li>每次进入内容填充都默认关闭，需手动点 AI 按钮启用；提示词、Key、模型和整图选项会保留。</li>
-          <li>启用后操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「默认」可恢复，留空也使用默认语句。</li>
-          <li>点「历史」查看用过的提示词，点一条填入、可逐条删除；默认只显示当前模型，再点「只看当前模型」可查看全部。</li>
+          <li>启用后操作条下方出现「AI 提示词」，默认语句已强调保持光照 / 色彩 / 纹理并避免黑边；点「历史」里的「恢复默认」可恢复，留空也使用默认语句。</li>
+          <li>点「历史」打开提示词弹框：上方是当前模型可用的常用提示词（高清补细节、清晰去噪、去水印、去文字、补全背景、老照片修复，以及 Flux / SD 的砖墙、木纹、草地等），点一条直接填入；下方是用过的提示词，可逐条删除；默认只显示当前模型，再点「只看当前模型」可查看全部。</li>
           <li>默认只传遮罩附近的 ROI（外扩约 1 倍边长、最多 512px，长边压到 2048px 内）；背景复杂时可勾选「上传整张图片」，但更慢且会完整上传原图。</li>
-          <li>原图和遮罩一起上传，由服务端按遮罩局部重绘；遮罩按原图分辨率向外扩 3px 后上传。蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。</li>
+          <li>千问没有遮罩输入：只上传原图 ROI 和提示词，模型会重画整块 ROI，软件只把遮罩内的结果贴回原图（和本地 Qwen 一样）。提示词要按整块区域写，别只写「去掉某物」；遮罩按原图分辨率向外扩 3px，只用于贴回。蓝色「参考」笔刷不参与 AI，建议把物体和周围阴影一起涂掉。</li>
+          <li>提示词写得太笼统（例如只写「clean background」）时模型容易自由发挥；可以先写清楚这块区域原来是什么纹理、应该变成什么，或把模型名换成 <code>qwen-image-2.1-pro</code> 对比效果。</li>
           <li>应用成功后第二行会出现「查看」按钮，可在发送图 / 遮罩 / AI 返回图之间切换，并叠加红色遮罩检查贴回范围；返回图默认勾选「对比原图」，左半边显示发送给 AI 的原图，拖动中间竖线调整分界；重开软件后仍能查看上次结果。</li>
           <li>窗口内可用「＋ / －」或 Ctrl + 滚轮放大到 100%（双击在 100% 与适应之间切换，放大后可拖动平移）；贴回前会自动对齐返回图和原图的位置、明暗、颜色，避免砖缝、窗框等直线错开或平滑渐变上出现补丁状色块。</li>
           <li>API Key 只保存在应用数据目录（优先系统加密），不写入 localStorage，可在设置勾选「清除已保存的 Key」删除。图片会上传至服务商，敏感图片请勿使用。</li>
@@ -1079,6 +1112,31 @@
           <input type="text" id="ai-local-checkpoint" spellcheck="false" list="ai-local-checkpoints" placeholder="sd_xl_base_1.0_inpainting_0.1.safetensors">
           <datalist id="ai-local-checkpoints"></datalist>
         </label>
+        <div class="ai-row">
+          <label for="ai-local-upscale-model">放大模型（只用于「放大」，models / upscale_models）</label>
+          <span class="ai-path-row">
+            <input type="text" id="ai-local-upscale-model" spellcheck="false" list="ai-local-upscale-models" placeholder="必选，例如 RealESRGAN_x2.pth">
+            <button class="btn" id="ai-local-upscale-refresh" type="button" title="重新读取 ComfyUI 已加载的放大模型列表（含 extra_model_paths 里的目录）">刷新</button>
+          </span>
+          <datalist id="ai-local-upscale-models"></datalist>
+        </div>
+        <p class="ai-note" id="ai-local-upscale-note">只有「放大」使用这里的模型（高清修复 保持原尺寸，不用放大模型），不会自动改用别的；模型不存在时会提示安装。第三行「放大策略」会直接改这里：通用 = RealESRGAN_x2.pth（原生 2 倍、最快、照片和压缩图都稳），文字线稿 = SwinIR_4x.pth（4 倍生成再缩回 2 倍，小字 / 细线最干净），干净原图 = ESRGAN_4x.pth（只在无压缩痕迹的 PNG / AI 原图上细节最接近真值），二次元 = RealESRGAN_x4plus_anime_6B.pth。按 100% 对比，RealESRGAN_x4plus / 4x_NMKD 会过度强化皮肤纹理，已不推荐；ESRGAN_4x 在 JPEG 压缩图上会把色块一起放大，只建议干净原图用。</p>
+        <div class="ai-model-grid" id="ai-local-seedvr-models">
+          <div class="ai-model-col">
+            <label class="ai-row">SeedVR2 扩散模型（models / diffusion_models）
+              <input type="text" id="ai-local-seedvr-model" spellcheck="false" list="ai-local-unets" placeholder="seedvr2_3b_int8_convrot.safetensors">
+            </label>
+          </div>
+          <div class="ai-model-col">
+            <label class="ai-row">SeedVR2 VAE（models / vae）
+              <input type="text" id="ai-local-seedvr-vae" spellcheck="false" list="ai-local-vaes" placeholder="seedvr2_ema_vae_fp16.safetensors">
+            </label>
+          </div>
+        </div>
+        <div class="ai-local-actions">
+          <button class="btn" id="ai-local-seedvr-refresh" type="button" title="重新扫描 models/diffusion_models 和 models/vae，更新上面的输入提示">刷新模型列表</button>
+        </div>
+        <p class="ai-note" id="ai-local-seedvr-note">「高清修复」用 SeedVR2 修复并保持原尺寸：模型内部先把画面放大 2 倍再缩回（和官方模板一致），否则 1:1 直接修复会出现大片模糊色块。默认只修复红色涂抹区域，同时选中「填充全图」时修复整张图。不填只影响这个按钮，「放大」照常可用。3B int8 显存要求较低，7B 效果更好但更慢。</p>
         <div class="ai-param-row">
           <label class="ai-row ai-row-inline">步数 <input type="number" id="ai-local-steps" min="1" max="100" step="1" value="20" list="ai-local-step-options" title="推荐步数来自当前配置方案：Flux 8 / 12 / 20，Qwen 8 / 12 / 25，Turbo 固定 8"><datalist id="ai-local-step-options"></datalist></label>
           <label class="ai-row ai-row-inline">引导 / CFG <input type="number" id="ai-local-guidance" min="0" max="100" step="0.5" value="30" title="Flux guidance 推荐 30；Qwen 的 CFG 推荐 4（低于 3 时提示词几乎不生效）；Turbo 固定 1"></label>
@@ -1160,16 +1218,39 @@
     </div>
   </div>
 
+  <!-- 本地模型缺失：检测到模型文件不存在时自动弹出，列出文件名、存放相对路径和下载地址 -->
+  <div id="dlg-ai-missing" class="modal hidden">
+    <div class="modal-box ai-missing-box">
+      <div class="modal-title">本地 AI 缺少模型文件</div>
+      <div class="modal-body ai-body">
+        <p class="ai-note" id="ai-missing-intro">当前方案需要的模型文件没有在 ComfyUI 里找到。下载后放到下面的相对路径，再点「检测连接」。</p>
+        <div class="ai-missing-list" id="ai-missing-list"></div>
+        <p class="ai-note ai-missing-tip">只影响本地 AI（云端 AI 不受影响）。ComfyUI 目录以「本地 AI 设置」里保存的为准；如果下载的文件名和这里不同，请改名，或在设置里填写实际文件名。弹框不会自动关闭，可以逐条复制下载地址、文件名和存放路径。</p>
+      </div>
+      <div class="modal-btns">
+        <button class="btn" id="ai-missing-copy-all" type="button">复制全部信息</button>
+        <button class="btn" id="ai-missing-dir" type="button">打开模型目录</button>
+        <button class="btn" id="ai-missing-settings" type="button">打开本地 AI 设置</button>
+        <button class="btn primary" id="ai-missing-close" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 提示词历史：保存实际用过的提示词（自动去重、按最后使用时间倒序），点一条填入，
-       可逐条删除；默认只显示当前启用的模型（云端 / Flux / Qwen），点按钮可查看全部 -->
+       可逐条删除；默认只显示当前启用的模型（云端 / Flux / Qwen），点按钮可查看全部。
+       上方同时提供常用提示词和「恢复默认」，默认按钮不再占用操作条 -->
   <div id="dlg-ai-history" class="modal hidden">
     <div class="modal-box ai-history-box">
-      <div class="modal-title">提示词历史</div>
+      <div class="modal-title">提示词（常用 + 历史）</div>
       <div class="modal-body ai-history-body">
         <div class="ai-history-head">
           <button class="btn inpaint-mini on" id="ai-history-filter" aria-pressed="true" title="当前只显示当前模型用过的提示词；再点一次显示全部模型">只看当前模型</button>
+          <button class="btn inpaint-mini" id="inpaint-ai-reset" type="button" title="恢复当前模式的默认提示词并填入输入框">恢复默认</button>
           <span class="ai-history-meta" id="ai-history-meta"></span>
         </div>
+        <div class="ai-history-section">常用提示词</div>
+        <div class="ai-history-list ai-preset-list" id="ai-history-presets" role="list"></div>
+        <div class="ai-history-section">使用过的提示词</div>
         <div class="ai-history-list" id="ai-history-list" role="list"></div>
       </div>
       <div class="modal-btns">
@@ -1182,7 +1263,7 @@
        可切换透明棋盘格与叠加红色遮罩，用来判断阴影 / 涂抹痕迹来自返回图还是贴回范围 -->
   <div id="dlg-ai-result" class="modal hidden">
     <div class="modal-box ai-result-box">
-      <div class="modal-title">AI 填充详情</div>
+      <div class="modal-title" id="ai-result-title">AI 填充详情</div>
       <div class="modal-body ai-result-body">
         <div class="ai-result-head">
           <div class="ai-result-tabs" role="group" aria-label="查看内容">
@@ -1271,7 +1352,7 @@
           <div class="help-item">
             <div class="help-item-title">保存与退出</div>
             <p>左侧图标列下方是统一的「保存」「退出」，各子模式共用；各子模式自己的按钮在窗口顶部居中显示。<kbd>Enter</kbd> 或 <kbd>Ctrl+S</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」，<kbd>Ctrl+S</kbd> 照常保存，有未应用的遮罩时会给出提示），<kbd>Esc</kbd> 退出内容编辑。</p>
-            <p>保存会按原图分辨率把当前编辑结果写入原图目录的 <code>edited</code> 子文件夹；图片本身已在 <code>edited</code> 里时直接覆盖原文件。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG。</p>
+            <p>保存会按原图分辨率把当前编辑结果写回原图位置，保存前把原图备份到同目录的 <code>edited.src</code> 子文件夹；图片本身已在 <code>edited.src</code>（或旧版 <code>edited</code>）里时直接覆盖原文件，不会再套一层。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG。</p>
           </div>
 
           <div class="help-item">
@@ -1289,6 +1370,7 @@
           <div class="help-item">
             <div class="help-item-title">内容填充</div>
             <p>用笔刷涂抹要移除的物体或水印，点「应用」用周围纹理自动补全，适合修掉杂物、水印、路人。结果先以预览显示，可继续涂抹其他区域再次应用（结果会累积），点左侧「保存」才写入文件。</p>
+            <p><b>查看</b>：普通滚轮以指针为中心缩放画面；按住 <kbd>空格</kbd> 或鼠标中键拖动可平移，松开空格恢复画笔。刚做完高清修复 / 放大时，按住空格会先显示处理前的画面，松开回到结果；按住空格拖动才进入平移。涂得很细时可先放大，笔迹仍按原图坐标记录，缩放不影响填充结果。</p>
             <p><b>参考区域</b>：切到「参考」笔刷涂抹蓝色区域后，只从该区域找纹理；不涂则自动从涂抹区周围取样。普通填充下按住 <kbd>Alt</kbd> 涂抹同样按参考处理，每次都会替换上一块参考区域。应用后参考区域会保留，下次仍从同一区域取样，不需要时用「擦除」清理。</p>
             <p><b>颜色范围</b>：点吸管图标后在画面上取色，之后只有相近颜色的像素会被涂上，适合处理纯色背景上的文字；右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭。</p>
             <p><b>擦除</b>：橡皮开关，开启后涂抹会同时擦掉经过的参考和移除笔迹，不必先切换笔刷；切换笔刷不会关掉它。</p>
@@ -1302,8 +1384,8 @@
 
           <div class="help-item">
             <div class="help-item-title">AI 填充（云端）</div>
-            <p>点操作条上的 AI 按钮启用（与本地 AI 互斥），点「应用」把涂抹区域交给云端重绘后贴回原图；每次进入填充都默认关闭。首次使用需在第二行右侧的齿轮里填写 API Key（华北2 北京），按张后付费约 0.14 元/张，设置里的「帮助」有申请步骤和收费说明。</p>
-            <p><b>提示词</b>：启用后下方出现「AI 提示词」，内容多开实例共用，点「默认」恢复；点「历史」查看用过的提示词，默认只看当前模型。默认只上传涂抹区域附近；点 AI 工具区的「填充全图」（外框里一个实心块）可以一键把整张图片涂成移除遮罩，并把整张原图发给 AI 重绘（更慢，大图会按长边缩放），耗时和费用 / 显存占用都更高，可用回退撤销。想让普通「应用」也上传整张图片（仍只重绘遮罩内），可在「AI 设置」里勾选「上传整张图片」。</p>
+            <p>点操作条上的 AI 按钮启用（与本地 AI 互斥），点「应用」把涂抹区域交给云端重绘后贴回原图；每次进入填充都默认关闭。首次使用需在第二行右侧的齿轮里填写 API Key（华北2 北京），按成功生成的张数后付费（<code>qwen-image-2.1-turbo</code> 约 0.10 元/张，<code>qwen-image-2.1-pro</code> 约 0.25 元/张），设置里的「帮助」有申请步骤和收费说明。</p>
+            <p><b>提示词</b>：启用后下方出现「AI 提示词」，内容多开实例共用，点「默认」恢复；点「历史」查看用过的提示词，默认只看当前模型。默认只上传涂抹区域附近；点 AI 工具区的「填充全图」（外框里一个实心块）会立即在画面上铺满整图移除遮罩（只改遮罩，不调用 AI），再点「应用」才把整张原图发给 AI 重绘（更慢，大图会按长边缩放），耗时和费用 / 显存占用都更高，可用回退撤销；再点一次「填充全图」可取消并恢复原来的遮罩。想让普通「应用」也上传整张图片（仍只重绘遮罩内），可在「AI 设置」里勾选「上传整张图片」。</p>
             <p><b>查看与保存</b>：应用成功后第二行出现「查看」，可在发送图 / 遮罩 / AI 返回图之间切换，返回图还能叠加红色遮罩；「对比原图」可拖动中间竖线分界，窗口内支持缩放和拖动检查细节。点窗口底部的「保存返回图」，可把 AI 返回的 ROI 原图另存为 PNG / JPEG。</p>
             <p><b>改范围</b>：AI 返回后可点 AI 工具区里的「改范围」图标（画笔）调整实际贴回的红色遮罩（这次结果会暂时隐藏），再点「应用」（变成「重贴」）用同一张返回图按新范围重新贴回，不重新调用 AI、不额外计费；再点一次「改范围」或按 <kbd>Ctrl+Z</kbd> 取消。只对最近一次 AI 填充生效，新范围不能超出上次返回图覆盖的区域。</p>
             <p><b>注意</b>：AI 模式下蓝色「参考」笔刷不生效，处理通常需要 10~30 秒；请勿处理敏感图片。</p>
@@ -1318,6 +1400,7 @@
             <p><b>提示词</b>：写法随模型不同。Flux 写这里应该是什么，例如 <code>red brick wall</code>；写成动作或只写 clean background 容易生成人物、图案或色块，应用前会提示修改。Qwen 会重画整块区域，提示词要描述这块区域应该变成什么样。中英文都行，英文更稳；「EN」可把中文翻译成英文并对照确认。</p>
             <p><b>进度</b>：生成时显示采样步数（如「生成中 4/12 步」）；外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。</p>
             <p><b>返回后</b>：与云端一样支持「填充全图」和「改范围」图标；返回图可在「查看」窗口底部保存。改范围后用同一张返回图按新遮罩重新贴回，不会重新跑 ComfyUI。</p>
+            <p><b>高清修复 / 放大</b>：本地 AI 开启后第二行出现「高清修复」（魔法棒）和「放大」（四角展开）两个图标。两个按钮都只是选中态：点一下选中，再点「应用」才真正调用后端，再点一次图标可取消。<b>高清修复</b>用 SeedVR2 扩散修复，<b>保持原尺寸</b>，适合糊图、压缩痕迹、人像和文字。流程和官方 SeedVR2 模板一致：先把输入放大 2 倍交给模型，返回后再 lanczos 缩回原尺寸——直接按 1:1 修复不会生成新细节，只会得到大片模糊色块，所以不要去掉这一步；内部放大还有个上限（长边 4096），特别大的图效果会相应减弱。默认只修复红色涂抹区域：需要先涂红要修复的部位，再点「应用」；如果没涂区域会提示先选择区域。想修复整张图，同时选中「填充全图」再点「应用」（这时「填充全图」只是范围标记，不会额外跑 AI 填充）。区域修复只把结果叠在红色遮罩内，遮罩外保持不变，并会按遮罩内像素做影调匹配，减少色差和接缝；<b>放大</b>是选中后执行：第一次点「放大」只是选中，第三行出现「放大策略」，选好策略后点「应用」或「开始放大」（再点一次放大图标可取消）；输出长宽各 2 倍（像素数 4 倍），不重绘；放大模型本身会顺带带来部分清晰 / 锐化 / 去噪效果，但不会去掉物体或改变画面内容；4 倍模型（ESRGAN_4x / SwinIR_4x / anime_6B）先生成 4 倍中间图再用 lanczos 缩到 2 倍，RealESRGAN_x2 直接输出 2 倍。源图长边 ≤4096 时输出精确 2 倍；更大的图会先把输入缩到 4096 长边、输出长边最多 8192。大图会明显更慢（4096×3072 约 7 分钟）。每个策略固定绑定一个模型、点了就写入配置：<b>通用</b> = <code>RealESRGAN_x2.pth</code>（原生 2 倍，最快，照片和压缩图都稳）；<b>文字线稿</b> = <code>SwinIR_4x.pth</code>（4 倍生成再缩到 2 倍，截图 / 文字 / 线稿边缘最干净，慢约 4 倍）；<b>干净原图</b> = <code>ESRGAN_4x.pth</code>（4 倍生成再缩到 2 倍，只在没有压缩痕迹的 PNG / AI 原图 / 干净降采样图上细节最接近真值；JPEG 压缩图会放大色块，请改用通用）；<b>二次元</b> = <code>RealESRGAN_x4plus_anime_6B.pth</code>（动漫插画的线条和色块）。按 100% 对比，<code>RealESRGAN_x4plus</code> / <code>4x_NMKD</code> 会过度强化皮肤纹理、文字上还有振铃，已不作为策略推荐，仍可在设置里手动选。结果都要保存后才写入文件，<kbd>Ctrl+Z</kbd> 可撤销这一次；「放大」和「高清修复（整图）」会替换当前编辑底图并清空原笔迹，<b>区域高清修复</b>只叠加在红色遮罩内、不会替换底图。两者都不用放大模型（高清修复 保持原尺寸）；「放大」用 <code>models/upscale_models</code> 里的模型，「高清修复」用 SeedVR2 扩散模型（<code>models/diffusion_models</code>）和配套 VAE（<code>models/vae</code>）；也可以在 <code>comfyui.json</code> 里用 <code>upscaleModel</code> / <code>seedvrModel</code> / <code>seedvrVae</code> 指定。运行时如果配置的模型不存在，会弹出模型下载框（列出下载页、文件名和存放路径），不会自动换用别的模型。结果出来后按住 <kbd>空格</kbd> 可查看处理前（松开回到结果，按住空格拖动仍是平移）；「高清修复 / 放大」的结果也会进入「查看」，默认左处理前 / 右处理后，拖动竖线对比（区域修复显示遮罩区域的 ROI）。想在原尺寸只补细节，可以用普通 AI 填充并选提示词历史里的「高清补细节」，或直接用「高清修复」。
           </div>
 
           <div class="help-item">
@@ -1483,6 +1566,7 @@
   <script src="render/grade.js"></script>
   <script src="render/draw.js"></script>
   <script src="render/watermark.js"></script>
+  <script src="render/inpaint-enhance.js"></script>
   <script src="render/inpaint.js"></script>
   <script src="render/edit.js"></script>
   <script src="renderer.js"></script>

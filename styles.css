@@ -298,6 +298,8 @@ body.content-edit #focus-borders {
 #viewport:has(#grade-bar:not(.hidden)) #toast { top: var(--grade-bar-h, 108px); }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
+/* 放大策略行再加高一行，提示信息继续下移 */
+#viewport:has(#inpaint-ai-strategy-row:not(.hidden)) #toast { top: 142px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
    配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
@@ -1058,6 +1060,23 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 24px;
     vertical-align: middle;
 }
+/* 放大策略行：文字按钮比图标更直观，选中态沿用 .btn.on */
+.inpaint-ai-strategy-label {
+    margin-right: 6px;
+    color: #555;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
+#inpaint-bar #inpaint-ai-strategy-row .btn { margin-left: 4px; }
+.inpaint-ai-strategy-model {
+    margin-left: 8px;
+    color: #777;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
+.inpaint-ai-strategy-model.err { color: #b3261e; }
 #inpaint-ai-prompt {
     width: 210px;
     max-width: calc(100vw - 220px);
@@ -1104,6 +1123,15 @@ body.fullscreen #viewport { bottom: 0; }
 }
 .inpaint-ai-tools .btn:first-child,
 .inpaint-ai-tools .btn.hidden + .btn { margin-left: 0; }
+/* 动作按钮（填充全图 / 高清修复 / 放大）与后面工具按钮之间的一条细竖线 */
+.ai-tool-sep {
+    display: inline-block;
+    width: 1px;
+    height: 16px;
+    margin: 0 8px;
+    background: rgba(0, 0, 0, 0.14);
+    vertical-align: middle;
+}
 .inpaint-ai-count,
 .inpaint-ai-progress {
     margin-left: 10px;
@@ -1159,6 +1187,30 @@ body.fullscreen #viewport { bottom: 0; }
     color: #666;
     font-size: 12px;
     vertical-align: middle;
+}
+.ai-history-section {
+    margin: 10px 0 5px;
+    color: #666;
+    font-size: 12px;
+    font-weight: bold;
+}
+#ai-history-presets { max-height: 27vh; }
+.ai-preset-item { cursor: pointer; }
+.ai-preset-label {
+    display: inline-block;
+    margin-right: 8px;
+    padding: 0 6px;
+    border-radius: 3px;
+    background: #f3e3c3;
+    color: #7a4d00;
+    font-size: 12px;
+    line-height: 20px;
+}
+.ai-preset-text {
+    color: #333;
+    font-size: 13px;
+    line-height: 1.55;
+    word-break: break-word;
 }
 .ai-history-list {
     max-height: 56vh;
@@ -1456,6 +1508,22 @@ body.fullscreen #viewport { bottom: 0; }
     color: #333;
     font-size: 13px;
 }
+/* 模型预设下拉：用普通 select 代替 datalist，避免原生候选弹层的定位 / 样式异常 */
+#dlg-ai .ai-row > select {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 4px;
+    padding: 5px 7px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    background: #fff;
+    color: #333;
+    font-size: 13px;
+}
+#dlg-ai .ai-row > select + input[type="text"] {
+    margin-top: 6px;
+}
 /* 提示词翻译方式：放在翻译确认框里，切换后自动重新翻译 */
 .ai-translate-mode-row {
     margin-bottom: 10px;
@@ -1592,6 +1660,51 @@ body.fullscreen #viewport { bottom: 0; }
 /* 本地 AI 日志：叠在设置之上，正文用等宽字体、深色终端配色；ANSI 颜色由脚本转成 span */
 #dlg-ai-local-log { z-index: 94; }
 #dlg-ai-local-log .modal-box { width: 960px; max-width: 94vw; }
+
+/* 本地模型缺失：逐条列出文件名、相对路径和下载地址；不用 flex，按块自然堆叠 */
+#dlg-ai-missing { z-index: 96; }
+#dlg-ai-missing .modal-box { width: 640px; max-width: 92vw; max-height: 88vh; overflow-y: auto; }
+.ai-missing-list { margin: 6px 0 4px; }
+.ai-missing-item {
+    margin: 0 0 10px;
+    padding: 9px 11px;
+    border: 1px solid #e4e4e4;
+    border-radius: 4px;
+    background: #fafafa;
+}
+.ai-missing-item:last-child { margin-bottom: 0; }
+.ai-missing-head { line-height: 1.7; }
+.ai-missing-head b { margin-right: 8px; }
+.ai-missing-name {
+    display: inline-block;
+    max-width: 100%;
+    box-sizing: border-box;
+    padding: 1px 5px;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 3px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12px;
+    word-break: break-all;
+    vertical-align: middle;
+}
+.ai-missing-path,
+.ai-missing-file {
+    margin-top: 3px;
+    color: #555;
+    font-size: 12px;
+    line-height: 1.6;
+    word-break: break-all;
+}
+.ai-missing-actions { margin-top: 7px; line-height: 2.1; }
+.ai-missing-actions .btn { margin-left: 0; margin-right: 6px; margin-bottom: 2px; color: #333; text-decoration: none; }
+.ai-missing-note {
+    margin: 6px 0 0;
+    color: #8a5a00;
+    font-size: 12px;
+    line-height: 1.6;
+}
+.ai-missing-tip { margin-top: 8px; padding-top: 6px; border-top: 1px solid #eee; }
 .ai-log-view {
     display: block;
     box-sizing: border-box;
