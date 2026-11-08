@@ -17,10 +17,15 @@
       <!-- 内容编辑底图：已提交的编辑效果（标注 / 填充）合成到这里，几何跟随 #img-single；
            未提交的当前子模式效果仍画在各自的覆盖画布上 -->
       <canvas id="edit-base-canvas"></canvas>
+      <!-- 比对层：显示 edited.src 里编辑前的原图，盖住当前内容方便直接对照 -->
+      <canvas id="edit-compare-canvas" aria-hidden="true"></canvas>
       <!-- 调色画布：几何跟随 #img-single，进入调色时由脚本隐藏底下的图片与内容编辑底图 -->
       <canvas id="grade-canvas"></canvas>
       <!-- 打光交互层：同样跟随 #img-single，显示光源范围并在拖动时接收指针 -->
       <canvas id="grade-overlay"></canvas>
+      <!-- 构图画布：几何跟随 #img-single（镜头畸变 / 水平调平后的预览），裁切框画在覆盖层上 -->
+      <canvas id="geometry-canvas"></canvas>
+      <canvas id="geometry-overlay"></canvas>
       <!-- 水印画布：几何跟随 #img-single，水印直接画在图片上，可拖动位置 -->
       <canvas id="wm-canvas"></canvas>
       <canvas id="annot-canvas"></canvas>
@@ -40,8 +45,8 @@
     <!-- 筛选模式放大后的「还原大小」按钮 -->
     <div id="choose-restore" class="hidden">还原大小</div>
 
-    <!-- 内容编辑模式：左侧竖向图标切换子模式（标注 / 水印 / 填充 / 液化 / 磨皮 / 调色），切换时各自的编辑数据都保留；
-         子模式按钮下方是统一的保存 / 退出 -->
+    <!-- 内容编辑模式：左侧竖向图标切换子模式（标注 / 水印 / 填充 / 液化 / 磨皮 / 调色 / 构图），切换时各自的编辑数据都保留；
+         子模式按钮下方是比对 edited.src 原图 / 统一保存 / 退出 -->
     <div id="edit-rail" class="hidden" role="group" aria-label="内容编辑">
       <button class="edit-rail-btn" data-sub="draw" title="标注：在图片上画方框、圆形、直线、箭头或写文字" aria-label="标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
       <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
@@ -49,7 +54,9 @@
       <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻，以及人脸识别微调五官" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
       <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，自动做双曲线明暗均衡；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
       <button class="edit-rail-btn" data-sub="grade" title="调色：通透去灰 / 去雾，亮度、对比度、饱和度、色温" aria-label="调色"><svg class="ico"><use href="#ico-grade" /></svg></button>
+      <button class="edit-rail-btn" data-sub="geometry" title="构图：镜头畸变（可自动检测 / 拉线校畸）、拉线 / 滑块调平、裁切画面" aria-label="构图"><svg class="ico"><use href="#ico-geometry" /></svg></button>
       <span class="edit-rail-sep" aria-hidden="true"></span>
+      <button class="edit-rail-btn edit-rail-compare" id="edit-compare" title="比对 edited.src 里的编辑前原图与当前内容（点击切换，或按住单键 O 查看、松开返回）" aria-label="比对编辑前原图" aria-pressed="false"><svg class="ico"><use href="#ico-compare" /></svg></button>
       <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter / Ctrl+S，按原图分辨率写回原图位置，原图备份到 edited.src 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
       <button class="edit-rail-btn edit-rail-exit" id="edit-exit" title="退出内容编辑（Esc，未保存的编辑会被丢弃）" aria-label="退出内容编辑"><svg class="ico"><use href="#ico-exit" /></svg></button>
     </div>
@@ -112,6 +119,14 @@
         <path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6S2.5 12 2.5 12z" />
         <circle cx="12" cy="12" r="3" />
       </symbol>
+      <!-- 参考图：相框 + 山 + 右下角的加号，用于给 AI 填充 / 本地 AI 选一张参考图 -->
+      <symbol id="ico-refimg" viewBox="0 0 24 24">
+        <rect x="2.5" y="4.5" width="14" height="12" rx="1.5" />
+        <circle cx="7" cy="9" r="1.4" />
+        <path d="M3.5 15l4-3.6 3 2.6 2.5-2.1 3 2.7" />
+        <line x1="19" y1="14" x2="19" y2="20" />
+        <line x1="16" y1="17" x2="22" y2="17" />
+      </symbol>
       <!-- 底部工具栏与状态栏共用的快捷入口图标：添加水印（相框 + 波浪）、内容填充（魔法棒） -->
       <symbol id="ico-annotate" viewBox="0 0 24 24">
         <path d="M4 20l.9-3.7L16.4 4.8a2.1 2.1 0 0 1 3 3L7.9 19.3 4 20z" />
@@ -150,6 +165,19 @@
       <symbol id="ico-grade" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="8" />
         <path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none" />
+      </symbol>
+      <!-- 构图：裁切框的四个 L 形角 + 中间一条水平调平线 -->
+      <symbol id="ico-geometry" viewBox="0 0 24 24">
+        <path d="M6 3v12a3 3 0 0 0 3 3h12" />
+        <path d="M18 21V9a3 3 0 0 0-3-3H3" />
+        <line x1="9" y1="12" x2="15" y2="12" />
+      </symbol>
+      <!-- 比对：左右两块画面 + 中间分界线 -->
+      <symbol id="ico-compare" viewBox="0 0 24 24">
+        <rect x="3" y="5" width="18" height="14" rx="2" />
+        <line x1="12" y1="5" x2="12" y2="19" />
+        <polyline points="9 9.5 6.8 12 9 14.5" />
+        <polyline points="15 9.5 17.2 12 15 14.5" />
       </symbol>
       <symbol id="ico-liq-forward" viewBox="0 0 24 24">
         <path d="M4 19c4.5-1.4 6.6-3.6 8.4-6.6C14 9.6 15.4 7 18.5 5.2" />
@@ -335,10 +363,17 @@
       <button class="btn" id="inpaint-undo" title="回退：按落笔顺序撤销移除 / 参考 / 擦除笔迹；没有待应用笔迹时撤销上一次已应用的填充" aria-label="回退"><svg class="ico"><use href="#ico-undo" /></svg></button>
       <button class="btn" id="inpaint-clear" title="清除全部笔迹与结果" aria-label="清除"><svg class="ico"><use href="#ico-clear" /></svg></button>
       <button class="btn primary" id="inpaint-apply" title="应用内容填充（Enter）">应用</button>
-      <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）、日志与重启本地 AI；仅在开启任一 AI 模式后显示 -->
+      <!-- 第二行：AI 提示词 + 当前模式的设置（齿轮）与日志（重启本地 AI 在日志弹框里）；仅在开启任一 AI 模式后显示 -->
       <div id="inpaint-ai-row" class="inpaint-ai-row hidden">
         <label for="inpaint-ai-prompt">AI 提示词</label>
         <input type="text" id="inpaint-ai-prompt" maxlength="800" spellcheck="false" title="云端 AI（阿里云百炼）：ROI 和提示词会上传到云端；提示词保存在应用数据目录，多开实例共用；留空使用默认语句" placeholder="云端 AI（阿里云百炼）：写这块区域应该变成什么样，例如 去掉水印并补成周围的墙面纹理；留空使用默认语句">
+        <span id="inpaint-ai-ref-wrap" class="inpaint-ref-wrap">
+          <button class="btn inpaint-mini" id="inpaint-ai-ref" aria-pressed="false" title="参考图：选一张图作为人物 / 服装 / 风格参考（例如给人物换衣服时选衣服图）。云端和本地 Qwen-Image 2.1 可用，提示词里用「图2」指代它；应用成功后自动清掉" aria-label="选择参考图">
+            <svg class="ico"><use href="#ico-refimg" /></svg>
+            <img id="inpaint-ai-ref-thumb" class="inpaint-ref-thumb hidden" alt="参考图">
+          </button>
+          <button type="button" class="inpaint-ref-clear hidden" id="inpaint-ai-ref-clear" title="清除参考图" aria-label="清除参考图">×</button>
+        </span>
         <button class="btn inpaint-mini" id="inpaint-ai-translate" title="把提示词翻译成英文（英文通常更稳），翻译后可对照确认再应用">EN</button>
         <button class="btn inpaint-mini" id="inpaint-ai-history" title="提示词：上方是常用提示词和「恢复默认」，下方是实际用过的提示词；点一条填入，可逐条删除；默认只看当前模型">历史</button>
         <span id="inpaint-ai-count" class="inpaint-ai-count" title="本次打开软件后的 AI 调用次数，关闭后清零">本次 AI 调用 0 次</span>
@@ -357,8 +392,7 @@
           <button class="btn hidden" id="inpaint-ai-view" title="查看上次 AI 的发送图、遮罩和返回图，或高清修复（区域 / 整图）/ 放大的结果（不参与合成，可叠加遮罩检查阴影 / 接缝，也可拖动竖线对比处理前）" aria-label="查看 AI 填充详情"><svg class="ico"><use href="#ico-view" /></svg></button>
           <button class="btn" id="inpaint-ai-set" title="AI 填充设置（云端）：服务地址 / API Key / 模型" aria-label="AI 填充设置"><svg class="ico"><use href="#ico-set" /></svg></button>
           <button class="btn" id="inpaint-ai-local-set" title="本地 AI 设置：ComfyUI 目录 / 模型 / 启停与配置方案" aria-label="本地 AI 设置"><svg class="ico"><use href="#ico-set" /></svg></button>
-          <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
-          <button class="btn" id="inpaint-ai-local-start" title="重启本地 AI（ComfyUI）；未运行时点击启动" aria-label="重启本地 AI"><svg class="ico"><use href="#ico-restart" /></svg></button>
+          <button class="btn" id="inpaint-ai-local-log" title="查看本地 AI 日志：ComfyUI 启动输出与报错，异常时排查；日志弹框里也能重启本地 AI" aria-label="查看本地 AI 日志"><svg class="ico"><use href="#ico-log" /></svg></button>
         </span>
       </div>
       <!-- 第三行：放大策略。每个策略固定绑定一个放大模型（选择策略 = 把配置里的放大模型改成它），
@@ -507,39 +541,72 @@
       </div>
     </div>
 
-    <!-- 调色操作条：通透（去灰 / 去雾）+ 亮度 / 对比度 / 饱和度 / 色温 + 打光 / 减弱蒙版；
-         第一行是标题、通透、对比、复位、打光、减弱 / 加强与状态，滑块在第二行，
-         打光与蒙版的参数 / 操作分别放在下面两行 -->
+    <!-- 调色操作条：通透（去灰 / 去雾）+ 亮度 / 对比度 / 饱和度 / 色温 + 打光 / 选区与效果蒙版；
+         第一行是标题、工具按钮（通透 / 去偏色 / 明暗 / 打光 / 选区）、状态、
+         对比 / 复位与「应用」，各组之间用竖线分隔；工具参数行互斥，同一时间只展开一个；
+         通透第二行是模式单选 + 特殊类型 + 总强度，第三行是黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温滑块，
+         点「通透」才展开，选模式后出效果；特殊模式进入时自动打开选区笔刷 -->
     <div id="grade-bar" class="hidden">
       <span id="grade-bar-hint" title="按住拖动操作条，双击回到顶部居中">调色</span>
-      <span class="retouch-presets" role="group" aria-label="调色快捷">
-        <button class="btn" id="grade-auto" title="一键通透：按当前模式给出一套力度（自适应 / 人像 / 风景 / 高调），自动裁掉灰雾抬高的黑场、找回白场；只在亮度上处理，颜色不会被拉花">通透</button>
-        <button class="btn" id="grade-cast" aria-pressed="false" title="修正偏色：自动中和整体色偏（偏暖 / 偏冷 / 偏绿）；打开后可用「吸管」在画面里点一块本该是白 / 灰的地方手动校正（W）">去偏色</button>
+      <span class="retouch-presets" role="group" aria-label="调色工具">
+        <button class="btn" id="grade-auto" aria-pressed="false" title="通透：去灰 / 去雾模块（把灰蒙蒙的画面拉开层次、看得更透）。点一下展开第二行的模式（七选一）与总强度、第三行的去灰 / 亮度 / 对比 / 饱和 / 色温滑块；先选模式，效果才会按模式给出来，之后可以继续拖滑块微调；再点一次收起参数（效果保留）">通透</button>
+        <button class="btn" id="grade-cast" aria-pressed="false" title="修正偏色：点开参数后，按「自动」由程序估计并中和整体色偏（偏暖 / 偏冷 / 偏绿），或用「吸管」点一块本该是白 / 灰的地方手动校正；也可按色相手动去掉偏红 / 偏绿 / 偏蓝 / 偏青 / 偏品 / 偏黄（W）">去偏色</button>
         <button class="btn" id="grade-tone" aria-pressed="false" title="提亮 / 压暗笔刷：在画面上涂抹，局部提亮或压暗，像重新打光，只改明暗不改色相（1 提亮 / 2 压暗）">明暗</button>
+        <button class="btn" id="grade-light" aria-pressed="false" title="打光：开启后在画面上拖动，按下的位置是光源中心，拖多远就是光照范围；中心可以放到画面外，最多 4 个光源叠加；光源种类 / 形状 / 光边可调（B）" aria-label="打光">打光</button>
+        <button class="btn" id="grade-region" aria-pressed="false" title="选区 / 效果蒙版：普通模式下打开减弱 / 加强 / 均匀笔刷；天空 / 皮肤 / 水面模式下打开同一个选区笔刷，用补选 / 去除修边，用加强 / 减弱调整边缘强度，用均匀抹平过渡；打开后默认叠加显示范围，显示时仍可继续涂抹（M）" aria-label="选区 / 效果蒙版">选区</button>
       </span>
-      <span id="grade-status" title="当前状态 / 操作提示">先点「通透」去灰，或直接拖滑块微调</span>
+      <span class="retouch-sep" aria-hidden="true"></span>
+      <span id="grade-status" title="当前状态 / 操作提示">点「通透」展开参数，选好模式后出效果</span>
+      <span class="retouch-sep" aria-hidden="true"></span>
       <button class="btn" id="grade-compare" title="按住查看调色前的原图（也可以按住空格键），松开回到当前效果" aria-label="对比原图">对比</button>
-      <button class="btn" id="grade-reset" title="复位：去偏色、所有调色滑块、光源、明暗笔迹与减弱蒙版归零" aria-label="复位">复位</button>
-      <button class="btn" id="grade-light" aria-pressed="false" title="打光：开启后在画面上拖动，按下的位置是光源中心，拖多远就是光照范围；中心可以放到画面外，最多 4 个光源叠加；光源种类 / 形状 / 光边可调（B）" aria-label="打光">打光</button>
-      <button class="btn" id="grade-weaken" aria-pressed="false" title="减弱蒙版：开启后在画面上涂抹，涂过的地方去偏色 / 调色 / 打光 / 明暗效果变弱，边缘自动羽化；涂抹时按住 Shift 临时反向（加强）（M）" aria-label="减弱蒙版">减弱</button>
-      <button class="btn" id="grade-strengthen" aria-pressed="false" title="加强：把被减弱蒙版涂掉的效果涂回来，恢复完整强度；按住 Shift 涂抹临时反向（减弱）（Shift+M）" aria-label="加强">加强</button>
-      <button class="btn" id="grade-even" aria-pressed="false" title="均匀：涂抹处把蒙版的高低差抹成平滑过渡，让不同减弱量之间没有生硬的分界（笔刷越大过渡越长，反复涂更均匀）（E）" aria-label="均匀">均匀</button>
-      <div class="retouch-row">
-        <label class="retouch-field" title="调色模式：自适应按画面自动分配；人像只保护肤色区域，背景照常去雾；风景强化远山和细节；高调几乎不压黑场。选完仍可用滑块继续微调">
+      <button class="btn" id="grade-reset" title="复位：当前滑块的调色、去偏色、光源、明暗笔迹与减弱蒙版归零；已经「应用」到底稿的部分不受影响" aria-label="复位">复位</button>
+      <span class="retouch-sep" aria-hidden="true"></span>
+      <button class="btn primary" id="grade-apply" title="应用到底稿：把当前的调色、去偏色 / 手动去色、打光、明暗笔迹和减弱 / 加强蒙版全部压进底图，然后滑块与蒙版归零，可以在新底稿上继续调整；不会写入文件（保存仍按 Enter 或 Ctrl+S）">应用</button>
+      <div class="retouch-row hidden" id="grade-main-row">
+        <span class="retouch-field grade-mode-group" role="radiogroup" aria-label="调色模式" title="调色模式：单选一项，按拍摄题材给出一套通透力度；选完仍可用下面一行的滑块继续微调">
           <span>模式</span>
-          <select id="grade-mode" aria-label="调色模式">
-            <option value="auto" title="自适应：按画面自动分配力度，适合大多数照片">自适应</option>
-            <option value="portrait" title="人像：只保护脸和手的肤色，背景照常去雾、加细节">人像</option>
-            <option value="landscape" title="风景：强化远山、雾气和细节，适合风光 / 城市远景">风景</option>
-            <option value="highkey" title="高调：白底 / 雪景 / 逆光过曝，几乎不压黑场，只提层次">高调</option>
-          </select>
+          <button type="button" class="btn grade-mode-btn" data-mode="auto" role="radio" aria-checked="false" title="自适应：按画面自动分配力度，适合大多数照片">自适应</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="portrait" role="radio" aria-checked="false" title="人像：只保护脸和手的肤色，背景照常去雾、加细节">人像</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="landscape" role="radio" aria-checked="false" title="风景：强化远山、雾气和细节，适合风光 / 城市远景">风景</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="highkey" role="radio" aria-checked="false" title="高调：白底 / 雪景 / 逆光过曝，几乎不压黑场，只提层次">高调</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="sky" role="radio" aria-checked="false" title="天空：自动识别天空区域，只处理天空（地面完全不动）。按天空类型给重点——雾霾灰蓝靠去朦胧 + 黑场 + 压蓝明度；阴天云层靠对比 / 清晰度 / 云层明暗；蓝色发白靠压蓝明度 + 轻微压曝光；过曝死白先压高光 / 白场，去朦胧少量。地平线有羽化渐变，不会出现硬边和光晕">天空</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="skin" role="radio" aria-checked="false" title="皮肤：先用肤色范围快速识别，再由本地人脸关键点 + 人物范围精修出脸 / 脖子 / 手，只在这块区域轻提曝光、压高光、橙色降饱和提亮；保留皮肤纹理，不把毛孔放大">皮肤</button>
+          <button type="button" class="btn grade-mode-btn" data-mode="water" role="radio" aria-checked="false" title="水面：自动识别水面 / 倒影，只在这块区域去灰、净化水色、远处轻压曝光；保留波光和主体倒影">水面</button>
+        </span>
+        <span class="retouch-field grade-special-group hidden" id="grade-special-group" role="group" aria-label="特殊模式类型与选区">
+          <span id="grade-special-label">类型</span>
+          <span id="grade-special-btns" role="radiogroup" aria-label="特殊模式类型"></span>
+          <button type="button" class="btn" id="grade-special-region" aria-pressed="false" title="选区：在当前特殊模式里直接打开补选 / 去除 / 加强 / 减弱 / 均匀笔刷，不用先离开模式；自动识别不准时先把选区修好，再拖下面的滑块">选区</button>
+        </span>
+        <label class="retouch-field" title="总强度：按比例缩放这一组的全部调整（黑白场、去灰、曲线、亮度、对比、饱和、色温）；天空 / 皮肤 / 水面模式下连配方里的选区 HSL、高光 / 阴影、纹理、降噪、选区曝光一起缩放。100 为各滑块当前值的完整效果，0 为完全关闭；把滑块调低不会丢参数，调回来即可恢复">
+          <span>总强度</span>
+          <input type="range" id="grade-amount" min="0" max="100" step="1" value="100" aria-label="通透总强度">
+          <span class="retouch-val" id="grade-amount-val">100</span>
         </label>
-        <label class="retouch-field" title="通透：去灰 / 去雾。按画面亮度自动找黑白场，只在亮度上拉伸并做两层局部对比，颜色不被拉花；灰雾重的画面自动多给一些对比，0 为关闭">
-          <span>通透</span>
-          <input type="range" id="grade-clarity" min="0" max="100" step="1" value="0" aria-label="通透">
+        <span class="retouch-tip">W 去偏色 · 1 / 2 明暗 · 空格对比</span>
+      </div>
+      <div class="retouch-row hidden" id="grade-param-row">
+        <label class="retouch-field" title="黑场：暗部裁掉多少。100 为按住 Alt 拖黑色色阶、停在刚出现第一处黑点时的位置（亮度 0.4% 分位）；调低保留更多暗部，0 为不拉黑场">
+          <span>黑场</span>
+          <input type="range" id="grade-level-black" min="0" max="100" step="1" value="100" aria-label="黑场">
+          <span class="retouch-val" id="grade-level-black-val">100</span>
+        </label>
+        <label class="retouch-field" title="白场：亮部拉到多白。100 为按住 Alt 拖白色色阶、停在刚出现第一处白点时的位置（亮度 99.6% 分位）；调低保留更多高光，0 为不拉白场">
+          <span>白场</span>
+          <input type="range" id="grade-level-white" min="0" max="100" step="1" value="100" aria-label="白场">
+          <span class="retouch-val" id="grade-level-white-val">100</span>
+        </label>
+        <label class="retouch-field" title="去灰：去灰 / 去雾的力度（通透的启用程度）。在黑白场之间压掉灰雾、补一点局部对比和极轻的 S 曲线，颜色不被拉花；灰雾重的画面自动多给一些去雾，0 为关闭">
+          <span>去灰</span>
+          <input type="range" id="grade-clarity" min="0" max="100" step="1" value="0" aria-label="去灰">
           <span class="retouch-val" id="grade-clarity-val">0</span>
         </label>
-        <label class="retouch-field" title="亮度：整体提亮 / 压暗（曝光），-100 ~ +100">
+        <label class="retouch-field" title="曲线：轻 S 曲线塑型。暗部再压一点、亮部再提一点，中间调不动；默认约 ±2 个色阶，推到 100 约 ±6 个色阶，再大容易出现色块断层">
+          <span>曲线</span>
+          <input type="range" id="grade-curve" min="0" max="100" step="1" value="0" aria-label="曲线">
+          <span class="retouch-val" id="grade-curve-val">0</span>
+        </label>
+        <label class="retouch-field" title="亮度：整体提亮 / 压暗（曝光），-100 ~ +100。提亮带高光软肩，越接近纯白加法越收敛，不会把云层 / 水面 / 亮部一片压成死白">
           <span>亮度</span>
           <input type="range" id="grade-brightness" min="-100" max="100" step="1" value="0" aria-label="亮度">
           <span class="retouch-val" id="grade-brightness-val">0</span>
@@ -559,19 +626,72 @@
           <input type="range" id="grade-temperature" min="-100" max="100" step="1" value="0" aria-label="色温">
           <span class="retouch-val" id="grade-temperature-val">0</span>
         </label>
-        <span class="retouch-tip">W 去偏色 · 1 / 2 明暗 · 空格对比 · Enter 保存 · Esc 退出</span>
       </div>
       <div class="retouch-row hidden" id="grade-cast-row">
-        <span id="grade-cast-hint">修正偏色</span>
-        <label class="retouch-field" title="去偏色强度：0 为关闭。自动估计会找出画面里本该是中性的像素，把三通道拉平；强度越大校正越明显">
-          <span>强度</span>
+        <span id="grade-cast-hint" title="修正偏色：按画面里接近白 / 灰的像素自动估计偏色并中和；也可以在画面里找一块本该是白 / 灰的地方用「吸管」点一下，这样最准。行尾 R / G / B 显示自动中和最终落在每个通道上的调整量（已乘自动强度和总强度），左右拖动可直接微调（手动去色按色相另算），「自动」/「吸管」会重新估计">修正偏色</span>
+        <label class="retouch-field" title="总强度：按比例缩放整个去偏色模块（自动中和 + 手动去色），100 为完整效果，0 为关闭；调低不会丢参数，调回来即可恢复">
+          <span>总强度</span>
+          <input type="range" id="grade-cast-amount" min="0" max="100" step="1" value="100" aria-label="去偏色总强度">
+          <span class="retouch-val" id="grade-cast-amount-val">100</span>
+        </label>
+        <label class="retouch-field" title="自动强度：按比例缩放三通道白平衡校正（自动估计 + 行尾手动微调），0 为关闭；手动去色不受它影响">
+          <span>自动强度</span>
           <input type="range" id="grade-cast-strength" min="0" max="100" step="1" value="0" aria-label="去偏色强度">
           <span class="retouch-val" id="grade-cast-strength-val">0</span>
         </label>
         <button class="btn" id="grade-cast-pick" aria-pressed="false" title="吸管：在画面里点一块本该是白 / 灰的地方（白墙、灰卡、白纸），按这个点校正偏色；点完自动退出吸管模式">吸管</button>
         <button class="btn" id="grade-cast-auto" title="重新按整张图自动估计偏色并中和（放弃手动取样）">自动</button>
         <span id="grade-cast-state" title="当前偏色估计 / 校正状态">自动估计：—</span>
-        <span class="retouch-tip">在画面里找一块本该是白 / 灰的地方用「吸管」点一下最准</span>
+        <label class="retouch-field grade-ch" title="R 通道：显示自动中和最终落在红通道上的调整量（已乘自动强度和总强度），左右拖动可直接微调，0 为不动；「自动」/「吸管」会重新估计">
+          <span>R</span>
+          <input type="range" id="grade-cast-ch-r" min="-40" max="40" step="0.1" value="0" aria-label="红通道校正">
+          <span class="retouch-val" id="grade-cast-ch-r-val">0.0%</span>
+        </label>
+        <label class="retouch-field grade-ch" title="G 通道：显示自动中和最终落在绿通道上的调整量（已乘自动强度和总强度），左右拖动可直接微调，0 为不动；「自动」/「吸管」会重新估计">
+          <span>G</span>
+          <input type="range" id="grade-cast-ch-g" min="-40" max="40" step="0.1" value="0" aria-label="绿通道校正">
+          <span class="retouch-val" id="grade-cast-ch-g-val">0.0%</span>
+        </label>
+        <label class="retouch-field grade-ch" title="B 通道：显示自动中和最终落在蓝通道上的调整量（已乘自动强度和总强度），左右拖动可直接微调，0 为不动；「自动」/「吸管」会重新估计">
+          <span>B</span>
+          <input type="range" id="grade-cast-ch-b" min="-40" max="40" step="0.1" value="0" aria-label="蓝通道校正">
+          <span class="retouch-val" id="grade-cast-ch-b-val">0.0%</span>
+        </label>
+      </div>
+      <div class="retouch-row hidden" id="grade-cast-remove-row">
+        <span id="grade-cast-remove-hint" title="手动去 / 加色：按色相（不是调 RGB 通道）找出画面里的这个颜色，正数把它往中灰收（去色），负数反过来把这个色相推浓（加色）；只改饱和度、不改变整体明暗。适合修掉偏红 / 偏绿 / 偏蓝 / 偏青 / 偏品 / 偏黄这类色偏，也可以压掉或加强某种抢眼的颜色；六项可以叠加，0 为不动">手动去色</span>
+        <label class="retouch-field" title="红：按色相找出红 / 橙这些偏红的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强红（提饱和）">
+          <span class="grade-rm grade-rm-r">红</span>
+          <input type="range" id="grade-cast-rm-r" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：红">
+          <span class="retouch-val" id="grade-cast-rm-r-val">0</span>
+        </label>
+        <label class="retouch-field" title="绿：按色相找出绿 / 黄绿这些偏绿的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强绿（提饱和）">
+          <span class="grade-rm grade-rm-g">绿</span>
+          <input type="range" id="grade-cast-rm-g" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：绿">
+          <span class="retouch-val" id="grade-cast-rm-g-val">0</span>
+        </label>
+        <label class="retouch-field" title="蓝：按色相找出蓝 / 青蓝这些偏蓝的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强蓝（提饱和）">
+          <span class="grade-rm grade-rm-b">蓝</span>
+          <input type="range" id="grade-cast-rm-b" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：蓝">
+          <span class="retouch-val" id="grade-cast-rm-b-val">0</span>
+        </label>
+        <label class="retouch-field" title="青：按色相找出青 / 蓝绿这些偏青的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强青（提饱和）">
+          <span class="grade-rm grade-rm-c">青</span>
+          <input type="range" id="grade-cast-rm-c" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：青">
+          <span class="retouch-val" id="grade-cast-rm-c-val">0</span>
+        </label>
+        <label class="retouch-field" title="品：按色相找出品红 / 紫红这些偏品的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强品（提饱和）">
+          <span class="grade-rm grade-rm-m">品</span>
+          <input type="range" id="grade-cast-rm-m" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：品">
+          <span class="retouch-val" id="grade-cast-rm-m-val">0</span>
+        </label>
+        <label class="retouch-field" title="黄：按色相找出黄 / 橙黄这些偏黄的颜色（不是减通道），正数往中性收（+100 完全去色），负数反过来加强黄（提饱和）">
+          <span class="grade-rm grade-rm-y">黄</span>
+          <input type="range" id="grade-cast-rm-y" min="-100" max="100" step="1" value="0" aria-label="去色 / 加色：黄">
+          <span class="retouch-val" id="grade-cast-rm-y-val">0</span>
+        </label>
+        <button class="btn" id="grade-cast-rm-clear" title="清空手动去色：六项去色 / 加色全部归零（自动估计和吸管结果不受影响）">清空</button>
+        <span class="retouch-tip">正数去色、负数加色；只改饱和度，明暗不变，中性色不会被染色</span>
       </div>
       <div class="retouch-row hidden" id="grade-tone-row">
         <span id="grade-tone-hint">提亮 / 压暗：像重新打光，只改明暗不改色相</span>
@@ -640,7 +760,12 @@
         <button class="btn" id="grade-light-clear" title="清除当前所有光源（调色滑块保持不变）" aria-label="清除光">清除光</button>
       </div>
       <div class="retouch-row hidden" id="grade-mask-row">
-        <span id="grade-mask-hint" title="涂抹减弱 · Shift 反向加强 · M 开关 · E 均匀 · V 查看 · Ctrl+滚轮 / [ ] 调笔刷 · 滚轮缩放">减弱蒙版：涂抹处效果变弱，边缘自动羽化</span>
+        <span id="grade-mask-hint" title="涂抹减弱 · Shift 反向加强 · M 开关 · E 均匀 · V 显示 · Ctrl+滚轮 / [ ] 调笔刷 · 滚轮缩放">效果蒙版：涂抹处效果变弱；红色越深 = 该处调色效果越强</span>
+        <span class="retouch-presets" role="group" aria-label="效果蒙版笔刷">
+          <button class="btn" id="grade-weaken" aria-pressed="false" title="减弱：开启后在画面上涂抹，涂过的地方去偏色 / 调色 / 打光 / 明暗效果变弱，边缘自动羽化；涂抹时按住 Shift 临时反向（加强）（M）" aria-label="减弱">减弱</button>
+          <button class="btn" id="grade-strengthen" aria-pressed="false" title="加强：把被减弱蒙版涂掉的效果涂回来，恢复完整强度；按住 Shift 涂抹临时反向（减弱）（Shift+M）" aria-label="加强">加强</button>
+          <button class="btn" id="grade-even" aria-pressed="false" title="均匀：涂抹处把蒙版的高低差抹成平滑过渡，让不同减弱量之间没有生硬的分界（笔刷越大过渡越长，反复涂更均匀）（E）" aria-label="均匀">均匀</button>
+        </span>
         <label class="retouch-field" title="笔刷大小（图像像素）：Ctrl+滚轮、[ / ] 调整；普通滚轮缩放画面">
           <span>笔刷</span>
           <input type="range" id="grade-mask-size" min="20" max="1200" step="10" value="300" aria-label="笔刷大小">
@@ -656,9 +781,78 @@
           <input type="range" id="grade-mask-strength" min="0" max="100" step="1" value="15" aria-label="减弱强度">
           <span class="retouch-val" id="grade-mask-strength-val">15</span>
         </label>
-        <button class="btn" id="grade-mask-view" aria-pressed="false" title="查看蒙版：把被减弱的范围用红色标出来（V）" aria-label="查看蒙版">查看蒙版</button>
+        <button class="btn" id="grade-mask-view" aria-pressed="false" title="显示蒙版：用红色叠加标出减弱蒙版，红色越深 = 该处调色效果越强（减弱越少）；完全减弱处保留淡红，显示时仍可继续涂抹（V）" aria-label="显示蒙版">显示</button>
         <button class="btn" id="grade-mask-undo" title="撤销上一次减弱 / 加强涂抹（Ctrl+Z）" aria-label="撤销涂抹">撤销</button>
         <button class="btn" id="grade-mask-clear" title="清空全部减弱蒙版涂抹（调色滑块与光源保持不变）" aria-label="清空蒙版">清空</button>
+      </div>
+      <div class="retouch-row hidden" id="grade-region-row">
+        <span id="grade-region-hint" title="特殊模式选区：自动识别不准时，用绿色补选、红色去除修边；加强 / 减弱调整边缘强度，均匀抹平过渡；选区外边缘会自动羽化，内部笔迹交接不会被抹平；红色越深 = 该处效果越强（选区权重越高）；显示时仍可直接涂抹">选区：先选天空 / 皮肤 / 水面模式</span>
+        <span class="retouch-presets" role="group" aria-label="选区笔刷">
+          <button class="btn" id="grade-region-add" aria-pressed="false" title="补选：在画面上涂抹，涂到的区域加入特殊模式选区（相当于把效果蒙版涂满）" aria-label="补选">补选</button>
+          <button class="btn" id="grade-region-erase" aria-pressed="false" title="去除：在画面上涂抹，涂到的区域移出特殊模式选区（比如树梢、发丝、误选的地面）" aria-label="去除">去除</button>
+          <button class="btn" id="grade-region-strong" aria-pressed="false" title="加强：把涂到的选区强度往 100% 提，适合修羽化过头的边缘；Shift 反向（减弱）" aria-label="加强选区">加强</button>
+          <button class="btn" id="grade-region-weak" aria-pressed="false" title="减弱：把涂到的选区强度往 0% 压，适合让边缘过渡更柔和；Shift 反向（加强）" aria-label="减弱选区">减弱</button>
+          <button class="btn" id="grade-region-even" aria-pressed="false" title="均匀：把涂抹处选区高低差抹成平滑过渡，避免补选 / 去除后出现生硬的分界" aria-label="均匀选区">均匀</button>
+        </span>
+        <label class="retouch-field" title="选区笔刷直径（原图像素），Ctrl + 滚轮或 [ / ] 调整">
+          <span>笔刷</span>
+          <input type="range" id="grade-region-size" min="20" max="1200" step="10" value="300" aria-label="选区笔刷大小">
+          <span class="retouch-val" id="grade-region-size-val">300</span>
+        </label>
+        <label class="retouch-field" title="选区羽化：边缘从笔刷中心开始向外过渡，越大越柔和；修地平线 / 发丝时调大，补小块时调小">
+          <span>羽化</span>
+          <input type="range" id="grade-region-feather" min="0" max="100" step="1" value="70" aria-label="选区羽化">
+          <span class="retouch-val" id="grade-region-feather-val">70</span>
+        </label>
+        <label class="retouch-field" title="加强 / 减弱每笔的幅度：30 表示一次把选区强度往目标方向推 30%，只影响之后的新笔迹">
+          <span>强度</span>
+          <input type="range" id="grade-region-strength" min="0" max="100" step="1" value="30" aria-label="选区加强减弱强度">
+          <span class="retouch-val" id="grade-region-strength-val">30</span>
+        </label>
+        <button class="btn" id="grade-region-view" aria-pressed="false" title="显示选区：把当前特殊模式蒙版用红色叠加在画面上，红色越深 = 该处效果越强（选区权重越高），减弱 / 羽化过的边缘偏淡；显示时仍可继续涂抹，不耽误补选 / 去除（V）">显示</button>
+        <button class="btn" id="grade-region-undo" title="撤销上一次选区涂抹" aria-label="撤销选区涂抹">撤销</button>
+        <button class="btn" id="grade-region-reset" title="恢复自动识别的选区，清掉手动补选 / 去除（滑块参数不变）" aria-label="恢复自动选区">恢复自动</button>
+        <button class="btn" id="grade-region-redetect" title="按当前底图重新识别一次选区（会自动结果，清掉手动修改）" aria-label="重新识别选区">重新识别</button>
+      </div>
+    </div>
+
+    <!-- 构图操作条：镜头畸变 / 水平调平 / 裁切画面；裁切框直接画在图片上，拖动框内移动、拖边角缩放 -->
+    <div id="geometry-bar" class="hidden">
+      <span id="geometry-bar-hint" title="按住拖动操作条，双击回到顶部居中">构图</span>
+      <span class="retouch-presets" role="group" aria-label="构图快捷">
+        <button class="btn" id="geometry-detect" title="自动检测镜头畸变：分析画面里的直线（建筑、网格、地平线），自动估计桶形 / 枕形修正量；人像、花草等没有直线的照片会提示手动调整">自动检测</button>
+        <button class="btn" id="geometry-align" title="拉线调平：点一下进入拉线模式，沿地平线或建筑边拖一条线，松开后自动摆正（接近水平摆平，接近垂直摆正）并退出拉线模式">拉线</button>
+        <button class="btn" id="geometry-curve" title="拉线校畸：点一下进入校畸模式，沿着画面里本该笔直、但现在弯曲的边（地平线、建筑边、网格线）拖一条折线，松开后按折线自动估算镜头畸变；可以多拉几条一起校准，再点一次按钮退出">拉线校畸</button>
+        <button class="btn" id="geometry-auto" title="自动裁切：按当前调平角度和镜头畸变，找出没有空边、并保持当前比例的最大画面">自动裁切</button>
+        <button class="btn" id="geometry-full" title="全图：裁切范围恢复到整张画面">全图</button>
+      </span>
+      <span id="geometry-status" title="当前裁切尺寸与调平角度">调整镜头畸变 / 水平调平，或拖动裁切框</span>
+      <button class="btn" id="geometry-compare" title="按住查看构图前的原图（也可以按住空格键），松开回到当前效果" aria-label="对比原图">对比</button>
+      <button class="btn" id="geometry-reset" title="复位：镜头畸变、水平调平归零，裁切恢复到整张画面" aria-label="复位">复位</button>
+      <div class="retouch-row">
+        <label class="retouch-field" title="镜头畸变：向左（负值）把广角桶形外凸拉直，向右（正值）把长焦枕形内凹拉直；0 为关闭，双击滑块归零。不确定方向时点「自动检测」，或点「拉线校畸」沿弯曲的边拖线">
+          <span>畸变</span>
+          <input type="range" id="geometry-distort" min="-100" max="100" step="1" value="0" aria-label="镜头畸变">
+          <span class="retouch-val" id="geometry-distort-val">0</span>
+        </label>
+        <label class="retouch-field" title="水平调平：转动整张画面把地平线 / 建筑摆正，-45° ~ +45°，双击滑块归零；也可以用上面的「拉线」沿地平线拖一条线">
+          <span>调平</span>
+          <input type="range" id="geometry-angle" min="-45" max="45" step="0.1" value="0" aria-label="水平调平">
+          <span class="retouch-val" id="geometry-angle-val">0°</span>
+        </label>
+        <label class="retouch-field" title="裁切比例：自由 / 原始 / 1:1 / 4:3 / 3:2 / 16:9 / 9:16；锁定后拖角会保持比例">
+          <span>比例</span>
+          <select id="geometry-aspect" aria-label="裁切比例">
+            <option value="free">自由</option>
+            <option value="orig" selected>原始</option>
+            <option value="1:1">1:1</option>
+            <option value="4:3">4:3</option>
+            <option value="3:2">3:2</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+          </select>
+        </label>
+        <span class="retouch-tip">拖框内移动 · 拖边 / 角缩放 · 空白处拖出新框 · 「拉线」沿地平线拖动摆正 · 「拉线校畸」沿弯曲的边拖线修畸变 · 滚轮缩放 · 空格 / 中键拖动平移并对比 · Enter 保存 · Esc 退出</span>
       </div>
     </div>
   </div>
@@ -731,11 +925,12 @@
     <div class="cm-item" data-cmd="drawline">添加标注</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
     <div class="cm-item" data-cmd="inpaint">内容填充</div>
+    <div class="cm-item" data-cmd="geometry">构图</div>
+    <div class="cm-item" data-cmd="grade">调色</div>
     <div class="cm-item cm-parent">人像修复<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
         <div class="cm-item" data-cmd="liquify">液化修复</div>
         <div class="cm-item" data-cmd="retouch">人像磨皮</div>
-        <div class="cm-item" data-cmd="grade">调色</div>
       </div>
     </div>
     <div class="cm-sep"></div>
@@ -755,7 +950,7 @@
     </div>
     <div class="cm-item cm-parent">格式与压缩<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
-        <div class="cm-item" data-cmd="changetype">格式转换…</div>
+        <div class="cm-item" data-cmd="changetype">格式及大小转换</div>
         <div class="cm-item" data-cmd="compression">压缩(单张)</div>
         <div class="cm-item" data-cmd="compressall">压缩(整个目录)</div>
         <div class="cm-item" data-cmd="compresswx">压缩(微信单张)</div>
@@ -813,10 +1008,10 @@
     </div>
   </div>
 
-  <!-- 格式转换对话框 -->
+  <!-- 格式及大小转换对话框：选择输出格式，可同时按宽度或高度等比调整大小 -->
   <div id="dlg-changetype" class="modal hidden">
     <div class="modal-box">
-      <div class="modal-title">转换为</div>
+      <div class="modal-title">格式及大小转换</div>
       <div class="modal-body">
         <label><input type="radio" name="ct" value="jpg" checked> JPG</label>
         <label><input type="radio" name="ct" value="bmp"> BMP</label>
@@ -825,6 +1020,23 @@
         <label><input type="radio" name="ct" value="tiff"> TIFF</label>
         <label><input type="radio" name="ct" value="webp"> WebP</label>
         <div class="ct-tip" id="ct-tip">有损压缩（质量 95）：体积小、画质好，照片和日常分享首选。</div>
+        <div class="ct-resize disabled" id="ct-resize-box">
+          <div class="icon-row">
+            <label class="icon-opt"><input type="checkbox" id="ct-resize"> 同时调整大小</label>
+            <span class="icon-hint" id="ct-origin">读取中…</span>
+          </div>
+          <div class="icon-row">
+            <label>指定尺寸：</label>
+            <label class="icon-opt"><input type="radio" name="ct-edge" value="width" checked disabled> 宽度</label>
+            <label class="icon-opt"><input type="radio" name="ct-edge" value="height" disabled> 长度(高度)</label>
+            <input type="number" id="ct-resize-value" value="1920" min="1" max="16384" step="1" disabled>
+            <span class="icon-hint">px</span>
+          </div>
+          <div class="icon-row">
+            <label>输出大小：</label><span id="ct-resize-target">—</span>
+          </div>
+          <div class="ct-tip">按比例等比缩放，放大 / 缩小均可，另一边自动计算；普通插值缩放，不补充细节。</div>
+        </div>
       </div>
       <div class="modal-btns">
         <button class="btn primary" id="ct-ok">确定</button>
@@ -1179,7 +1391,7 @@
         </ul>
         <p class="ai-help-sec">3. 使用与排错</p>
         <ul>
-          <li>点「启动本地 AI」后，状态会从「启动中」变为「运行中」；插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。启用本地 AI 开关时会自动检查并启动，一般不用手动点。操作条第二行的环形箭头按钮是「重启」，未运行时点它等同启动；换模型、服务无响应或显存没释放时也点它（先停止再重新启动），由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。Windows 下会隐藏 ComfyUI 控制台，插件安装依赖时也不会弹出 Python 黑框。</li>
+          <li>点「启动本地 AI」后，状态会从「启动中」变为「运行中」；插件较多时首次启动可能需要 1~5 分钟，首次生成还要加载模型。启用本地 AI 开关时会自动检查并启动，一般不用手动点。操作条第二行的日志按钮会打开「本地 AI 日志」弹框，右下角的「重启本地 AI」在未运行时点它等同启动；换模型、服务无响应或显存没释放时也点它（先停止再重新启动），由外部启动器开的 ComfyUI 无法从这里重启，请用启动器操作。Windows 下会隐藏 ComfyUI 控制台，插件安装依赖时也不会弹出 Python 黑框。</li>
           <li>目录和服务地址是通用的；「配置方案」内置五套：Flux Fill（12G 以上，20 步 / 引导 30 / euler + normal，步数可选 8 / 12 / 20）、Qwen-Image 2.1 int8（12G 以上，25 步 / CFG 4，步数可选 8 / 12 / 25，质量最好）、Qwen-Image 2.1 Turbo int8 12G 以上（固定 8 步 / CFG 1 / 最长边 1024，比 25 步快约 3 倍、细节略弱）、Qwen-Image 2.1 Turbo int8 8G（免 GGUF，固定 8 步 / CFG 1 / 最长边 768 / 文本编码器放 CPU / 开启 --lowvram，比 GGUF 版慢但不用装插件；建议 32GB 内存——int8 编码器 8.7GB 要放 CPU，只有 16GB 会很吃紧、频繁读写页面文件）、Qwen-Image 2.1 Turbo GGUF（8G 显存，固定 8 步 / CFG 1 / 最长边 768 / 文本编码器放 CPU / 开启 --lowvram，速度快、内存只要 16GB，需装 ComfyUI-GGUF）。选中方案会一起填入模型名、加载方式、显存选项和参数；只改步数仍算同一方案，改模型 / 引导 / 最长边后显示为「自定义」，可点方案右侧的「重置」恢复推荐值。勾选「Turbo」后步数和引导会锁定（固定 8 步 / CFG 1），换回普通模型时要取消勾选。选中方案时「模型类型 / 加载方式 / Turbo」也会锁定（由方案决定），要手动组合请先把方案切到「自定义（手动填写）」；改模型名 / 引导 / 最长边会自动切到自定义。</li>
           <li>本地模式下操作条第二行还有「步数」下拉，取自当前方案的常用步数，选中后立即保存，下一次应用生效，不用重启 ComfyUI；Turbo 固定 8 步，下拉会锁定。设置里的步数输入也带同一组推荐值，仍可手动填其它数值（Turbo 除外）。</li>
           <li>「种子」填 -1 表示每次随机，填固定值可复现同一张结果；「负面提示词」一般留空，Qwen-Image 2.1 在 CFG 大于 1 时可用负面提示词（默认 CFG 4，低于 3 时几乎不起作用）；Turbo 的 CFG 固定为 1，负面提示词不参与计算。</li>
@@ -1211,8 +1423,10 @@
           <button class="btn" id="ai-local-log-open" type="button">用编辑器打开</button>
           <button class="btn" id="ai-local-log-copy" type="button">复制全部</button>
         </div>
+        <p class="ai-note" id="ai-local-log-note"></p>
       </div>
       <div class="modal-btns">
+        <button class="btn" id="inpaint-ai-local-start" type="button" title="重启本地 AI（ComfyUI）：先停止再重新启动，未运行时点击等同启动；换模型、服务无响应或显存没释放时点它，由外部启动器开的 ComfyUI 无法从这里重启">重启本地 AI</button>
         <button class="btn primary" id="ai-local-log-close" type="button">关闭</button>
       </div>
     </div>
@@ -1320,6 +1534,11 @@
           </div>
 
           <div class="help-item">
+            <div class="help-item-title">比对编辑前原图</div>
+            <p>相框 / 原图模式下按住 <kbd>O</kbd> 会把同目录 <code>edited.src</code> 里保存前备份的原图盖到当前画面上，松开立即返回；放大、旋转、拖动时比对层跟着一起变。没有备份（还没用内容编辑保存过）时会给出提示。在文字框 / 下拉框里 <kbd>O</kbd> 仍是普通输入。</p>
+          </div>
+
+          <div class="help-item">
             <div class="help-item-title">筛选模式</div>
             <p>单击放大 2 倍（再次点击继续翻倍）并以点击处居中，拖动平移；双击单张放大，再次双击还原；点右上角「删除」（或 <kbd>Ctrl</kbd>+点击图片）移除，点「还原大小」复位；按 <kbd>Esc</kbd> 退出筛选并回到相框模式。</p>
           </div>
@@ -1345,14 +1564,19 @@
 
           <div class="help-item">
             <div class="help-item-title">进入与切换</div>
-            <p>右键「添加标注」「添加水印」「内容填充」「人像修复 → 液化修复 / 人像磨皮 / 调色」进入同一个「内容编辑」模式，并切到对应的子模式；水印和填充也可点状态栏左侧图标或底部工具栏进入。仅相框 / 原图模式可用。</p>
-            <p>左侧图标列从上到下为标注、水印、填充、液化、磨皮、调色，点图标即可互相切换。切换时已做的效果会合并到底图，来回切换不会丢失，但合并后不能再单独撤销。</p>
+            <p>右键「添加标注」「添加水印」「内容填充」「构图」「调色」「人像修复 → 液化修复 / 人像磨皮」进入同一个「内容编辑」模式，并切到对应的子模式；水印和填充也可点状态栏左侧图标或底部工具栏进入。仅相框 / 原图模式可用。</p>
+            <p>左侧图标列从上到下为标注、水印、填充、液化、磨皮、调色、构图，点图标即可互相切换。切换时已做的效果会合并到底图，来回切换不会丢失，但合并后不能再单独撤销。</p>
           </div>
 
           <div class="help-item">
             <div class="help-item-title">保存与退出</div>
             <p>左侧图标列下方是统一的「保存」「退出」，各子模式共用；各子模式自己的按钮在窗口顶部居中显示。<kbd>Enter</kbd> 或 <kbd>Ctrl+S</kbd> 保存（填充子模式下 <kbd>Enter</kbd> 仍是「应用 / 粘贴」，<kbd>Ctrl+S</kbd> 照常保存，有未应用的遮罩时会给出提示），<kbd>Esc</kbd> 退出内容编辑。</p>
             <p>保存会按原图分辨率把当前编辑结果写回原图位置，保存前把原图备份到同目录的 <code>edited.src</code> 子文件夹；图片本身已在 <code>edited.src</code>（或旧版 <code>edited</code>）里时直接覆盖原文件，不会再套一层。JPG / PNG / WebP 保持原格式，RAW 输出 JPG，其它格式输出 PNG。</p>
+          </div>
+
+          <div class="help-item">
+            <div class="help-item-title">比对原图</div>
+            <p>点左侧图标列的「比对」可切换比对，按住 <kbd>O</kbd> 则一直显示同目录 <code>edited.src</code> 里保存前备份的原图、松开立即回到当前内容。第一次保存前还没有备份，会给出提示；切换子模式、保存或退出时自动结束比对。在文字框里输入时 <kbd>O</kbd> 仍按普通字母输入。</p>
           </div>
 
           <div class="help-item">
@@ -1370,7 +1594,7 @@
           <div class="help-item">
             <div class="help-item-title">内容填充</div>
             <p>用笔刷涂抹要移除的物体或水印，点「应用」用周围纹理自动补全，适合修掉杂物、水印、路人。结果先以预览显示，可继续涂抹其他区域再次应用（结果会累积），点左侧「保存」才写入文件。</p>
-            <p><b>查看</b>：普通滚轮以指针为中心缩放画面；按住 <kbd>空格</kbd> 或鼠标中键拖动可平移，松开空格恢复画笔。刚做完高清修复 / 放大时，按住空格会先显示处理前的画面，松开回到结果；按住空格拖动才进入平移。涂得很细时可先放大，笔迹仍按原图坐标记录，缩放不影响填充结果。</p>
+            <p><b>查看</b>：普通滚轮以指针为中心缩放画面；按住 <kbd>空格</kbd> 或鼠标中键拖动可平移，松开空格恢复画笔。刚做完高清修复 / 放大、普通填充或 AI 填充时，按住空格会先显示处理前的画面，松开回到结果；按住空格拖动才进入平移。这个处理前对比在涂抹、选复制源等还没写入画面的操作后仍会保留；再应用下一次填充 / 粘贴一块会换成新的应用前，撤销一次应用会退回上一次应用前，回退到处理前的底图、清除或退出编辑时才清掉（快照按操作顺序保留最近 8 份，大图按总像素自动减少）。涂得很细时可先放大，笔迹仍按原图坐标记录，缩放不影响填充结果。</p>
             <p><b>参考区域</b>：切到「参考」笔刷涂抹蓝色区域后，只从该区域找纹理；不涂则自动从涂抹区周围取样。普通填充下按住 <kbd>Alt</kbd> 涂抹同样按参考处理，每次都会替换上一块参考区域。应用后参考区域会保留，下次仍从同一区域取样，不需要时用「擦除」清理。</p>
             <p><b>颜色范围</b>：点吸管图标后在画面上取色，之后只有相近颜色的像素会被涂上，适合处理纯色背景上的文字；右侧色块显示当前颜色，点色块可重新取色，再点按钮关闭。</p>
             <p><b>擦除</b>：橡皮开关，开启后涂抹会同时擦掉经过的参考和移除笔迹，不必先切换笔刷；切换笔刷不会关掉它。</p>
@@ -1386,7 +1610,7 @@
             <div class="help-item-title">AI 填充（云端）</div>
             <p>点操作条上的 AI 按钮启用（与本地 AI 互斥），点「应用」把涂抹区域交给云端重绘后贴回原图；每次进入填充都默认关闭。首次使用需在第二行右侧的齿轮里填写 API Key（华北2 北京），按成功生成的张数后付费（<code>qwen-image-2.1-turbo</code> 约 0.10 元/张，<code>qwen-image-2.1-pro</code> 约 0.25 元/张），设置里的「帮助」有申请步骤和收费说明。</p>
             <p><b>提示词</b>：启用后下方出现「AI 提示词」，内容多开实例共用，点「默认」恢复；点「历史」查看用过的提示词，默认只看当前模型。默认只上传涂抹区域附近；点 AI 工具区的「填充全图」（外框里一个实心块）会立即在画面上铺满整图移除遮罩（只改遮罩，不调用 AI），再点「应用」才把整张原图发给 AI 重绘（更慢，大图会按长边缩放），耗时和费用 / 显存占用都更高，可用回退撤销；再点一次「填充全图」可取消并恢复原来的遮罩。想让普通「应用」也上传整张图片（仍只重绘遮罩内），可在「AI 设置」里勾选「上传整张图片」。</p>
-            <p><b>查看与保存</b>：应用成功后第二行出现「查看」，可在发送图 / 遮罩 / AI 返回图之间切换，返回图还能叠加红色遮罩；「对比原图」可拖动中间竖线分界，窗口内支持缩放和拖动检查细节。点窗口底部的「保存返回图」，可把 AI 返回的 ROI 原图另存为 PNG / JPEG。</p>
+            <p><b>查看与保存</b>：应用成功后第二行出现「查看」，可在发送图 / 遮罩 / AI 返回图之间切换，返回图还能叠加红色遮罩；「对比原图」可拖动中间竖线分界，窗口内支持缩放和拖动检查细节。涂抹下一块遮罩不会清掉这份返回图和「对比原图」；只有再应用一次 AI 填充（换成本次返回图）、撤销这次 AI 填充、清除或退出时才清掉。点窗口底部的「保存返回图」，可把 AI 返回的 ROI 原图另存为 PNG / JPEG。</p>
             <p><b>改范围</b>：AI 返回后可点 AI 工具区里的「改范围」图标（画笔）调整实际贴回的红色遮罩（这次结果会暂时隐藏），再点「应用」（变成「重贴」）用同一张返回图按新范围重新贴回，不重新调用 AI、不额外计费；再点一次「改范围」或按 <kbd>Ctrl+Z</kbd> 取消。只对最近一次 AI 填充生效，新范围不能超出上次返回图覆盖的区域。</p>
             <p><b>注意</b>：AI 模式下蓝色「参考」笔刷不生效，处理通常需要 10~30 秒；请勿处理敏感图片。</p>
           </div>
@@ -1394,9 +1618,9 @@
           <div class="help-item">
             <div class="help-item-title">本地 AI 填充</div>
             <p>点操作条上的显示器图标启用（与云端 AI 互斥），用本机的 ComfyUI 重绘涂抹区域，图片和提示词只在本机处理，不联网、不计费。Flux Fill / Qwen-Image 2.1 建议 12G 以上显存；8G 显卡选 Turbo 版本（GGUF 更快，免插件版细节更好但更吃内存）；显存不足时降低「最长边」。</p>
-            <p><b>服务</b>：启用时会自动检查，没运行就自动启动（首次加载模型可能 1~5 分钟），已运行则直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（设置齿轮、日志、重启）。</p>
+            <p><b>服务</b>：启用时会自动检查，没运行就自动启动（首次加载模型可能 1~5 分钟），已运行则直接沿用；ComfyUI 目录为空会提示先到设置里选择。操作条第二行右侧只显示与当前模式对应的按钮（设置齿轮、日志）。</p>
             <p><b>设置</b>：可填写 ComfyUI 目录 / 服务地址，用「配置方案」选择模型与参数（选中方案后「模型类型 / 加载方式 / Turbo」会锁定，要手动组合请切到「自定义」），并管理启动、重启、停止和检测连接。</p>
-            <p><b>日志</b>：点「日志」在软件内查看运行日志，可复制或用编辑器打开完整文件。关闭软件不会停止 ComfyUI，下次打开可直接复用；需要释放显存时点「停止」。</p>
+            <p><b>日志</b>：点「日志」在软件内查看运行日志，可复制或用编辑器打开完整文件；弹框右下角的「重启本地 AI」不用回到设置就能重启服务（重新加载模型可能要几分钟，外部启动器开的 ComfyUI 无法从这里重启）。关闭软件不会停止 ComfyUI，下次打开可直接复用；需要释放显存时点「停止」。</p>
             <p><b>提示词</b>：写法随模型不同。Flux 写这里应该是什么，例如 <code>red brick wall</code>；写成动作或只写 clean background 容易生成人物、图案或色块，应用前会提示修改。Qwen 会重画整块区域，提示词要描述这块区域应该变成什么样。中英文都行，英文更稳；「EN」可把中文翻译成英文并对照确认。</p>
             <p><b>进度</b>：生成时显示采样步数（如「生成中 4/12 步」）；外部启动器开的 ComfyUI 读不到日志时退回显示已耗时。</p>
             <p><b>返回后</b>：与云端一样支持「填充全图」和「改范围」图标；返回图可在「查看」窗口底部保存。改范围后用同一张返回图按新遮罩重新贴回，不会重新跑 ComfyUI。</p>
@@ -1413,14 +1637,25 @@
           </div>
 
           <div class="help-item">
-            <div class="help-item-title">调色（去偏色 / 通透 / 打光 / 明暗 / 减弱蒙版）</div>
-            <p><b>通透</b>：去灰 / 去雾的一键修复。程序按画面亮度直方图自动找出黑白场，把灰蒙蒙照片抬高的黑场裁掉、白场压回来；黑白场和局部对比都只在<b>亮度</b>上算，再按比例回写 RGB，所以不会把颜色拉花、也不会出现一块块色斑。局部对比分「约画面 3.5%」和「约 0.9%」两层，大结构更立体、纹理更利落；低于 1~2 个色阶的细小抖动（JPEG 色块、传感器噪点）不放大。画面本身蒙着灰雾时（由暗通道自动判断）会多给一些对比和细节，干净的图则保持克制；远景被雾蒙住时还会按区域做局部去雾，把山体、建筑拉回来而不动前景。点「通透」按当前模式一键给出一套力度，也可以用滑块继续微调（0 为关闭）；其余滑块是亮度、对比度、饱和度和色温。</p>
-            <p><b>模式</b>：「自适应」按画面自动分配力度，适合大多数照片；「人像」只对脸和手上的肤色收力（少加对比、去雾和饱和），背景照常拉透，不会把皮肤纹理和毛孔放大；「风景」强化远山、雾气和细节，适合风光 / 城市远景；「高调」用于白底、雪景、逆光过曝这类画面，几乎不压黑场，只提亮部层次。模式只决定力度怎么分配，选完仍可用滑块继续微调。</p>
-            <p><b>去偏色</b>：点「去偏色」或按 <kbd>W</kbd>，程序按画面里接近中性（饱和度低）的像素估计光源颜色，把偏暖、偏冷、偏绿、偏洋红的三通道拉平；「强度」控制校正幅度，0 为关闭。自动估计会限制幅度，画面里没有足够的中性色时不会硬拉（夕阳、草地、红墙这类画面保持原色调），状态会提示改用吸管。如果自动结果不准，点「吸管」再在画面里点一块<b>本该是白 / 灰</b>的地方（白墙、灰卡、白纸、白色衣服的亮部），按这个点重新校正，最可靠；点「自动」退回按整张图估计。黑 / 白场仍由「通透」按直方图自动找，不需要手动指定——偏色校正要找的是中性灰点，和黑白场不是一回事。</p>
-            <p><b>提亮 / 压暗</b>：点「明暗」或按 <kbd>1</kbd>（提亮）/ <kbd>2</kbd>（压暗），在画面上涂抹，像重新打光一样局部提亮或压暗。提亮会多抬暗部、保留高光层次，压暗会多压中高光、保留暗部结构；只缩放 RGB 明暗，不改色相和饱和度，毛孔、纹理不会被糊平。笔刷大小和羽化可调（<kbd>Ctrl</kbd>+滚轮或 <kbd>[</kbd> / <kbd>]</kbd> 调大小），「力度」控制每一笔的幅度（默认 35，同一处反复涂会累加），按住 <kbd>Shift</kbd> 临时反向；<kbd>Ctrl+Z</kbd> 撤销上一笔，「清空」移除全部明暗笔迹。</p>
-            <p><b>打光</b>：点「打光」或按 <kbd>B</kbd>，在画面上拖动 —— 按下的位置是光源中心，拖多远就是光照范围，松手放下一个光源，最多叠加 4 个，可以用来补侧光、眼神光或轮廓光。打光时覆盖层会在画面四周多出一圈，光源中心可以直接放到画面外（窗光、太阳、背景灯）；放下后拖中心可继续移动，拖外圈可改半径。<b>种类</b>可选柔光（从中心向外连续变暗，中心最亮但衰减平缓）、均匀（内部整片一致）、聚光、丁达尔（放射状光束）；<b>形状</b>可选圆形、伞形、条形、扇形，<b>角度</b>旋转伞形 / 条形 / 扇形；<b>光边</b>控制边缘过渡（默认 40，调小更实、调大更柔），<b>光强</b> / <b>光温</b>对所有光源生效。拖动时实时预览，松手前按 <kbd>Esc</kbd> 取消；「撤销光」移除最后一个、「清除光」移除全部光源。提亮在线性光里做乘法，保留肤色、毛孔和纹理，高光按阈值软收力，不会把脸打糊、打白，光域内部也不会出现死白。</p>
-            <p><b>减弱蒙版</b>：点「减弱」或按 <kbd>M</kbd>，在画面上涂抹，涂过的地方去偏色、调色、打光和明暗效果会平滑淡回原图，适合留住皮肤、眼睛和主体；「加强」反向涂抹，把涂多的部分恢复到完整效果。涂抹时按住 <kbd>Shift</kbd> 临时反向。「均匀」或 <kbd>E</kbd> 是第三种笔：涂过的地方会把蒙版里高低不同的减弱量抹成平滑过渡（平均半径跟着笔刷走，笔刷越大过渡越长，反复涂更均匀），适合两种情况接缝太硬、或者想让减弱量慢慢过渡时用。笔刷大小用 <kbd>Ctrl</kbd>+滚轮或 <kbd>[</kbd> / <kbd>]</kbd> 调整（普通滚轮缩放画面），「羽化」控制边缘过渡（默认 70，内圈实心、外圈平滑衰减），「强度」是每一笔写入的减弱量（默认 15：涂一笔减弱 15%，同一处再涂一笔累加到 30%，涂满就完全回到原图；调强度只影响之后的新笔迹，已涂好的部分不变），所以蒙版上不同区域可以有不同强弱；「查看蒙版」或 <kbd>V</kbd> 用红色标出被减弱的范围，<kbd>Ctrl+Z</kbd> 撤销上一笔，「清空」移除全部涂抹。蒙版只影响效果强度，不会改变原图透明区域。</p>
-            <p><b>对比与保存</b>：按住 <kbd>空格</kbd> 或「对比」查看调色前的原图，按住 <kbd>空格</kbd> 拖动可以平移画面；<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd> 保存；有调整还没保存时，关闭窗口、退出或翻页前会先提示。切换子模式时会把去偏色、调色、光源、明暗笔迹和减弱蒙版一起合并到底图，再次进入调色时参数与笔迹归零。需要 WebGL2。</p>
+            <div class="help-item-title">调色（去偏色 / 通透 / 打光 / 明暗 / 选区与效果蒙版 / 应用）</div>
+            <p><b>通透</b>：去灰 / 去雾模块的总入口——「通透」指的是把灰蒙蒙的画面变得通透：压掉灰雾、拉开明暗层次、补回细节，并不是单独一个滑块。算法按常规 RAW 调色的四步来：<b>① 拉黑白场</b>（按亮度直方图取 0.4% / 99.6% 分位，相当于按住 <kbd>Alt</kbd> 拖白色 / 黑色色阶停在刚出现第一处白点 / 黑点；第三行的「黑场」「白场」滑块控制两端各拉多少）；<b>② 去朦胧</b>（按每一块低频暗通道的厚度压掉雾膜，远山 / 水面多压、近景几乎不动）；<b>③ 轻 S 曲线</b>（第三行的「曲线」滑块控制：默认约 ±2 个色阶、推到 100 约 ±6 个色阶，另叠一层很轻的局部对比，过噪声门限并软限幅，不会出光晕）；<b>④ 自然饱和度</b>（最后只补偏灰的地方）。全程只在<b>亮度</b>上算，再把亮度差值加回 RGB，不做逐通道拉伸，所以不会把颜色拉花、也不会出现一块块色斑；接近纯白时软肩收力并做高光去饱和，不会成片死白。单独的「亮度」滑块提亮时也走高光软肩（`1 - (1 - c)^2^b`）：暗部接近线性曝光，越接近纯白越收敛，+100 时纯白像素从约 43% 降到 0.04%，不会把整片亮部推成死白。</p>
+            <p><b>参数</b>：点「通透」展开参数。<b>第二行</b>是模式和总强度，<b>第三行</b>是黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温八个滑块；选好模式后才按模式给出一套力度（只展开参数不会改变画面），之后可以继续用滑块微调（去灰 0 为关闭）。第二行的「总强度」按比例缩放这一整组调整（黑白场、去灰、亮度、对比、饱和、色温），100 为各滑块当前值的完整效果，0 为关闭；天空 / 皮肤 / 水面模式下，配方里的选区 HSL、高光 / 阴影、纹理、降噪、选区曝光也一起缩放，拖到 0 就是整组完全关闭。</p>
+            <p><b>模式（单选）</b>：点「通透」展开参数行后，在第二行的「模式」里单选一个，同一时间只有一个高亮：「自适应」按画面自动分配力度，适合大多数照片；「人像」只对脸和手上的肤色收力（少加对比、去雾和饱和），背景照常拉透，不会把皮肤纹理和毛孔放大；「风景」强化远山、雾气和细节，适合风光 / 城市远景；「高调」用于白底、雪景、逆光过曝这类画面，几乎不压黑场，只提亮部层次；「天空 / 皮肤 / 水面」只处理识别出的选区，见下面几段。选模式前不会产生效果；模式只决定力度怎么分配，选完仍可用第三行的滑块继续微调；再点当前模式不会把微调过的数值重置。普通模式下手动调过滑块后再切换模式，会先提示「新模式的默认配方会覆盖这些滑块」，可以点「取消」留在当前模式，或先「应用」把当前效果压进底稿再切换（特殊模式离开本身也有丢弃 / 应用确认）。调色工具同一时间只展开一个：打开打光 / 去偏色 / 选区会收起通透参数，再点「通透」即可切回。</p>
+            <p><b>天空模式</b>：选「天空」后，先用颜色 + 位置找出一版天空并羽化，随后本地语义分割模型在后台精修，边界会沿着山脊、树冠、建筑边缘走；通透、黑白场、对比、饱和、色温、蓝 / 青 HSL 和天空曝光全部只作用在这块蒙版里，地面完全不动；地平线 / 树梢边缘是渐变过渡，不会出现硬边和光晕。第二行会出现「天空类型」：<b>自动</b>按天空区域的平均亮度 / 饱和度 / 蓝色占比 / 拍平程度判断，也可以手动指定。<b>雾霾灰蓝</b>以去朦胧为主，配合黑场和压蓝色明度，并给明亮低饱和的灰天空补一层冷蓝，不猛加饱和（否则会变成脏蓝）；<b>阴天云层</b>轻补一点冷蓝让灰云不发闷，重点是对比、清晰度和云层明暗，白平衡略偏冷；<b>蓝色发白</b>靠蓝 / 青降明度而不是加饱和，再轻微压天空曝光；<b>过曝死白</b>先压高光 / 白场、白场只给 55，去朦胧少量，没有细节时不硬拉（硬拉会出灰块，只能换天或合成）。云层层次不够时，可以再叠加「明暗」笔刷在天空局部提亮云顶、压暗云底，比全局清晰度自然。</p>
+            <p><b>皮肤模式</b>：选「皮肤」后，先用肤色范围（YCbCr 的 Cb / Cr 椭圆）快速选一版，随后在后台复用液化 / 磨皮的人脸关键点生成精确的「面部皮肤」蒙版（自动挖掉眼睛、眉毛、嘴唇），再用语义分割的人物范围补上脖子、肩膀和手，木头 / 米色墙面不会被选进来。羽化后只在这块蒙版里轻提曝光（约 +0.08EV）、对比 +8、压高光 -16、提阴影 +6，橙色降饱和 / 提亮，红色轻降；清晰度只给很低的局部对比，保留皮肤纹理，不把毛孔放大。面部还会用同一份关键点自动做减淡 / 加深：额头、鼻梁、颧骨、下巴轻提，下颌线、太阳穴、脸颊外缘轻压，找回面部体积；眼睛单独提亮眼白、增加虹膜 / 睫毛对比。减淡 / 加深只乘皮肤选区，眼睛不受选区影响（肤色蒙版本来就把眼睛挖掉了），力度同样随「总强度」缩放。第二行会出现「皮肤范围」：<b>自动</b>按覆盖面积选择面部 / 身体力度，也可以手动指定<b>面部</b> / <b>身体</b>。头发、眼睛、嘴唇被误选时，用「选区 → 去除」笔刷擦掉。</p>
+            <p><b>水面模式</b>：选「水面」后，先用蓝 / 青色调、较低位置和明亮低饱和反光找出一版，绿色植被和暖色地面会扣权重；随后本地语义分割模型在后台精修，湖面 / 河面 / 泳池会整块保留，岸边、桥和倒影主体分得更干净。第二行会出现「水面类型」：<b>自动</b>按绿色 / 黄色占比和反光比例判断，也可以手动指定<b>清水</b> / <b>浑水</b> / <b>倒影</b>。清水去灰 + 对比 + 蓝青降明度，保留波光；浑水多去一点朦胧、降绿黄饱和，避免脏绿脏黄；倒影力度更轻、少压高光，保留主体倒影的反光质感。</p>
+            <p><b>本地识别与加载</b>：天空 / 水面 / 皮肤的精修都在本机完成，不联网。模型只在第一次进入特殊模式时加载（约 15 MB，按画面缓存），正常看图、普通调色、通透参数都不会触发；老设备或模型不可用时自动退回颜色法的选区，功能不受影响。</p>
+            <p><b>选区 / 效果蒙版</b>：第一行的「选区」是统一入口。普通模式下它打开减弱蒙版笔刷（加强 / 减弱 / 均匀）；天空 / 皮肤 / 水面模式下它打开选区笔刷，<b>补选</b>（绿）把涂到处加入选区、<b>去除</b>（红）把涂到处移出选区、<b>加强 / 减弱</b>把选区强度往 100% / 0% 推（一笔推一档，笔内不叠加）、<b>均匀</b>把补选 / 去除留下的高低差抹成平滑过渡；边缘都按「羽化」过渡；选区外轮廓另有一层自动羽化（只柔化「选区 ↔ 非选区」这条外边，内侧多个笔迹的交接不会被抹平）。选区本身就是特殊模式的效果蒙版：选区外 <code>gw = 0</code>，所有特殊模式调整都不生效，所以加强 / 减弱和普通模式的减弱蒙版是同一套思路，只是作用在选区上；普通模式仍然保留减弱蒙版，它乘在整张效果的最后，显示时同样按「红色越深 = 该处调色效果越强（减弱越少）」给出透明度。</p>
+            <p><b>进入特殊模式先修选区</b>：选「天空 / 皮肤 / 水面」后，选区笔刷会自动打开并默认叠加显示当前蒙版，行首提示常驻覆盖率和「自动 / 手动」；特殊模式类型按钮旁边也有一个「选区」按钮，随时可以重新打开，不用先离开模式。修好后再点一次「选区」收起笔刷、调第三行的滑块；<b>显示</b>只控制红色遮罩是否叠加，不会退出笔刷或清空当前补选 / 去除 / 加强 / 减弱，可以边看边涂；红色越深 = 该处效果越强（选区权重越高），减弱 / 羽化过的边缘偏淡。「撤销」回退一笔，「恢复自动」清掉手动修改，「重新识别」按当前底图重跑一次。特殊模式的效果在进入模式时就已经套在画面上，所以不管有没有手动改过选区，切换模式或退出调色前都会弹窗确认「丢弃效果 / 应用并继续 / 取消」，不会直接丢掉。保存（<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd>）时会先自动「应用」再写文件：效果已经压进底稿并保存，之后切换模式 / 退出不再弹这个确认；保存后又改过选区或滑块时才恢复确认。</p>
+            <p><b>对比 / 应用 / 保存</b>：按住 <kbd>空格</kbd> 或「对比」查看调色前的原图，按住 <kbd>空格</kbd> 拖动可以平移画面；<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd> 保存。点「应用」会把当前的通透、亮度 / 对比 / 饱和 / 色温、去偏色与手动去色、打光、明暗笔迹、选区 / 效果蒙版按原图分辨率压进底稿，然后把滑块、光源与蒙版全部清零，可以在新底稿上继续叠加。保存时如果还有没「应用」的效果，会先自动执行一次「应用」再合成写盘（和手动点「应用」同一套流程），所以保存后切换模式不会再问「丢弃 / 应用」，画面与文件也不会各留一层。应用只改内存里的底稿，不写入文件；保存前自动应用后如果写盘失败，底稿仍算未保存改动，退出时会提醒。有调整还没保存时，关闭窗口、退出或翻页前会先提示。切换子模式时同样会把当前效果合并到底图，再次进入调色时参数与笔迹归零。需要 WebGL2。</p>
+          </div>
+
+          <div class="help-item">
+            <div class="help-item-title">构图（镜头畸变 / 水平调平 / 裁切）</div>
+            <p><b>镜头畸变</b>：拖动「畸变」滑块，向左（负值）把广角桶形外凸拉直，向右（正值）把长焦枕形内凹拉直，0 为关闭；不确定方向时点「自动检测」，它会分析画面里的建筑边、网格、地平线等直线，自动估计修正量（没有足够直线的照片会提示手动微调，不会乱给值）。也可以点「拉线校畸」，沿着画面里本该笔直、但现在被拉弯的边拖一条折线，松手后按折线自动估算畸变；可以多拉几条一起校准，适合自动检测找不到足够直线、但画面里有明显弯曲边的照片。预览和保存使用同一套径向反查，画面边缘不会突然变形。修正后如果四角露出空边，会自动裁掉（也可以点「自动裁切」再收一次）。</p>
+            <p><b>水平调平</b>：拖动「调平」滑块（-45° ~ +45°）把地平线、建筑、桌面摆正，双击滑块归零；也可以点「拉线」进入拉线模式，沿地平线或建筑边拖一条线，松开后自动摆正（接近水平就摆平，接近垂直就摆正），拖完自动退出拉线模式。旋转后画面四角空出来的部分会自动裁掉。按住 <kbd>空格</kbd> 或「对比」可随时查看构图前的原图。</p>
+            <p><b>裁切画面</b>：裁切框可以直接在画面上拖动 —— 框内拖动移动、边 / 角拖动缩放、框外空白处拖出新框；「比例」可锁定自由 / 原始 / 1:1 / 4:3 / 3:2 / 16:9 / 9:16，锁定时拖角会保持比例。框内显示三分线，框外压暗方便确认取舍；「全图」恢复整张画面，「复位」把畸变、调平和裁切一起归零。</p>
+            <p><b>保存与切换</b>：调平 / 畸变后裁切框会自动收回到画面内（保持当前比例），避免露出的透明空边在保存成 JPG 时变成黑边、看起来像整张画面变暗；手动拖过裁切框后不再自动改，框里还有空边时状态栏会提示，预览里也按黑色显示这些空边（所见即所得）。切换子模式时会把镜头畸变和调平合并到底图（同尺寸，画面外为透明）；裁切框保留到统一保存时再裁，所以保存后图片按裁切后的尺寸写回，并自动重新读盘、回到原来的子模式继续编辑（畸变 / 调平 / 裁切归零，以保存后的画面为新底图），切换子模式时其它笔刷 / 蒙版的坐标都不用换算。滚轮缩放画面，<kbd>空格</kbd> / 中键拖动平移并对比，<kbd>Enter</kbd> 保存，<kbd>Esc</kbd> 退出。</p>
           </div>
         </div>
 
@@ -1452,8 +1687,8 @@
           </div>
 
           <div class="help-item">
-            <div class="help-item-title">格式转换与压缩</div>
-            <p>格式转换（JPG / BMP / PNG / GIF / TIFF / WebP）输出到 <code>typechanged</code>；压缩输出到 <code>compressed</code>，微信压缩输出到 <code>compressedwx</code>（仅处理 jpg）。</p>
+            <div class="help-item-title">格式及大小转换与压缩</div>
+            <p>格式及大小转换（JPG / BMP / PNG / GIF / TIFF / WebP）输出到 <code>typechanged</code>，可同时勾选「调整大小」按指定宽度或长度（高度）等比放大 / 缩小，文件名附带输出尺寸；压缩输出到 <code>compressed</code>，微信压缩输出到 <code>compressedwx</code>（仅处理 jpg）。</p>
           </div>
         </div>
 
@@ -1478,12 +1713,12 @@
             <tbody>
               <tr><td><kbd>Ctrl+O</kbd></td><td>打开图片</td><td><kbd>Ctrl+C</kbd></td><td>复制到 _copied 并放入剪贴板</td></tr>
               <tr><td><kbd>Ctrl+X</kbd></td><td>移动到 _moved</td><td><kbd>Ctrl+P</kbd></td><td>标记当前图片</td></tr>
-              <tr><td><kbd>Ctrl+A</kbd></td><td>格式转换</td><td><kbd>Ctrl+S</kbd></td><td>旋转后保存</td></tr>
+              <tr><td><kbd>Ctrl+A</kbd></td><td>格式及大小转换</td><td><kbd>Ctrl+S</kbd></td><td>旋转后保存</td></tr>
               <tr><td><kbd>Ctrl+F</kbd></td><td>全屏</td><td><kbd>Ctrl+D</kbd> / <kbd>Delete</kbd></td><td>删除（回收站，不可用时移入 _del）</td></tr>
               <tr><td><kbd>Ctrl+Shift+A</kbd> / <kbd>Ctrl+Alt+A</kbd></td><td>截屏</td><td><kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd></td><td>左旋 / 右旋</td></tr>
               <tr><td><kbd>空格</kbd></td><td>GIF 播放/暂停</td><td><kbd>Alt+B</kbd></td><td>相框模式</td></tr>
               <tr><td><kbd>Alt+N</kbd></td><td>原图模式</td><td><kbd>Alt+M</kbd></td><td>漫画模式</td></tr>
-              <tr><td><kbd>Alt+X</kbd></td><td>筛选模式</td><td></td><td></td></tr>
+              <tr><td><kbd>Alt+X</kbd></td><td>筛选模式</td><td><kbd>O</kbd></td><td>相框 / 原图模式按住查看编辑前原图</td></tr>
             </tbody>
           </table>
         </div>
@@ -1562,8 +1797,17 @@
   <script src="render/skin-mask.js"></script>
   <script src="render/retouch-gl.js"></script>
   <script src="render/retouch.js"></script>
+  <script src="render/grade-region.js"></script>
+  <script src="render/grade-seg.js"></script>
+  <script src="render/grade-sky.js"></script>
+  <script src="render/grade-skin.js"></script>
+  <script src="render/grade-water.js"></script>
   <script src="render/grade-gl.js"></script>
   <script src="render/grade.js"></script>
+  <script src="render/geometry-warp.js"></script>
+  <script src="render/geometry-detect.js"></script>
+  <script src="render/geometry-lines.js"></script>
+  <script src="render/geometry.js"></script>
   <script src="render/draw.js"></script>
   <script src="render/watermark.js"></script>
   <script src="render/inpaint-enhance.js"></script>

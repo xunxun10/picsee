@@ -5,9 +5,10 @@
 //   只能用 Chromium 内置量化表按 q 缩放，与原图的量化表无关，于是要么画质掉一档，要么体积涨数倍
 //   （实测 1312x736 的原图 101KB，q=1.0 重编码后 436KB）。本模块在重编码时**沿用原图的量化表
 //   (DQT) 与原图的霍夫曼表 (DHT)**，因此压缩强度、体积与原图同级，画质差异仅在解码/重编码
-//   的 ±1 灰度级量级；同时把原图的 APPn 段（JFIF/EXIF 等）搬过去，只把 EXIF 的
-//   Orientation 置回 1 —— 像素已经真的转过了，不能再让显示端转第二次。
-//   ICC 只保留 sRGB 的配置：像素来自 canvas（sRGB），宽色域配置照搬会让颜色偏艳。
+//   的 ±1 灰度级量级；同时把原图的 APPn 段（EXIF / Photoshop 等）搬过去，把 EXIF 的
+//   Orientation 置回 1（像素已经真的转过了，不能再让显示端转第二次），ColorSpace 改成 sRGB。
+//   原图霍夫曼表是优化表 / 渐进式、缺重编码需要的符号时，自动改用标准表重编（量化表仍是原图）。
+//   ICC（APP2）全部丢掉：像素来自 canvas（sRGB），宽色域配置照搬会让肤色偏红 / 过饱和。
 //
 // 输出始终是基线 JPEG（SOF0），像素数据真旋转、无需任何 EXIF 支持即可正确显示。
 (function (root, factory) {
@@ -138,6 +139,54 @@
         return out
     }
 
+    // 标准霍夫曼表（ITU-T T.81 Annex K）：原图的表是按原图系数优化过的（优化表 / 渐进式
+    // JPEG 很常见），重编码（裁切、旋转、液化、调色之后）可能出现表里没有的符号。
+    // 这时改用标准表重编，量化表仍然沿用原图，画质与采样方式（4:4:4 / 4:2:0）都不会变。
+    const STD_HUFF = (function () {
+        const t = (bits, vals) => buildTable(Uint8Array.from(bits), Uint8Array.from(vals))
+        const dcL = t([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        const dcC = t([0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        const acL = t([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d], [
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31,
+            0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32,
+            0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52,
+            0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+            0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a,
+            0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
+            0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83,
+            0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94,
+            0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+            0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+            0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+            0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8,
+            0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8,
+            0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+            0xf9, 0xfa])
+        const acC = t([0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77], [
+            0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06,
+            0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81,
+            0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33,
+            0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+            0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28,
+            0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44,
+            0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+            0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+            0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+            0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92,
+            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3,
+            0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+            0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+            0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6,
+            0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
+            0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+            0xf9, 0xfa])
+        return { dc: [dcL, dcC], ac: [acL, acC] }
+    })()
+
     // 在 APP1 段里定位 EXIF 的 Orientation 标记（tag 0x0112）。
     // 返回 null 表示该段不是 Exif 段；返回 at < 0 表示是 Exif 但没有朝向标记（等价于 1）。
     function findOrientation(seg) {
@@ -169,6 +218,56 @@
     // 像素已经真的转过了，必须把 EXIF 朝向标记清零，否则显示端会再转一次
     function forceOrientationNormal(seg) {
         const e = findOrientation(seg)
+        if (!e || e.at < 0 || e.value === 1) return seg
+        const out = new Uint8Array(seg)
+        if (e.le) { out[e.at] = 1; out[e.at + 1] = 0 }
+        else { out[e.at] = 0; out[e.at + 1] = 1 }
+        return out
+    }
+
+    // 在 TIFF 里找 ColorSpace（tag 0xA001）。相机一般把它放在 Exif 子 IFD（0x8769），
+    // 也有少数放在 IFD0，所以两层都查。返回 { at, le, value }，at < 0 表示没有这个 tag。
+    function findColorSpace(seg) {
+        if (!seg || seg.length < 16) return null
+        if (seg[0] !== 0xFF || seg[1] !== 0xE1) return null
+        if (String.fromCharCode(seg[4], seg[5], seg[6], seg[7], seg[8], seg[9]) !== 'Exif\0\0') return null
+        const tiff = 10
+        const order = readU16(seg, tiff)
+        const le = order === 0x4949
+        if (!le && order !== 0x4D4D) return null
+        const g16 = (o) => (le ? seg[o] | (seg[o + 1] << 8) : (seg[o] << 8) | seg[o + 1])
+        const g32 = (o) => (le
+            ? (seg[o] | (seg[o + 1] << 8) | (seg[o + 2] << 16) | (seg[o + 3] << 24)) >>> 0
+            : ((seg[o] << 24) | (seg[o + 1] << 16) | (seg[o + 2] << 8) | seg[o + 3]) >>> 0)
+        if (g16(tiff + 2) !== 42) return null
+        const seen = {}
+        function scan(ifd, depth) {
+            if (depth > 2 || !ifd || seen[ifd]) return null
+            seen[ifd] = true
+            if (ifd + 2 > seg.length) return null
+            const count = g16(ifd)
+            for (let i = 0; i < count; i++) {
+                const p = ifd + 2 + i * 12
+                if (p + 12 > seg.length) break
+                const tag = g16(p)
+                if (tag === 0xA001 && g16(p + 2) === 3 && g32(p + 4) === 1) {
+                    return { at: p + 8, le, value: g16(p + 8) }
+                }
+                if (tag === 0x8769 && g16(p + 2) === 4) {
+                    const sub = scan(tiff + g32(p + 8), depth + 1)
+                    if (sub) return sub
+                }
+            }
+            return null
+        }
+        return scan(tiff + g32(tiff + 4), 0)
+    }
+
+    // 重编码后的像素来自 canvas（sRGB），EXIF 的 ColorSpace 也要跟着改成 sRGB(1)。
+    // 否则宽色域原图（Adobe RGB 相机 / Display P3）保存后宽色域 ICC 被去掉、EXIF 还写着
+    // Adobe RGB，部分看图软件会把 sRGB 像素当成 Adobe RGB 解释 —— 肤色明显偏红 / 过饱和。
+    function forceColorSpaceSrgb(seg) {
+        const e = findColorSpace(seg)
         if (!e || e.at < 0 || e.value === 1) return seg
         const out = new Uint8Array(seg)
         if (e.le) { out[e.at] = 1; out[e.at + 1] = 0 }
@@ -336,6 +435,17 @@
     // src: parseSource 的返回值
     // 返回 Uint8Array（JPEG 文件内容）；无法处理时返回 null（调用方走兜底方案）
     function encodeRotated(rgba, w, h, steps, src) {
+        const prep = prepare(rgba, w, h, steps, src)
+        if (!prep) return null
+        // 先沿用原图的霍夫曼表；优化过 / 渐进式 JPEG 的表常常缺重编码需要的符号，
+        // 这时改用标准霍夫曼表 + 原图量化表再编一次，画质和采样方式都不会降级
+        // （不会掉到 canvas 编码的 4:2:0，肤色这类大面积渐变更不会因为重采样偏色）。
+        const first = encodePass(prep, src, false)
+        if (first) return first
+        return encodePass(prep, src, true)
+    }
+
+    function prepare(rgba, w, h, steps, src) {
         const mode = pickMode(src)
         if (!mode) return null
         const k = ((steps % 4) + 4) % 4
@@ -354,21 +464,27 @@
         }
 
         const planes = comps.map((c, i) => buildPlane(rot.data, W, H, Hmax / c.h, Vmax / c.v, mode, i))
+        return { W, H, comps, Hmax, Vmax, planes }
+    }
+
+    function encodePass(prep, src, standard) {
+        const W = prep.W, H = prep.H
+        const comps = prep.comps
+        const Hmax = prep.Hmax, Vmax = prep.Vmax, planes = prep.planes
 
         // 霍夫曼表：0 号给第一个分量（亮度），1 号给其余（色度）；缺 1 号表则都用 0 号。
         // 必须与 SOS 里声明的 Td/Ta 完全一致，否则解码端用错表会导致比特流错位（整幅图花掉）。
-        const useChromaTbl = comps.length > 1 && src.dc[1] && src.ac[1]
-        const dcIdx = comps.map((c, i) => (i === 0 || !useChromaTbl ? 0 : 1))
-        const acIdx = comps.map((c, i) => (i === 0 || !useChromaTbl ? 0 : 1))
-        const dcT = dcIdx.map((t) => src.dc[t])
-        const acT = acIdx.map((t) => src.ac[t])
+        const useChromaTbl = comps.length > 1 && (standard || (src.dc[1] && src.ac[1]))
+        const tblIdx = comps.map((c, i) => (i === 0 || !useChromaTbl ? 0 : 1))
+        const dcT = tblIdx.map((t) => (standard ? STD_HUFF.dc[t] : src.dc[t]))
+        const acT = tblIdx.map((t) => (standard ? STD_HUFF.ac[t] : src.ac[t]))
 
         const bb = new ByteBuf(Math.max(1 << 16, Math.round(W * H * 0.6)))
         bb.u16(0xFFD8)                                  // SOI
 
-        for (const seg of src.apps) {                   // APPn/COM 原样搬，EXIF 朝向清零
+        for (const seg of src.apps) {                   // APPn/COM 原样搬，EXIF 朝向 / 色彩空间归到 sRGB
             if (!keepAppSegment(seg)) continue
-            if (seg[1] === 0xE1) bb.arr(forceOrientationNormal(seg))
+            if (seg[1] === 0xE1) bb.arr(forceColorSpaceSrgb(forceOrientationNormal(seg)))
             else bb.arr(seg)
         }
 
@@ -384,21 +500,30 @@
         bb.u16(H); bb.u16(W); bb.byte(comps.length)
         for (const c of comps) { bb.byte(c.id); bb.byte((c.h << 4) | c.v); bb.byte(c.tq) }
 
-        // DHT：沿用原图霍夫曼表
+        // DHT：沿用原图霍夫曼表；标准表兜底时写标准表
         const emitHuff = (cls, th, tbl) => {
             bb.u16(0xFFC4); bb.u16(2 + 1 + 16 + tbl.vals.length)
             bb.byte((cls << 4) | th)
             bb.arr(tbl.counts)
             bb.arr(tbl.vals)
         }
-        for (const key of Object.keys(src.dc)) emitHuff(0, Number(key), src.dc[key])
-        for (const key of Object.keys(src.ac)) emitHuff(1, Number(key), src.ac[key])
+        if (standard) {
+            emitHuff(0, 0, STD_HUFF.dc[0])
+            emitHuff(1, 0, STD_HUFF.ac[0])
+            if (useChromaTbl) {
+                emitHuff(0, 1, STD_HUFF.dc[1])
+                emitHuff(1, 1, STD_HUFF.ac[1])
+            }
+        } else {
+            for (const key of Object.keys(src.dc)) emitHuff(0, Number(key), src.dc[key])
+            for (const key of Object.keys(src.ac)) emitHuff(1, Number(key), src.ac[key])
+        }
 
         // SOS
         bb.u16(0xFFDA); bb.u16(6 + 2 * comps.length); bb.byte(comps.length)
         for (let i = 0; i < comps.length; i++) {
             bb.byte(comps[i].id)
-            bb.byte((dcIdx[i] << 4) | acIdx[i])       // 与实际使用的表一致
+            bb.byte((tblIdx[i] << 4) | tblIdx[i])     // 与实际使用的表一致
         }
         bb.byte(0); bb.byte(63); bb.byte(0)
 
@@ -481,21 +606,18 @@
         return bb.out()
     }
 
-    // APPn 段取舍：canvas 解码 / 合成后的像素已经是 sRGB 色彩空间，
-    // 这里只保留 sRGB 的 ICC 配置；Adobe RGB / Display P3 等宽色域配置照搬会让
-    // 重新打开时颜色偏艳（像素值被当成宽色域解释）。MPF 等记录文件偏移的 APP2
-    // 重编码后也会失效，一并丢掉。EXIF（APP1）与其它 APPn 原样保留。
+    // APPn 段取舍：canvas 解码 / 合成后的像素已经是 sRGB 色彩空间。
+    // ICC（APP2）一律丢掉：sRGB 像素不需要再套配置；宽色域配置（Adobe RGB / Display P3）
+    // 照搬更会让重新打开时颜色偏艳、肤色偏红。MPF 等记录文件偏移的 APP2 重编码后也失效。
+    // EXIF（APP1）与其它 APPn 原样保留（EXIF 的朝向 / ColorSpace 由调用处改回常规值）。
     function keepAppSegment(seg) {
         if (!seg || seg.length < 4 || seg[0] !== 0xFF) return false
-        if (seg[1] !== 0xE2) return true
-        let tag = ''
-        for (let i = 4; i < 16 && i < seg.length; i++) tag += String.fromCharCode(seg[i])
-        if (tag.indexOf('ICC_PROFILE') !== 0) return false
-        for (let i = 4; i + 3 < seg.length; i++) {
-            if (seg[i] === 0x73 && seg[i + 1] === 0x52 && seg[i + 2] === 0x47 && seg[i + 3] === 0x42) return true
-        }
-        return false
+        if (seg[1] === 0xE2) return false
+        return true
     }
 
-    return { parseSource, encodeRotated, rotateRGBA, buildPlane, pickMode, fdct, ZIGZAG, forceOrientationNormal, keepAppSegment }
+    return {
+        parseSource, encodeRotated, rotateRGBA, buildPlane, pickMode, fdct, ZIGZAG, buildTable,
+        forceOrientationNormal, forceColorSpaceSrgb, findColorSpace, keepAppSegment,
+    }
 })

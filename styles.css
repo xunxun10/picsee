@@ -63,6 +63,21 @@ body.content-edit #viewport.pan-ready.pan-active { cursor: default; }
     pointer-events: none;
     display: none;
 }
+/* 比对层：几何由脚本复制 #img-single，只在比对 edited.src 原图时显示。
+   透明区域铺棋盘格，避免透出下面正在编辑的内容；不接收指针，按钮 / 画布仍可操作 */
+#edit-compare-canvas {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 6;
+    pointer-events: none;
+    display: none;
+    background-color: #fafafa;
+    background-image:
+        linear-gradient(45deg, rgba(0, 0, 0, 0.08) 25%, transparent 25%, transparent 75%, rgba(0, 0, 0, 0.08) 75%),
+        linear-gradient(45deg, rgba(0, 0, 0, 0.08) 25%, transparent 25%, transparent 75%, rgba(0, 0, 0, 0.08) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 8px 8px;
+}
 /* 调色画布：几何由脚本复制 #img-single（含缩放 / 旋转），只在调色子模式显示 */
 #grade-canvas {
     position: absolute;
@@ -74,6 +89,22 @@ body.content-edit #viewport.pan-ready.pan-active { cursor: default; }
 /* 打光 / 减弱蒙版交互层：跟随 #img-single；平时也接收指针用于空格拖动平移，
    打光 / 涂抹时在这里画范围与笔刷圈 */
 #grade-overlay {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 4;
+    pointer-events: none;
+    display: none;
+    touch-action: none;
+}
+/* 构图画布：几何跟随 #img-single；镜头畸变 / 调平后的画面由脚本重绘，裁切框画在覆盖层上 */
+#geometry-canvas {
+    position: absolute;
+    transform-origin: center center;
+    z-index: 1;
+    pointer-events: none;
+    display: none;
+}
+#geometry-overlay {
     position: absolute;
     transform-origin: center center;
     z-index: 4;
@@ -296,14 +327,18 @@ body.content-edit #focus-borders {
 #viewport:has(#liquify-bar:not(.hidden)) #toast { top: var(--liq-bar-h, 132px); }
 #viewport:has(#retouch-bar:not(.hidden)) #toast { top: var(--retouch-bar-h, 108px); }
 #viewport:has(#grade-bar:not(.hidden)) #toast { top: var(--grade-bar-h, 108px); }
+#viewport:has(#geometry-bar:not(.hidden)) #toast { top: var(--geometry-bar-h, 108px); }
 /* AI 展开提示词输入框后操作条变高，提示信息继续下移，避免遮住第二行 */
 #viewport:has(#inpaint-ai-row:not(.hidden)) #toast { top: 108px; }
 /* 放大策略行再加高一行，提示信息继续下移 */
 #viewport:has(#inpaint-ai-strategy-row:not(.hidden)) #toast { top: 142px; }
 
 /* 标记绘图 / 添加水印 / 内容识别填充操作条：进入对应模式后显示（只显示其中一个）
-   配色跟随软件整体：半透明白底 + 细边框，压在图片上时靠阴影区分边界 */
-#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar {
+   配色跟随软件整体：接近纯白的底 + 细边框，压在图片上时靠阴影区分边界。
+   不再用毛玻璃（backdrop-filter）：它会让整条操作条进入独立合成层，Windows 上文字
+   会丢掉次像素抗锯齿、看起来发虚。底色用不透明浅灰白：只要底层还透出一点画面，
+   Chromium 也只能用灰度抗锯齿，13px 小字会显得发灰；不透明后文字才真正清晰。 */
+#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar, #geometry-bar {
     position: absolute;
     /* 与窗口上边缘、左边缘各留一点空隙，不贴边更透气 */
     top: 14px;
@@ -312,12 +347,10 @@ body.content-edit #focus-borders {
     max-width: calc(100% - 32px);
     padding: 5px 8px 5px 12px;
     box-sizing: border-box;
-    background: rgba(255, 255, 255, 0.5);
+    background: rgb(250, 250, 250);
     border: 1px solid rgba(255, 255, 255, 0.55);
     border-radius: 6px;
     box-shadow: 0 1px 5px rgba(0, 0, 0, 0.12);
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
     color: #333;
     font-size: 13px;
     line-height: 24px;
@@ -326,11 +359,11 @@ body.content-edit #focus-borders {
     /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
     touch-action: none;
 }
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint, #grade-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint, #grade-bar-hint, #geometry-bar-hint { margin-right: 4px; }
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status { cursor: move; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status, #geometry-bar-hint, #geometry-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
-#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging, #grade-bar.bar-dragging {
+#draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging, #grade-bar.bar-dragging, #geometry-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
 }
 
@@ -389,6 +422,9 @@ body.content-edit #focus-borders {
     margin: 0 4px 8px;
     background: rgba(0, 0, 0, 0.12);
 }
+/* 比对按钮：和保存 / 退出并列的独立动作，按下时用统一的高亮色 */
+.edit-rail-compare { color: #446b8a; }
+.edit-rail-compare.active { color: #fff; }
 /* 保存按钮用轻微琥珀色强调；退出保持中性 */
 .edit-rail-save {
     color: #b87400;
@@ -423,23 +459,23 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     width: max-content;
 }
 /* 操作条上的按钮：浅灰条上用白底 + 深灰描边，和条底色区分开 */
-#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn, #retouch-bar .btn, #grade-bar .btn {
+#draw-bar .btn, #wm-bar .btn, #inpaint-bar .btn, #liquify-bar .btn, #retouch-bar .btn, #grade-bar .btn, #geometry-bar .btn {
     padding: 4px 8px;
-    background: rgba(255, 255, 255, 0.62);
+    background: rgba(255, 255, 255, 0.9);
     border-color: rgba(0, 0, 0, 0.16);
     color: #333;
     vertical-align: middle;
 }
-#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover, #grade-bar .btn:hover { background: rgba(255, 255, 255, 0.78); }
+#draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover, #grade-bar .btn:hover, #geometry-bar .btn:hover { background: #fff; }
 /* 主按钮（应用 / 保存）在浅色条上仍用强调色 */
-#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary, #retouch-bar .btn.primary {
+#draw-bar .btn.primary, #wm-bar .btn.primary, #inpaint-bar .btn.primary, #liquify-bar .btn.primary, #retouch-bar .btn.primary, #grade-bar .btn.primary {
     background: #e8a200;
     border-color: #d29100;
     color: #fff;
 }
-#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover, #retouch-bar .btn.primary:hover { background: #d29100; }
+#draw-bar .btn.primary:hover, #wm-bar .btn.primary:hover, #inpaint-bar .btn.primary:hover, #liquify-bar .btn.primary:hover, #retouch-bar .btn.primary:hover, #grade-bar .btn.primary:hover { background: #d29100; }
 /* 图标按钮：按钮里只有图标（文字见 title），显著压缩操作条宽度；图标颜色跟随按钮文字色 */
-#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico, #retouch-bar .ico, #grade-bar .ico {
+#draw-bar .ico, #wm-bar .ico, #inpaint-bar .ico, #liquify-bar .ico, #retouch-bar .ico, #grade-bar .ico, #geometry-bar .ico {
     display: block;
     width: 16px;
     height: 16px;
@@ -450,13 +486,13 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     stroke-linejoin: round;
 }
 /* 回退按钮：没有可撤销的标注时置灰 */
-#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled, #retouch-bar .btn:disabled, #grade-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover, #retouch-bar .btn:disabled:hover, #grade-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
+#draw-bar .btn:disabled, #wm-bar .btn:disabled, #inpaint-bar .btn:disabled, #liquify-bar .btn:disabled, #retouch-bar .btn:disabled, #grade-bar .btn:disabled, #geometry-bar .btn:disabled { opacity: 0.45; cursor: default; }
+#draw-bar .btn:disabled:hover, #wm-bar .btn:disabled:hover, #inpaint-bar .btn:disabled:hover, #liquify-bar .btn:disabled:hover, #retouch-bar .btn:disabled:hover, #grade-bar .btn:disabled:hover, #geometry-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.9); }
 /* 设置按钮 / 绘制工具按钮：展开或选中时高亮 */
 #draw-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #draw-bar .btn.on:hover { background: #e8a200; }
-#retouch-bar .btn.on, #grade-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
-#retouch-bar .btn.on:hover, #grade-bar .btn.on:hover { background: #e8a200; }
+#retouch-bar .btn.on, #grade-bar .btn.on, #geometry-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
+#retouch-bar .btn.on:hover, #grade-bar .btn.on:hover, #geometry-bar .btn.on:hover { background: #e8a200; }
 /* 设置面板：挂在操作条下方，颜色 / 粗细 / 字号逐行排列（block，不用 flex） */
 #draw-set-panel {
     position: absolute;
@@ -633,6 +669,8 @@ body:has(#wm-bar:not(.hidden)) #toolbar,
 body:has(#inpaint-bar:not(.hidden)) #toolbar,
 body:has(#liquify-bar:not(.hidden)) #toolbar,
 body:has(#retouch-bar:not(.hidden)) #toolbar,
+body:has(#grade-bar:not(.hidden)) #toolbar,
+body:has(#geometry-bar:not(.hidden)) #toolbar,
 body:has(#icon-mask-layer:not(.hidden)) #toolbar { display: none !important; }
 
 /* 全屏时隐藏底部状态栏，视口占满整屏 */
@@ -724,6 +762,10 @@ body.fullscreen #viewport { bottom: 0; }
     background: #fff;
     border-radius: 6px;
     padding: 16px 20px;
+    /* 弹框默认宽度：以前只有 min-width 260，短内容的弹框会被挤得很窄；
+       统一给一个稍宽的默认值，窄窗口仍按 88vw 收（各弹框自己的 width 会覆盖） */
+    width: 520px;
+    max-width: 88vw;
     min-width: 260px;
     box-shadow: 0 6px 20px rgba(0,0,0,0.3);
 }
@@ -773,10 +815,16 @@ body.fullscreen #viewport { bottom: 0; }
     padding-top: 6px;
     border-top: 1px solid #eee;
 }
+/* 格式及大小转换：尺寸调整区（未勾选时整块置灰） */
+.ct-resize { margin-top: 10px; padding-top: 8px; border-top: 1px solid #eee; }
+.ct-resize.disabled { color: #bbb; }
+.ct-resize .icon-row { margin-bottom: 6px; }
 .modal-btns { text-align: right; }
 
-/* 转换中提示 */
+/* 转换中提示：只放转圈和一行字，不跟随弹框默认宽度 */
 #dlg-busy .busy-box {
+    width: 220px;
+    max-width: calc(100vw - 40px);
     text-align: center;
     min-width: 200px;
 }
@@ -812,14 +860,14 @@ body.fullscreen #viewport { bottom: 0; }
 }
 
 /* 帮助对话框 */
-.modal-box.wide { width: 560px; max-width: 88vw; }
+.modal-box.wide { width: 760px; max-width: 88vw; }
 /* 帮助窗口：占界面宽度 80%，内容较多时可在框内滚动 */
 #dlg-help .modal-box { width: 80vw; max-width: 80vw; max-height: 88vh; }
-/* 格式转换对话框：6 个格式选项 + 提示行，加宽避免换行拥挤 */
-#dlg-changetype .modal-box { width: 420px; max-width: 88vw; }
+/* 格式转换对话框：6 个格式选项 + 提示行，和默认弹框同宽 */
+#dlg-changetype .modal-box { width: 520px; max-width: 88vw; }
 
 /* 图标生成对话框 */
-#dlg-icon .modal-box { width: 420px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+#dlg-icon .modal-box { width: 560px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
 .icon-row { margin-bottom: 8px; line-height: 24px; font-size: 13px; }
 .icon-row > label:first-child:not(.icon-opt) { display: inline-block; width: 76px; }
 .icon-row.disabled > label:first-child, .icon-row.disabled .icon-hint { color: #bbb; }
@@ -1037,7 +1085,7 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 #inpaint-bar .btn:disabled { opacity: 0.45; cursor: default; }
-#inpaint-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.62); }
+#inpaint-bar .btn:disabled:hover { background: rgba(255, 255, 255, 0.9); }
 /* 「应用 / 处理中…」文字长度不同，固定最小宽度，处理时不撑宽操作条 */
 #inpaint-apply { min-width: 78px; }
 /* AI 填充是图标开关按钮：启用时高亮（与绘图操作条一致）；关闭时也可随时点「AI 设置」 */
@@ -1084,12 +1132,69 @@ body.fullscreen #viewport { bottom: 0; }
     padding: 0 6px;
     border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.92);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
 }
 #inpaint-ai-prompt:disabled { opacity: 0.6; }
+/* 参考图：紧跟在提示词输入框后面。选中后按钮本身换成缩略图，不再额外占一个缩略图位置 */
+.inpaint-ref-wrap {
+    position: relative;
+    display: inline-block;
+    margin-left: 6px;
+    vertical-align: middle;
+    line-height: 0;
+}
+.inpaint-ref-wrap #inpaint-ai-ref {
+    margin-left: 0;
+    padding: 4px 6px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+/* 有参考图时按钮改成和缩略图一样大（27px 外框 = 25px 图 + 1px 边框），
+   不再留下内边距，看起来就是按钮被缩略图替换掉了 */
+.inpaint-ref-wrap #inpaint-ai-ref.has-ref {
+    width: 27px;
+    height: 27px;
+    padding: 0;
+    line-height: 0;
+    overflow: hidden;
+    background: #fff;
+    border-color: #e8a200;
+}
+.inpaint-ref-wrap #inpaint-ai-ref.has-ref:hover { background: #fff; }
+.inpaint-ref-wrap #inpaint-ai-ref.has-ref .ico { display: none; }
+.inpaint-ref-thumb {
+    display: block;
+    width: 25px;
+    height: 25px;
+    border-radius: 1px;
+    background: #fff;
+    object-fit: cover;
+}
+/* 缩略图右上角的清除按钮：小圆点压住一角，不额外占操作条宽度 */
+.inpaint-ref-clear {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    border-radius: 50%;
+    background: #fff;
+    color: #555;
+    font-size: 11px;
+    line-height: 12px;
+    text-align: center;
+    cursor: pointer;
+}
+.inpaint-ref-clear:hover {
+    background: #ff3b30;
+    border-color: #e12d24;
+    color: #fff;
+}
 /* 操作条上的本地 AI 步数：常用值下拉，紧凑显示 */
 #inpaint-ai-step {
     width: 92px;
@@ -1097,7 +1202,7 @@ body.fullscreen #viewport { bottom: 0; }
     margin-left: 4px;
     border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
-    background: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.92);
     color: #333;
     font-size: 12px;
     vertical-align: middle;
@@ -1111,7 +1216,7 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-/* 第二行右侧：AI 设置（云端 / 本地）与启动本地 AI，用竖线与提示词区分。
+/* 第二行右侧：AI 设置（云端 / 本地）与日志（重启本地 AI 在日志弹框里），用竖线与提示词区分。
    里面的图标都保持 16px，按钮外框自然都是 34×26；不要单独缩小某个图标，否则按钮看起来大小不一 */
 .inpaint-ai-tools {
     display: inline-block;
@@ -1164,11 +1269,11 @@ body.fullscreen #viewport { bottom: 0; }
 }
 
 /* AI 填充设置对话框 */
-#dlg-ai .modal-box { width: 480px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+#dlg-ai .modal-box { width: 680px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
 
 /* 提示词历史：去重后的列表，点一条填入；窄窗口不撑破操作条（不用 flex） */
 #dlg-ai-history .modal-box {
-    width: 620px;
+    width: 930px;
     max-width: 92vw;
     max-height: 90vh;
     overflow-y: auto;
@@ -1194,40 +1299,63 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     font-weight: bold;
 }
-#ai-history-presets { max-height: 27vh; }
-.ai-preset-item { cursor: pointer; }
+/* 常用提示词只显示名称（完整内容放在 title 里悬停查看）：
+   标签横向排列、自动换行，整块只占一两行高度，不再把每条提示词都铺开 */
+#ai-history-presets {
+    max-height: 22vh;
+    padding: 7px 8px 1px;
+}
+.ai-preset-item {
+    display: inline-block;
+    margin: 0 6px 6px 0;
+    padding: 0;
+    border-bottom: 0;
+    overflow: visible;
+    vertical-align: middle;
+}
+.ai-preset-item:hover { background: transparent; }
 .ai-preset-label {
     display: inline-block;
-    margin-right: 8px;
-    padding: 0 6px;
-    border-radius: 3px;
-    background: #f3e3c3;
+    padding: 2px 10px;
+    border: 1px solid #e3cda3;
+    border-radius: 11px;
+    background: #fdf3e1;
     color: #7a4d00;
     font-size: 12px;
-    line-height: 20px;
+    line-height: 18px;
+    cursor: pointer;
 }
-.ai-preset-text {
-    color: #333;
-    font-size: 13px;
-    line-height: 1.55;
-    word-break: break-word;
+.ai-preset-item:hover .ai-preset-label {
+    background: #ffe9c2;
+    border-color: #e8a200;
+}
+.ai-preset-item:focus { outline: none; }
+.ai-preset-item:focus-visible .ai-preset-label {
+    outline: 2px solid #e8a200;
+    outline-offset: 1px;
 }
 .ai-history-list {
     max-height: 56vh;
     overflow-y: auto;
-    border: 1px solid #ccc;
+    border: 1px solid #dcdcdc;
     border-radius: 4px;
-    background: #fafafa;
+    background: #fff;
 }
 .ai-history-item {
     padding: 7px 9px;
-    border-bottom: 1px solid #e6e6e6;
+    border-bottom: 1px solid #eee;
     cursor: pointer;
     overflow: hidden;
 }
 .ai-history-item:last-child { border-bottom: 0; }
-.ai-history-item:hover { background: #fff4e0; }
-.ai-history-item.cur { background: #fdf1d9; }
+/* 悬停用很浅的冷灰，和内容区区分但不抢文字 */
+.ai-history-item:hover { background: #f5f7fa; }
+/* 当前模型用过的提示词不再整行铺米黄色：只在左侧加一条细橙线，背景保持白色 */
+.ai-history-item.cur {
+    background: #fff;
+    box-shadow: inset 3px 0 0 #e8a200;
+}
+.ai-history-item.cur:hover { background: #f5f7fa; }
 /* 删除按钮靠右浮动，文字区域留出位置；行本身点击填入 */
 .ai-history-del {
     float: right;
@@ -1367,7 +1495,7 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
 }
 /* 提示词翻译确认：原文 / 译文两栏对照，窄窗口自动改成上下排列（不用 flex） */
-#dlg-ai-translate .modal-box { width: 720px; max-width: 92vw; max-height: 90vh; overflow-y: auto; }
+#dlg-ai-translate .modal-box { width: 860px; max-width: 92vw; max-height: 90vh; overflow-y: auto; }
 .ai-translate-cols { display: block; white-space: normal; }
 .ai-translate-col {
     display: inline-block;
@@ -1623,11 +1751,12 @@ body.fullscreen #viewport { bottom: 0; }
    带上操作条前缀，压过上面通用的 .btn.on 橙色高亮 */
 #inpaint-bar #inpaint-ai-local.on { background: #2f8f5b; border-color: #26784c; color: #fff; }
 #inpaint-bar #inpaint-ai-local.on:hover { background: #2f8f5b; }
-/* 重启按钮只表示服务运行状态：运行时用浅绿底 + 绿字，避免整块高饱和绿色太抢眼；
-   未运行时是普通按钮，点它等同启动 */
-#inpaint-bar #inpaint-ai-local-start.running { background: #eaf5ef; border-color: #a6cfb8; color: #2c7a52; }
-#inpaint-bar #inpaint-ai-local-start.running:hover { background: #e0f0e7; }
-#inpaint-bar #inpaint-ai-local-start:disabled { opacity: 0.45; cursor: default; }
+/* 重启按钮已经移到「本地 AI 日志」弹框底部（弹框里不受操作条作用域限制）；
+    运行时用浅绿底 + 绿字表示服务在跑，未运行时是普通按钮，点它等同启动 */
+#inpaint-ai-local-start { min-width: 104px; }
+#inpaint-ai-local-start.running { background: #eaf5ef; border-color: #a6cfb8; color: #2c7a52; }
+#inpaint-ai-local-start.running:hover { background: #e0f0e7; }
+#inpaint-ai-local-start:disabled { opacity: 0.45; cursor: default; }
 #dlg-ai .ai-row-check {
     color: #666;
     font-size: 12px;
@@ -1654,16 +1783,16 @@ body.fullscreen #viewport { bottom: 0; }
 
 /* AI 填充帮助：步骤 / 收费 / 注意事项；不用 flex，列表自然排版 */
 #dlg-ai-help { z-index: 90; }
-#dlg-ai-help .modal-box { width: 580px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+#dlg-ai-help .modal-box { width: 760px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
 #dlg-ai-local-help { z-index: 92; }
-#dlg-ai-local-help .modal-box { width: 580px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
+#dlg-ai-local-help .modal-box { width: 760px; max-width: 88vw; max-height: 88vh; overflow-y: auto; }
 /* 本地 AI 日志：叠在设置之上，正文用等宽字体、深色终端配色；ANSI 颜色由脚本转成 span */
 #dlg-ai-local-log { z-index: 94; }
 #dlg-ai-local-log .modal-box { width: 960px; max-width: 94vw; }
 
 /* 本地模型缺失：逐条列出文件名、相对路径和下载地址；不用 flex，按块自然堆叠 */
 #dlg-ai-missing { z-index: 96; }
-#dlg-ai-missing .modal-box { width: 640px; max-width: 92vw; max-height: 88vh; overflow-y: auto; }
+#dlg-ai-missing .modal-box { width: 820px; max-width: 92vw; max-height: 88vh; overflow-y: auto; }
 .ai-missing-list { margin: 6px 0 4px; }
 .ai-missing-item {
     margin: 0 0 10px;
@@ -2126,8 +2255,7 @@ body.fullscreen #viewport { bottom: 0; }
     transform: translateX(-50%);
     width: max-content;
     padding-right: 6px;
-}
-#retouch-bar-hint { margin-right: 8px; }
+}#retouch-bar-hint { margin-right: 8px; }
 .retouch-presets {
     display: inline-block;
     margin-right: 4px;
@@ -2248,8 +2376,48 @@ body.fullscreen #viewport { bottom: 0; }
     padding-right: 6px;
 }
 #grade-bar-hint { margin-right: 8px; }
-/* 调色模式下拉：四个选项，比一排按钮省宽度 */
-#grade-mode { width: 96px; }
+/* 通透模式：四个单选按钮，同一时间只有一个高亮 */
+#grade-mode-group { margin-right: 10px; }
+#grade-mode-group > span:first-child { margin-right: 4px; }
+#grade-mode-group .grade-mode-btn {
+    margin: 0 2px 0 0;
+    padding: 2px 8px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+/* 特殊模式类型（天空 / 皮肤 / 水面的子类型）：只在对应模式下出现，和模式一样单选。
+   按钮由 grade.js 按当前方案动态生成，避免在 HTML 里堆三套。 */
+#grade-special-group { margin-right: 10px; }
+#grade-special-group > span:first-child { margin-right: 4px; color: #777; }
+#grade-special-group .grade-special-btn {
+    margin: 0 2px 0 0;
+    padding: 2px 6px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#grade-special-group #grade-special-region {
+    margin-left: 4px;
+    padding: 2px 6px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+#grade-region-row > #grade-region-hint {
+    display: inline-block;
+    max-width: 260px;
+    overflow: hidden;
+    color: #5a6b3a;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#grade-region-row .retouch-field { margin-right: 4px; }
+#grade-region-row .retouch-field input[type="range"] { width: 64px; }
+/* 第三行：黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温（八个滑块，轨道略窄一点，
+   操作条总宽度仍和以前接近，窄窗口下不会把窗口撑开太多） */
+#grade-param-row .retouch-field { margin-right: 8px; }
+#grade-param-row .retouch-field input[type="range"] { width: 72px; }
 /* 笔刷大小可以到 1200，数值框比通用的 28px 稍宽 */
 #grade-mask-size-val { width: 38px; }
 #grade-mask-strength-val { width: 32px; }
@@ -2289,10 +2457,10 @@ body.fullscreen #viewport { bottom: 0; }
     color: #444;
     font-weight: 600;
 }
-/* 去偏色的估计结果：和磨皮的识别状态同一套外观 */
+/* 去偏色的估计结果：和磨皮的识别状态同一套外观；通道数值已经挪到行尾的滑块上 */
 #grade-cast-state {
     display: inline-block;
-    width: 190px;
+    width: 280px;
     margin-right: 6px;
     overflow: hidden;
     box-sizing: border-box;
@@ -2302,6 +2470,41 @@ body.fullscreen #viewport { bottom: 0; }
     text-overflow: ellipsis;
     vertical-align: middle;
     white-space: nowrap;
+}
+/* 手动去色：六个色相并排，滑块比通用款窄一点，一行放得下 */
+#grade-cast-remove-hint {
+    display: inline-block;
+    margin-right: 8px;
+    color: #444;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 24px;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+/* 去偏色行尾：R / G / B 三个通道的最终调整量，可以直接拖动微调 */
+#grade-cast-row .grade-ch { margin-right: 4px; }
+#grade-cast-row .grade-ch input[type="range"] { width: 56px; }
+#grade-cast-row .grade-ch .retouch-val { width: 44px; }
+#grade-cast-remove-row .retouch-field { margin-right: 4px; }
+#grade-cast-remove-row .retouch-field input[type="range"] { width: 62px; }
+#grade-cast-remove-row .grade-rm {
+    display: inline-block;
+    min-width: 16px;
+    font-weight: 600;
+    text-align: center;
+}
+#grade-cast-remove-row .grade-rm-r { color: #c0392b; }
+#grade-cast-remove-row .grade-rm-g { color: #1e8449; }
+#grade-cast-remove-row .grade-rm-b { color: #1f5fbf; }
+#grade-cast-remove-row .grade-rm-c { color: #0e8a8a; }
+#grade-cast-remove-row .grade-rm-m { color: #a03aa0; }
+#grade-cast-remove-row .grade-rm-y { color: #a07a00; }
+#grade-cast-remove-row .btn {
+    padding: 2px 10px;
+    background: rgba(255, 255, 255, 0.9);
+    border-color: rgba(0, 0, 0, 0.24);
+    font-size: 12px;
 }
 #grade-tone-size-val { width: 38px; }
 /* 打光行的撤销 / 清除是按钮，和滑块拉开一点距离，避免看起来像行尾文字 */
@@ -2331,3 +2534,28 @@ body.fullscreen #viewport { bottom: 0; }
 #grade-light-shape { width: 82px; }
 #grade-light-edge-val { width: 32px; }
 #grade-light-angle-val { width: 38px; }
+
+/* ===== 构图操作条（镜头畸变 / 水平调平 / 裁切） ===== */
+#geometry-bar {
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    padding-right: 6px;
+}
+#geometry-bar-hint { margin-right: 8px; }
+/* 状态文字随时显示裁切尺寸 / 角度，太长时省略，避免把操作条撑成两行 */
+#geometry-status {
+    display: inline-block;
+    max-width: 330px;
+    margin-right: 6px;
+    overflow: hidden;
+    color: #666;
+    font-size: 12px;
+    line-height: 24px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+#geometry-angle-val { width: 48px; }
+#geometry-distort-val { width: 40px; }
+#geometry-aspect { width: 74px; }

@@ -6,8 +6,9 @@
 //
 // 调用流程（Qwen 系列，同步返回）：
 //   1. POST {endpoint}/services/aigc/multimodal-generation/generation
-//      input.messages[0].content = [ {image: 原图 ROI}, {text: 提示词} ]
+//      input.messages[0].content = [ {image: 原图 ROI}, {image: 参考图（可选）}, {text: 提示词} ]
 //      parameters.size = "宽*高"（512*512 ~ 2048*2048）
+//      多图按顺序编号：图1 = ROI，图2 = 参考图；千问 2.1 系列支持 1~10 张。
 //   2. 响应 output.choices[0].message.content[].image 是临时 URL
 //   3. 主进程下载结果图片，把二进制交给渲染进程贴回 ROI
 //
@@ -338,17 +339,24 @@ async function Run(msg, onProgress) {
 
     const image = toBuffer(msg && msg.image)
     const mask = toBuffer(msg && msg.mask)
+    // 参考图（可选）：和 ROI 一起按顺序交给千问，提示词里用「图2」指代。
+    // 万相系走异步遮罩接口，没有多图输入，带参考图时直接提示换模型。
+    const ref = toBuffer(msg && msg.ref)
     const width = Number(msg && msg.width) | 0
     const height = Number(msg && msg.height) | 0
     if (!image || !mask) return { ok: false, err: 'AI 填充参数不完整' }
     const qwen = isQwenModel(config.model)
+    if (ref && !qwen) {
+        return { ok: false, err: '当前云端模型（万相）不支持参考图，请在「AI 设置」里切换到 qwen-image 模型' }
+    }
     if (width < 512 || height < 512 || width > 4096 || height > 4096) {
         return { ok: false, err: 'AI 填充区域尺寸需在 512~4096 像素之间' }
     }
     if (qwen && (width > QWEN_MAX_SIDE || height > QWEN_MAX_SIDE)) {
         return { ok: false, err: '千问模型单边最多 2048 像素，请缩小涂抹范围后重试' }
     }
-    if (image.length > MAX_IMAGE_BYTES || mask.length > MAX_IMAGE_BYTES) {
+    if (image.length > MAX_IMAGE_BYTES || mask.length > MAX_IMAGE_BYTES ||
+        (ref && ref.length > MAX_IMAGE_BYTES)) {
         return { ok: false, err: '上传图块超过 10MB，请缩小涂抹范围后重试' }
     }
     const prompt = String((msg && msg.prompt) || raw.prompt || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN)
@@ -362,7 +370,7 @@ async function Run(msg, onProgress) {
         emit({ stage: 'uploading' })
         let img
         if (qwen) {
-            img = await runQwenEdit(config, { image, width, height, prompt }, emit)
+            img = await runQwenEdit(config, { image, ref, width, height, prompt }, emit)
         } else {
             img = await runWanMask(config, { image, mask, width, height, prompt }, started, emit)
         }
@@ -442,15 +450,22 @@ async function runQwenEdit(config, args, emit) {
     // 模型会重画整块区域，贴回时再按遮罩裁剪，所以提示词要按整块区域应该变成什么样来写。
     const prompt = String(args.prompt || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN)
 
+    // 多图输入按数组顺序编号：图1 = 要编辑的 ROI，图2 = 用户选的参考图。
+    // 千问 2.1 系列支持 1~10 张，输出尺寸仍由下面的 size 参数锁定，不会跟着参考图比例走。
+    const requestContent = [
+        { image: 'data:' + mimeOf(args.image) + ';base64,' + args.image.toString('base64') },
+    ]
+    if (args.ref) {
+        requestContent.push({ image: 'data:' + mimeOf(args.ref) + ';base64,' + args.ref.toString('base64') })
+    }
+    requestContent.push({ text: prompt })
+
     const body = {
         model: config.model,
         input: {
             messages: [{
                 role: 'user',
-                content: [
-                    { image: 'data:' + mimeOf(args.image) + ';base64,' + args.image.toString('base64') },
-                    { text: prompt },
-                ],
+                content: requestContent,
             }],
         },
         parameters: {

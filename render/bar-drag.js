@@ -32,7 +32,13 @@
 
     // 水平居中时的 left：与 CSS 的 left:50% + translateX(-50%) 等价
     function centeredLeft(bar, host) {
-        return (host.clientWidth - bar.getBoundingClientRect().width) / 2
+        return (host.clientWidth - bar.offsetWidth) / 2
+    }
+
+    // 取整到整像素：操作条宽度为奇数时，居中会落在 x.5 上；整个合成层被重采样后
+    // 文字和图标边缘会发虚（和 AI 返回图弹窗半像素的问题一样）。
+    function px(n) {
+        return Math.round(n) + 'px'
     }
 
     // 按 __barPos 落到实际样式（不夹取，夹取交给 clamp）
@@ -41,8 +47,8 @@
         if (!pos) return
         const host = hostOf(bar)
         if (!host) return
-        bar.style.left = (centeredLeft(bar, host) + pos.dx) + 'px'
-        bar.style.top = pos.top + 'px'
+        bar.style.left = px(centeredLeft(bar, host) + pos.dx)
+        bar.style.top = px(pos.top)
         bar.style.transform = 'none'
     }
 
@@ -69,22 +75,30 @@
             b.style.left = ''
             b.style.top = ''
             b.style.transform = ''
+            // 清掉内联样式后会回到 CSS 的 50% + translateX(-50%)，再立刻取整一次
+            clamp(b)
         })
     }
 
     // 把操作条收进视口：拖动时、窗口缩放时、操作条自身变大 / 重新显示时调用
     // 只改样式，不改 __barPos，避免窗口临时变窄后偏移量被永久吃掉
     function clamp(bar) {
-        const pos = bar && bar.__barPos
-        if (!pos || bar.classList.contains('hidden')) return
+        if (!bar || bar.classList.contains('hidden')) return
         const host = hostOf(bar)
         if (!host) return
+        const pos = bar.__barPos
+        // 没有拖动过：默认位置也由这里落到整数像素，不依赖 CSS 的 50% + translateX(-50%)
+        if (!pos) {
+            bar.style.left = px(centeredLeft(bar, host))
+            bar.style.transform = 'none'
+            return
+        }
         const maxLeft = Math.max(0, host.clientWidth - bar.offsetWidth)
         const maxTop = Math.max(0, host.clientHeight - bar.offsetHeight)
         const left = Math.min(Math.max(0, centeredLeft(bar, host) + pos.dx), maxLeft)
         const top = Math.min(Math.max(0, pos.top), maxTop)
-        bar.style.left = left + 'px'
-        bar.style.top = top + 'px'
+        bar.style.left = px(left)
+        bar.style.top = px(top)
         bar.style.transform = 'none'
     }
 
@@ -109,6 +123,8 @@
             const ro = new root.ResizeObserver(() => clamp(bar))
             ro.observe(bar)
         }
+        // 已经显示的操作条先按整像素落位
+        clamp(bar)
 
         bar.addEventListener('pointerdown', (e) => {
             if (e.button !== 0 || bar.classList.contains('hidden')) return

@@ -64,6 +64,8 @@
     const focusBorders = document.getElementById('focus-borders')
     const toolbar = document.getElementById('toolbar')
     const toastEl = document.getElementById('toast')
+    // 相框 / 原图模式比对 edited.src 原图用的覆盖层（与内容编辑里是同一个画布）
+    const compareCanvas = document.getElementById('edit-compare-canvas')
 
     const margin = 5 // 相框模式预留边距
 
@@ -96,6 +98,8 @@
     }
     function info(msg) {
         toastEl.textContent = msg
+        // 顶部提示超宽时会省略，对完整内容挂 title，悬停即可看全文
+        toastEl.title = msg || ''
         toastEl.classList.remove('hidden')
         clearTimeout(toastTimer)
         toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 1500)
@@ -246,6 +250,8 @@
         Inpaint.sync()
         // 内容编辑底图（已压平的标注 / 填充）同样跟随图片几何
         ContentEdit.sync()
+        // 单图浏览时的 edited.src 比对层同样跟随缩放 / 旋转 / 平移
+        layoutBrowseCompare()
     }
 
     function showFocusBorder(cx, cy, w, h, angle) {
@@ -697,6 +703,7 @@
     // ============ 主渲染入口 ============
     function render() {
         if (!currentFile()) {
+            stopBrowseCompare()
             if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') showPlaceholder()
             else { imgSingle.style.display = 'block'; drawSingle() }
             syncGif()
@@ -704,6 +711,10 @@
             syncChooseRestoreBtn()
             syncPanCursor()
             return
+        }
+        // 离开单图模式 / 进入内容编辑时结束浏览比对，避免覆盖层留在画面上
+        if ((State.mode !== 'NOT_OVERFLOW' && State.mode !== 'NORMAL') || ContentEdit.isActive()) {
+            stopBrowseCompare()
         }
         imgSingle.style.display = State.mode === 'NOT_OVERFLOW' || State.mode === 'NORMAL' ? 'block' : 'none'
         switch (State.mode) {
@@ -720,6 +731,8 @@
         }
         syncGif()
         updateStatus()
+        // updateStatus 会清空临时提示；比对中把提示补回来
+        if (cmpBrowsing) setSt('st-info', BROWSE_COMPARE_HINT)
         updateTitle()
         syncChooseRestoreBtn()
         syncPanCursor()
@@ -1212,6 +1225,8 @@
         invoke: API.Invoke,
         // 内容编辑里填充以「已压平的底图」为基线，而不是磁盘上的原图
         loadFull: loadFullForEdit,
+        // 按住空格对比处理前时，判断 fullImage 是否就是宿主底图本身（是的话要先复制再回填）
+        getBaseCanvas: () => (ContentEdit && ContentEdit.getBaseCanvas ? ContentEdit.getBaseCanvas() : null),
         currentFile,
         normFromClient: imgNormFromClient,
         angle: () => fmtAngle(State.curAngle),
@@ -1286,6 +1301,30 @@
         zoomAt: (factor, px, py) => zoomAt(factor, px, py),
     })
 
+    // ============ 构图 ============
+    // 镜头畸变 / 水平调平 / 裁切画面：以内容编辑底图为源图，预览按屏幕尺寸重绘，
+    // 切换子模式时把畸变和调平压进底图，裁切框留到统一保存时再裁。
+    // 具体实现见 render/geometry.js，几何反查与重采样见 render/geometry-warp.js。
+    Geometry.init({
+        info,
+        render,
+        invoke: API.Invoke,
+        // 当前文件：预览按输出格式决定空边显示（JPEG 变黑、PNG / WebP 透明）
+        currentFile,
+        normFromClient: imgNormFromClient,
+        normFromClientFree: imgNormFromClientFree,
+        editKey: (e) => ContentEdit.editKey(e),
+        widenWindow: (width) => API.Invoke({ type: 'widen-window', width }),
+        panBy: (dx, dy) => {
+            panX += dx
+            panY += dy
+            applyPan()
+        },
+        zoomAt: (factor, px, py) => zoomAt(factor, px, py),
+        // 当前浏览朝向（0~3 个 90°）：裁切比例 / 状态尺寸要按屏幕方向换算
+        angle: () => fmtAngle(State.curAngle),
+    })
+
     // ============ 内容编辑 ============
     // 把标注 / 水印 / 填充 / 液化整合为一个模式：左侧图标切换子模式，切换时把当前子模式
     // 已产生的效果压平到底图，统一保存 / 退出放在顶部操作条（见 render/edit.js）。
@@ -1298,9 +1337,22 @@
         loadBase: () => loadFullImage(currentFile()),
         // 把标注按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
         paintDrawToBase: (ctx, bw, bh) => paintDrawToCanvas(ctx, bw, bh),
+        // 比对 edited.src 原图：返回可直接加载的 URL（RAW 走 raw.cache 的显示缓存）
+        compareSource: async () => {
+            const p = await findEditCompareSource()
+            if (!p) return null
+            let shown = p
+            try {
+                const d = await API.Invoke({ type: 'display-path', path: p })
+                if (d) shown = d
+            } catch (e) { /* 普通图片直接用原路径 */ }
+            return { url: fileUrl(shown), name: fileBase(p) }
+        },
         save: saveContentEdit,
         // 保存已覆盖原图：退出内容编辑时重新读盘，显示磁盘上的新内容
         onExit: reloadAfterContentEdit,
+        // 进入内容编辑后由编辑模块自己接管比对，先收起浏览模式的比对层
+        onStart: () => stopBrowseCompare(),
     })
 
     // ============ 保存画面 ============
@@ -1380,6 +1432,170 @@
             backupDir: inBackup ? '' : sp.dir + sp.sep + backupName,
         }
     }
+    // 比对用：找当前图片对应的 edited.src 原图备份。
+    //   - 一般情况：同目录 edited.src/<同名文件>，旧版备份目录 edited 也兼容
+    //   - 保存时改过扩展名（RAW -> JPG 等）：备份里保留的是原文件名，按同 basename 查找
+    //   - 当前文件本身就在备份目录里：没有更早的原图可比对
+    async function findEditCompareSource() {
+        const f = currentFile()
+        if (!f) return ''
+        const sp = splitPathParts(f)
+        if (!sp.dir) return ''
+        const dirName = splitPathParts(sp.dir).name.toLowerCase()
+        if (dirName === EDIT_BACKUP_DIR || dirName === EDIT_BACKUP_DIR_LEGACY) return ''
+        const dirs = [EDIT_BACKUP_DIR, EDIT_BACKUP_DIR_LEGACY]
+        for (const d of dirs) {
+            const p = sp.dir + sp.sep + d + sp.sep + sp.name
+            if (await API.Invoke({ type: 'exist', path: p })) return p
+        }
+        const base = baseNameNoExt(f).toLowerCase()
+        for (const d of dirs) {
+            const probe = sp.dir + sp.sep + d + sp.sep + '.compare-probe'
+            const res = await API.Invoke({ type: 'scan-folder', path: probe })
+            const files = (res && res.files) || []
+            for (const p of files) {
+                if (baseNameNoExt(p).toLowerCase() === base) return p
+            }
+        }
+        return ''
+    }
+
+    // ===== 相框 / 原图模式：按住单键 O 查看 edited.src 里的编辑前原图 =====
+    // 和内容编辑里的比对共用 #edit-compare-canvas 覆盖层：只做一层显示，
+    // 几何直接复制 #img-single（含缩放 / 旋转 / 平移），松开 O 立即回到当前画面。
+    let cmpBrowsing = false
+    let cmpWant = false       // 当前是否希望显示比对（按住 O 为 true，松开 / 失焦为 false）
+    let cmpImg = null
+    let cmpKey = ''
+    let cmpBusy = false
+    const BROWSE_COMPARE_HINT = '正在查看 edited.src 编辑前原图（松开 O 返回）'
+
+    function loadCompareImage(url) {
+        return new Promise((resolve, reject) => {
+            const im = new Image()
+            im.onload = () => resolve(im)
+            im.onerror = () => reject(new Error('原图读取失败'))
+            im.src = url
+        })
+    }
+
+    // 按当前显示分辨率画原图；比例不一致（保存时裁切过等）时留边，不拉伸
+    function drawBrowseCompare() {
+        if (!cmpBrowsing || !cmpImg || !compareCanvas) return false
+        const w = natW, h = natH
+        const iw = cmpImg.naturalWidth || 0
+        const ih = cmpImg.naturalHeight || 0
+        if (!(w > 0) || !(h > 0) || !iw || !ih) return false
+        if (compareCanvas.width !== w || compareCanvas.height !== h) {
+            compareCanvas.width = w
+            compareCanvas.height = h
+        }
+        const ctx = compareCanvas.getContext('2d')
+        ctx.clearRect(0, 0, w, h)
+        const s = Math.min(w / iw, h / ih)
+        const dw = iw * s
+        const dh = ih * s
+        ctx.imageSmoothingEnabled = true
+        try {
+            ctx.drawImage(cmpImg, (w - dw) / 2, (h - dh) / 2, dw, dh)
+        } catch (e) {
+            return false
+        }
+        return true
+    }
+
+    // 显示 / 隐藏时都走这里：位置尺寸复制 #img-single，关掉时直接隐藏
+    function layoutBrowseCompare() {
+        if (!compareCanvas) return
+        // 内容编辑会自己控制这个画布（比对 edited.src 原图），这里不能抢
+        if (ContentEdit.isActive()) return
+        // 换图后旧的比对层已经不对应当前文件，直接结束，避免盖着上一张原图
+        if (cmpBrowsing && cmpKey !== currentFile()) { stopBrowseCompare(); return }
+        if (!cmpBrowsing) { compareCanvas.style.display = 'none'; return }
+        ;['left', 'top', 'width', 'height', 'transform'].forEach((k) => {
+            compareCanvas.style[k] = imgSingle.style[k]
+        })
+        if (!drawBrowseCompare()) { compareCanvas.style.display = 'none'; return }
+        compareCanvas.style.display = 'block'
+    }
+
+    function stopBrowseCompare(clearInfo) {
+        const was = cmpBrowsing
+        cmpBrowsing = false
+        cmpWant = false
+        // 只有自己正显示时才隐藏，避免误关内容编辑里的比对层
+        if (was && compareCanvas) compareCanvas.style.display = 'none'
+        // 状态栏里的比对提示只在自己开启时清，避免误清别人的临时提示
+        if (was && clearInfo !== false) setSt('st-info', '')
+    }
+
+    async function toggleBrowseCompare(force) {
+        const want = force === undefined ? !cmpBrowsing : !!force
+        cmpWant = want
+        if (want === cmpBrowsing) return true
+        if (!want) { stopBrowseCompare(); return true }
+        if (!currentFile() || !natW || !natH) { cmpWant = false; return false }
+        if (cmpBusy) return false
+        const key = currentFile()
+        // 同一张图缓存在内存里，重复开关不重复读盘
+        if (!cmpImg || cmpKey !== key) {
+            cmpBusy = true
+            try {
+                const p = await findEditCompareSource()
+                if (!p) {
+                    info('还没有 edited.src 原图备份：先保存一次内容编辑，才会保留编辑前的原图')
+                    cmpWant = false
+                    return false
+                }
+                // RAW 不能直接给浏览器：走 raw.cache 的显示缓存
+                let shown = p
+                try {
+                    const d = await API.Invoke({ type: 'display-path', path: p })
+                    if (d) shown = d
+                } catch (e) { /* 普通图片直接用原路径 */ }
+                cmpImg = await loadCompareImage(fileUrl(shown))
+                cmpKey = key
+            } catch (e) {
+                cmpImg = null
+                cmpKey = ''
+                cmpWant = false
+                info('比对原图加载失败：' + ((e && e.message) || '文件读取出错'))
+                return false
+            } finally {
+                cmpBusy = false
+            }
+        }
+        // 异步加载期间可能已经翻页 / 切换模式 / 松开 O
+        if (currentFile() !== key || (State.mode !== 'NOT_OVERFLOW' && State.mode !== 'NORMAL') || !cmpWant) {
+            cmpWant = false
+            return false
+        }
+        cmpBrowsing = true
+        if (!drawBrowseCompare()) {
+            cmpBrowsing = false
+            cmpWant = false
+            if (compareCanvas) compareCanvas.style.display = 'none'
+            info('比对原图尺寸异常，暂时无法显示')
+            return false
+        }
+        layoutBrowseCompare()
+        setSt('st-info', BROWSE_COMPARE_HINT)
+        return true
+    }
+
+    // 单键 O（Original）：无修饰键、不在输入框 / 下拉框 / 弹框里时按住查看比对
+    function isBrowseCompareKey(e) {
+        if (!e || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false
+        if (e.isComposing || e.keyCode === 229) return false
+        return e.code === 'KeyO' || e.key === 'o' || e.key === 'O'
+    }
+
+    // 松开 O 只看按键本身：按住 O 后再碰 Shift 之类的修饰键也应立即恢复画面
+    function isCompareKeyCode(e) {
+        if (!e || e.isComposing || e.keyCode === 229) return false
+        return e.code === 'KeyO' || e.key === 'o' || e.key === 'O'
+    }
+
     // 旋转保存的目标计划：直接写回原图，不做子目录备份。
     //   - 扩展名不变：原地覆盖（旋转只是重排像素，沿用原图压缩参数，损失可忽略）
     //   - 扩展名改变（RAW / BMP / GIF / WebP 等）：原文件留在原处，结果写成同目录同名的新扩展名，
@@ -1496,9 +1712,11 @@
             if (seg[1] !== 0xE1 && seg[1] !== 0xE2) continue
             if (!JpegEncode.keepAppSegment(seg)) continue
             if (seg[1] === 0xE1) {
-                segs.push(JpegEncode.forceOrientationNormal
-                    ? JpegEncode.forceOrientationNormal(seg)
-                    : seg)
+                // 像素已经是 sRGB，EXIF 的朝向 / ColorSpace 一起改成常规值
+                let s = seg
+                if (JpegEncode.forceOrientationNormal) s = JpegEncode.forceOrientationNormal(s)
+                if (JpegEncode.forceColorSpaceSrgb) s = JpegEncode.forceColorSpaceSrgb(s)
+                segs.push(s)
             } else {
                 segs.push(seg)
             }
@@ -1562,8 +1780,22 @@
             info('正在应用调色，请稍候再保存')
             return
         }
+        if (Geometry.isActive() && Geometry.isBusy && Geometry.isBusy()) {
+            info('正在应用构图，请稍候再保存')
+            return
+        }
         contentSaveBusy = true
         try {
+            // 调色和「应用」按钮走同一套流程：保存前先把当前效果压进底稿并归零。
+            // 这样保存后的画面和底稿一致，切换模式时不会再问「丢弃 / 应用」，
+            // 也不会出现「文件里已经有效果、界面里还挂着一层」的重复状态。
+            if (Grade.isActive() && Grade.hasEffect && Grade.hasEffect()) {
+                const ok = await Grade.applyToBase()
+                if (!ok) {
+                    info('调色结果应用失败，请稍后重试')
+                    return
+                }
+            }
             const c = await composeContentEdit()
             if (!c) { info('内容编辑底图尚未准备好'); return }
             const ext = contentOutputExt(f)
@@ -1589,12 +1821,25 @@
             if (Inpaint.isActive() && Inpaint.markSaved) Inpaint.markSaved()
             if (Retouch.isActive() && Retouch.markSaved) Retouch.markSaved()
             if (Grade.isActive() && Grade.markSaved) Grade.markSaved()
+            if (Geometry.markSaved) Geometry.markSaved()
             // 扩展名变化时（RAW -> JPG 等）当前浏览项跟着换成新文件
             if (normalizePath(plan.outPath) !== normalizePath(f)) adoptSavedFile(f, plan.outPath)
-            // 当前画面还在显示编辑中的合成结果，退出内容编辑时再重新读盘
+            // 当前画面还在显示编辑中的合成结果：构图改了尺寸 / 裁切时，由内容编辑
+            // 退出并按新文件重新读盘后再回到原来的子模式（见 render/edit.js 的 save）
             lastEditSavedPath = plan.outPath
             bumpFileVersion(plan.outPath)
             info('内容编辑结果已保存：' + fileBase(plan.outPath) + backupSavedNote(plan, r))
+            // 构图保存后画面尺寸 / 裁切可能已经变了，预览仍停在保存前的整图上；
+            // 让内容编辑退出并按新文件重新读盘，避免看起来「保存了但没加载」。
+            const geometryReload = ContentEdit.isActive() && (
+                (Geometry.hasPendingCrop && Geometry.hasPendingCrop()) ||
+                (ContentEdit.currentSub() === 'geometry' && Geometry.hasEffect && Geometry.hasEffect())
+            )
+            if (!ContentEdit.isActive()) {
+                // 保存还没落盘时用户已经退出 / 切图：落盘后补一次重新读盘
+                await reloadAfterContentEdit()
+            }
+            return { reload: !!geometryReload }
         } catch (e) {
             info('保存失败：' + ((e && e.message) || '编码或写入出错'))
         } finally {
@@ -1744,15 +1989,28 @@
             const ok = await Grade.paintResults(wctx)
             if (!ok) { info('调色结果应用失败，请稍后重试'); return null }
         }
+        // 构图先把镜头畸变 / 水平调平应用到合成结果上；裁切在最后统一处理
+        if (sub === 'geometry' && Geometry.isActive()) {
+            const ok = await Geometry.paintResults(wctx)
+            if (!ok) { info('构图结果应用失败，请稍后重试'); return null }
+        }
         // 填充预览在水印下面
         if (sub === 'inpaint' && Inpaint.isActive()) Inpaint.paintResults(wctx)
         // 水印始终实时叠加
         if (Watermark.isActive()) Watermark.paintOn(wctx)
         // 当前子模式还没压平的标注在水印上面
         if (sub === 'draw' && Draw.isActive()) paintDrawToCanvas(wctx, bw, bh)
+        // 构图裁切：只裁最终输出，底图仍是原尺寸，保存后退出编辑再按新尺寸读盘
+        let composed = work
+        if (Geometry.hasPendingCrop && Geometry.hasPendingCrop()) {
+            const cropped = Geometry.cropCanvas(work)
+            if (cropped) composed = cropped
+        }
+        const cw = composed.width
+        const ch = composed.height
         const angle = fmtAngle(State.curAngle)
-        const outW = (angle % 2) ? bh : bw
-        const outH = (angle % 2) ? bw : bh
+        const outW = (angle % 2) ? ch : cw
+        const outH = (angle % 2) ? cw : ch
         const out = document.createElement('canvas')
         out.width = outW
         out.height = outH
@@ -1760,7 +2018,7 @@
         octx.save()
         octx.translate(outW / 2, outH / 2)
         octx.rotate(angle * Math.PI / 2)
-        octx.drawImage(work, -bw / 2, -bh / 2, bw, bh)
+        octx.drawImage(composed, -cw / 2, -ch / 2, cw, ch)
         octx.restore()
         return out
     }
@@ -2225,8 +2483,9 @@
         }
     }
 
-    // 将当前图片渲染到临时canvas并编码为目标格式
-    async function encodeCurrentAs(ext) {
+    // 将当前图片渲染到临时canvas并编码为目标格式；resize = { edge, value } 时先等比缩放。
+    // 返回 { blob, w, h }，无法解码 / 编码时返回 null。
+    async function encodeCurrentAs(ext, resize) {
         const file = currentFile()
         if (!file) return null
         let src = srcUrl(file)
@@ -2240,11 +2499,28 @@
         }
         const im = new Image()
         await new Promise((res, rej) => { im.onload = res; im.onerror = rej; im.src = src })
+        let w = im.naturalWidth, h = im.naturalHeight
+        if (resize) {
+            const size = resizeTargetSize(w, h, resize.edge, resize.value)
+            if (maxResizeOver(size)) return { err: 'too-large' }
+            w = size.w
+            h = size.h
+        }
         const c2 = document.createElement('canvas')
-        c2.width = im.naturalWidth
-        c2.height = im.naturalHeight
+        c2.width = w
+        c2.height = h
         const ctx = c2.getContext('2d')
-        ctx.drawImage(im, 0, 0)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(im, 0, 0, w, h)
+        const blob = await encodeCanvasAs(c2, ext, file)
+        return blob ? { blob, w, h } : null
+    }
+
+    // 把任意 canvas 编码为目标格式。file 用于复用源 JPEG 的量化表 / EXIF，
+    // 尺寸以 canvas 实际像素为准（调整大小等场景会把缩放后的 canvas 传进来）。
+    async function encodeCanvasAs(c2, ext, file) {
+        const ctx = c2.getContext('2d')
         let imgData = null
         try { imgData = ctx.getImageData(0, 0, c2.width, c2.height) } catch (e) { return null }
         switch (ext) {
@@ -2254,7 +2530,7 @@
                 // 并把原图的 EXIF/ICC 等 APPn 段原样搬过去（EXIF 朝向置回 1——canvas 解码时浏览器
                 // 已按朝向摆正像素，不能再转第二次），从而保留拍摄参数等元数据。
                 // 源不是 JPEG（RAW/PNG 等）或结构异常时回退普通 canvas 编码。
-                const exif = await encodeJpegWithExif(file, im, imgData)
+                const exif = await encodeJpegWithExif(file, imgData)
                 if (exif) return exif
                 // 源不是 JPEG（RAW 等）：canvas 编码会丢 EXIF，把 RAW 的拍摄参数做成 APP1 段补回去
                 const app1 = await API.Invoke({ type: 'exif-app1', path: file })
@@ -2273,6 +2549,7 @@
         }
         return null
     }
+
     function blobify(dataUrl) {
         const b64 = dataUrl.split(',')[1]
         const bin = atob(b64)
@@ -2283,12 +2560,12 @@
 
     // 用 jpeg-encode 管线把当前像素重编码为 JPG，并保留源 JPEG 的 EXIF/ICC 等元数据。
     // 返回 Blob；源不是 JPEG 或编码失败时返回 null（调用方回退 canvas 编码）。
-    async function encodeJpegWithExif(file, im, imgData) {
+    async function encodeJpegWithExif(file, imgData) {
         try {
             if (typeof JpegEncode === 'undefined' || !imgData) return null
             const head = await API.Invoke({ type: 'jpeg-source', path: file })
             if (!head || !head.ok || !head.src) return null
-            const w = im.naturalWidth, h = im.naturalHeight
+            const w = imgData.width, h = imgData.height
             if (!w || !h) return null
             const bytes = JpegEncode.encodeRotated(imgData.data, w, h, 0, head.src)
             if (!bytes || !bytes.length) return null
@@ -2329,23 +2606,25 @@
         const b = busyEl()
         if (b) b.classList.add('hidden')
     }
-    async function changeType(ext) {
+    async function changeType(ext, resize) {
         const file = currentFile()
         if (!file) { info('请选择文件'); return }
         if (converting) return
         converting = true
         showBusy('正在转换图片…')
         try {
-            const blob = await encodeCurrentAs(ext)
-            if (!blob) { info('转换失败：图片无法解码'); return }
+            const res = await encodeCurrentAs(ext, resize)
+            if (!res) { info('转换失败：图片无法解码'); return }
+            if (res.err === 'too-large') { info('调整后的尺寸过大，请减小目标尺寸'); return }
+            const { blob, w, h } = res
             const folder = file.substring(0, file.lastIndexOf('\\'))
-            const base = fileBase(file).replace(/\.[^.]*$/, '.')
+            const base = fileBase(file).replace(/\.[^.]*$/, '')
             const outDir = folder + '\\typechanged'
-            const outPath = outDir + '\\' + base + ext
+            const outPath = outDir + '\\' + base + (resize ? '_' + w + 'x' + h : '') + '.' + ext
             // 通过 dataURL 传给主进程保存
             const dataUrl = await blobToDataURL(blob)
             API.CallSys({ type: 'save-format', path: outPath, dataUrl })
-            info('图片转换为 ' + ext.toUpperCase() + ' 格式')
+            info('图片转换为 ' + ext.toUpperCase() + ' 格式' + (resize ? '，大小 ' + w + '×' + h : ''))
         } finally {
             hideBusy()
             converting = false
@@ -2358,6 +2637,23 @@
             r.readAsDataURL(blob)
         })
     }
+
+    // 格式及大小转换的等比缩放：按指定宽度或高度反推另一边。
+    // 输出仍在 typechanged 文件夹；勾选调整大小时文件名附带输出尺寸，避免与纯格式转换互相覆盖。
+    const RESIZE_MAX_EDGE = 16384          // 单边上限：再大 Chromium 会创建 canvas 失败
+    const RESIZE_MAX_PIXELS = 80 * 1000 * 1000 // 总像素上限：避免超大画布耗尽内存
+
+    function resizeTargetSize(w, h, edge, val) {
+        const scale = edge === 'height' ? val / h : val / w
+        return {
+            w: Math.max(1, Math.round(w * scale)),
+            h: Math.max(1, Math.round(h * scale)),
+        }
+    }
+    function maxResizeOver(size) {
+        return Math.max(size.w, size.h) > RESIZE_MAX_EDGE || size.w * size.h > RESIZE_MAX_PIXELS
+    }
+    let ctSource = null // { file, w, h }：打开对话框时读取的全尺寸尺寸，供「同时调整大小」预览
 
     // 加载文件为 Image 对象（RAW 自动走 raw.cache 缓存）
     function loadImg(file) {
@@ -3429,6 +3725,18 @@
                 return
             }
         }
+        // 相框 / 原图模式：按住单键 O 查看 edited.src 里的编辑前原图（松开立即返回）。
+        // 文字输入框 / 下拉框里保留普通字母输入；弹框与菜单打开时上面已经返回。
+        if (!ContentEdit.isActive() &&
+            (State.mode === 'NOT_OVERFLOW' || State.mode === 'NORMAL') &&
+            isBrowseCompareKey(e)) {
+            const ae = document.activeElement
+            if (ae && (ae.tagName === 'SELECT' || IsTextInputEl(ae))) return
+            if (!currentFile()) return
+            e.preventDefault()
+            if (!e.repeat) toggleBrowseCompare(true)
+            return
+        }
         // 命令快捷键优先于方向键分支，否则 Ctrl+←/→ 会被当成翻页/拖动
         const act = shortcutAction(e)
         if (act) { e.preventDefault(); act(); return }
@@ -3461,6 +3769,16 @@
         }
         // 快捷键（全局）
         if (e.key === 'Delete') { delCurFile(); e.preventDefault() }
+    })
+    // 单键 O 按住查看：松开 O 立即恢复当前画面；窗口失焦（Alt+Tab、点别的程序）
+    // 时也恢复，避免比对层一直盖着。内容编辑有自己的按住比对，这里不插手。
+    document.addEventListener('keyup', (e) => {
+        if (!isCompareKeyCode(e) || ContentEdit.isActive()) return
+        if (cmpBrowsing || cmpWant) toggleBrowseCompare(false)
+    })
+    window.addEventListener('blur', () => {
+        if (ContentEdit.isActive()) return
+        if (cmpBrowsing || cmpWant) toggleBrowseCompare(false)
     })
     // 弹窗打开时 Ctrl+A 只选中当前弹窗的正文：默认行为会连背后的界面一起选中，
     // 复制出来夹带工具栏文字。输入框 / 下拉框里的 Ctrl+A 仍交给它们自己处理。
@@ -3497,7 +3815,7 @@
         if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
         const ae = document.activeElement
         if (!ae || ae.tagName !== 'INPUT' || (ae.type || '').toLowerCase() !== 'number') return
-        if (!ae.closest || !ae.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar')) return
+        if (!ae.closest || !ae.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar, #geometry-bar')) return
         e.preventDefault()
         e.stopPropagation()
         ae.blur()
@@ -3506,7 +3824,7 @@
     document.addEventListener('change', (e) => {
         const t = e.target
         if (!t || t.tagName !== 'SELECT' || !ContentEdit.isActive()) return
-        if (!t.closest || !t.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar')) return
+        if (!t.closest || !t.closest('#draw-bar, #wm-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar, #geometry-bar')) return
         t.blur()
     })
 
@@ -3532,6 +3850,8 @@
         Inpaint.sync()
         // 内容编辑底图同样跟随平移
         ContentEdit.sync()
+        // 比对层也跟随平移
+        layoutBrowseCompare()
     }
 
     // 鼠标滚轮
@@ -3546,6 +3866,8 @@
         if (Inpaint.isActive()) return
         // 液化接管滚轮用于缩放（覆盖层自己处理并 stopPropagation，这里兜底）
         if (Liquify.isActive()) return
+        // 构图覆盖层自己处理滚轮（缩放画面），不能再冒泡成翻页
+        if (Geometry.isActive()) return
         if (e.ctrlKey) {
             // 以指针为中心缩放（相框 / 原图 / 漫画模式都支持）
             if (e.deltaY < 0) enlarge(e.clientX, e.clientY)
@@ -3578,9 +3900,9 @@
     let dragStart = null
     VIEWPORT.addEventListener('mousedown', (e) => {
         if (!selMask.classList.contains('hidden')) return   // 截屏选择中不做图片平移
-        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive() || Retouch.isActive() || Grade.isActive()) return
+        if (Draw.isActive() || Watermark.isActive() || Inpaint.isActive() || Liquify.isActive() || Retouch.isActive() || Grade.isActive() || Geometry.isActive()) return
         // 操作条上的拖动（如不透明度滑块）不能带动图片平移
-        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar')) return
+        if (e.target.closest && e.target.closest('#wm-bar, #draw-bar, #inpaint-bar, #liquify-bar, #retouch-bar, #grade-bar, #geometry-bar')) return
         if (e.button === 0 && canPanSingle() && ctxmenu.classList.contains('hidden')) {
             dragStart = { x: e.clientX, y: e.clientY }
             VIEWPORT.classList.add('pan-active')
@@ -3591,7 +3913,7 @@
             applyPanDrag(e)
             return
         }
-        if (canPanSingle() && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive() && !Retouch.isActive() && !Grade.isActive()) {
+        if (canPanSingle() && dragStart && e.buttons === 1 && !Draw.isActive() && !Watermark.isActive() && !Inpaint.isActive() && !Liquify.isActive() && !Retouch.isActive() && !Grade.isActive() && !Geometry.isActive()) {
             const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y
             dragStart = { x: e.clientX, y: e.clientY }
             panX += dx; panY += dy
@@ -3786,7 +4108,8 @@
             case 'inpaint':
             case 'liquify':
             case 'retouch':
-            case 'grade': {
+            case 'grade':
+            case 'geometry': {
                 // 右键菜单入口都进入「内容编辑」，只切换对应子模式；菜单文字保持不变
                 if (State.mode === 'CARTOON' || State.mode === 'CHOOSE') { info('内容编辑仅支持相框模式 / 原图模式'); break }
                 if (!currentFile()) { info('请先打开一张图片'); break }
@@ -3869,13 +4192,67 @@
         D('ct-tip').textContent = CT_TIPS[sel ? sel.value : 'jpg'] || ''
     }
     document.querySelectorAll('input[name="ct"]').forEach((r) => r.addEventListener('change', updateCtTip))
-    function showChangeTypeDlg() { updateCtTip(); D('dlg-changetype').classList.remove('hidden') }
+    // 格式及大小转换：打开时异步读取全尺寸尺寸（RAW 需要全尺寸解码），供「同时调整大小」预览；
+    // 读取完成前该项保持禁用，不影响纯格式转换。
+    async function showChangeTypeDlg() {
+        updateCtTip()
+        ctSource = null
+        D('ct-origin').textContent = '读取中…'
+        D('ct-resize').checked = false
+        D('ct-resize').disabled = true
+        setCtResizeEnabled(false)
+        D('dlg-changetype').classList.remove('hidden')
+        const file = currentFile()
+        if (!file) { D('ct-origin').textContent = '未打开图片'; return }
+        try {
+            const im = await loadFullImage(file)
+            if (D('dlg-changetype').classList.contains('hidden') || file !== currentFile()) return
+            const w = im.naturalWidth, h = im.naturalHeight
+            if (!w || !h) throw new Error('invalid size')
+            ctSource = { file, w, h }
+            D('ct-origin').textContent = '原始 ' + w + ' × ' + h + ' px'
+            // 沿用上次选择的宽度 / 高度模式，输入框默认填该模式下原图的对应边长
+            const edge = document.querySelector('input[name="ct-edge"]:checked').value
+            D('ct-resize-value').value = edge === 'height' ? h : w
+            D('ct-resize').disabled = false
+        } catch (e) {
+            D('ct-origin').textContent = '无法读取图片尺寸'
+        }
+    }
+    function setCtResizeEnabled(on) {
+        D('ct-resize-box').classList.toggle('disabled', !on)
+        document.querySelectorAll('input[name="ct-edge"]').forEach((r) => { r.disabled = !on })
+        D('ct-resize-value').disabled = !on
+        updateCtResizeTarget()
+    }
+    function updateCtResizeTarget() {
+        if (!ctSource) { D('ct-resize-target').textContent = '—'; return }
+        const val = parseInt(D('ct-resize-value').value, 10)
+        if (!(val > 0)) { D('ct-resize-target').textContent = '—'; return }
+        const edge = document.querySelector('input[name="ct-edge"]:checked').value
+        const size = resizeTargetSize(ctSource.w, ctSource.h, edge, val)
+        D('ct-resize-target').textContent = size.w + ' × ' + size.h + ' px' + (maxResizeOver(size) ? '（超出上限）' : '')
+    }
+    D('ct-resize').addEventListener('change', () => setCtResizeEnabled(D('ct-resize').checked))
+    document.querySelectorAll('input[name="ct-edge"]').forEach((r) => r.addEventListener('change', updateCtResizeTarget))
+    D('ct-resize-value').addEventListener('input', updateCtResizeTarget)
     D('ct-ok').onclick = () => {
         const sel = document.querySelector('input[name="ct"]:checked')
-        if (sel) changeType(sel.value)
+        if (!sel) return
+        let resize = null
+        if (D('ct-resize').checked) {
+            const val = parseInt(D('ct-resize-value').value, 10)
+            if (!(val > 0)) { info('请输入有效的尺寸'); return }
+            if (!ctSource) { info('图片尺寸读取中，请稍后再试'); return }
+            const edge = document.querySelector('input[name="ct-edge"]:checked').value
+            const size = resizeTargetSize(ctSource.w, ctSource.h, edge, val)
+            if (maxResizeOver(size)) { info('调整后的尺寸过大，请减小目标尺寸'); return }
+            resize = { edge, value: val }
+        }
         D('dlg-changetype').classList.add('hidden')
+        changeType(sel.value, resize)
     }
-    D('ct-cancel').onclick = () => D('dlg-changetype').classList.add('hidden')
+    D('ct-cancel').onclick = () => { D('dlg-changetype').classList.add('hidden'); ctSource = null }
 
     // 主进程事件：启动参数打开、对话框选择、保存完成
     // 注意：这些消息由主进程用各自频道下发，须用 preload 暴露的对应方法接收

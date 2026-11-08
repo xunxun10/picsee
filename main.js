@@ -21,22 +21,36 @@ const ComfyuiSeedvr = require('./main/comfyui-seedvr')
 const is_mac = process.platform === 'darwin'
 const is_windows = process.platform === 'win32'
 
-// ===== 内置资源协议 picsee-asset://mediapipe/<文件名> =====
+// ===== 内置资源协议 picsee-asset://<host>/<文件名> =====
 // 页面用 loadFile('index.html') 加载，来源是 file://；fetch('file://') 和动态 <script>
-// 读取本地文件都会被拦（webSecurity 开着），而液化的「人脸识别」需要运行时加载
-// MediaPipe 的视觉 wasm 与模型。所以注册一个只读的私有协议，把 res/mediapipe 暴露给渲染进程：
-//   - 只放行下面白名单里的 4 个文件，路径先取 basename，天然挡掉 ../ 穿越
-//   - 返回正确的 MIME（.wasm 必须是 application/wasm，否则 WebAssembly.instantiateStreaming 失败）
-//   - 带 Access-Control-Allow-Origin: *（MediaPipe 插入的 <script crossorigin=anonymous> 会走 CORS）
+// 读取本地文件都会被拦（webSecurity 开着），而液化的人脸识别 / 调色选区需要运行时加载
+// wasm 与模型。所以注册一个只读的私有协议，把 res 下的资源暴露给渲染进程：
+//   - mediapipe：人脸关键点的 4 个文件
+//   - seg：天空 / 水面用的 ONNX 模型与 onnxruntime-web 的 wasm 加载器
+//   - 只放行白名单里的文件，路径先取 basename，天然挡掉 ../ 穿越
+//   - 返回正确的 MIME（.wasm 必须是 application/wasm，.mjs 必须是 text/javascript）
+//   - 带 Access-Control-Allow-Origin: *（MediaPipe 插入的 <script crossorigin=anonymous> 会走 CORS，
+//     onnxruntime 的动态 import 也按跨源脚本处理）
 // 必须在 app.ready 之前声明 privileges，之后才能注册 handler。
 const ASSET_SCHEME = 'picsee-asset'
-const ASSET_HOST = 'mediapipe'
-const ASSET_DIR = path.join(__dirname, 'res', 'mediapipe')
-const ASSET_FILES = {
-    'vision_bundle.js': 'text/javascript',
-    'vision_wasm_internal.js': 'text/javascript',
-    'vision_wasm_internal.wasm': 'application/wasm',
-    'face_landmarker.task': 'application/octet-stream',
+const ASSET_SETS = {
+    mediapipe: {
+        dir: path.join(__dirname, 'res', 'mediapipe'),
+        files: {
+            'vision_bundle.js': 'text/javascript',
+            'vision_wasm_internal.js': 'text/javascript',
+            'vision_wasm_internal.wasm': 'application/wasm',
+            'face_landmarker.task': 'application/octet-stream',
+        },
+    },
+    seg: {
+        dir: path.join(__dirname, 'res', 'seg'),
+        files: {
+            'segformer-b0-ade20k.onnx': 'application/octet-stream',
+            'ort-wasm-simd-threaded.wasm': 'application/wasm',
+            'ort-wasm-simd-threaded.mjs': 'text/javascript',
+        },
+    },
 }
 protocol.registerSchemesAsPrivileged([{
     scheme: ASSET_SCHEME,
@@ -53,17 +67,21 @@ const AssetCache = new Map()
 
 function RegisterAssetProtocol() {
     protocol.registerBufferProtocol(ASSET_SCHEME, (request, callback) => {
+        let host = ''
         let name = ''
         try {
             const u = new URL(request.url)
-            if (u.hostname !== ASSET_HOST) return callback({ error: -6 })
+            host = u.hostname
             name = path.basename(decodeURIComponent(u.pathname))
         } catch (e) {
             return callback({ error: -6 })
         }
-        const mime = ASSET_FILES[name]
+        const set = ASSET_SETS[host]
+        if (!set) return callback({ error: -6 })
+        const mime = set.files[name]
         if (!mime) return callback({ error: -6 })   // -6 = ERR_FILE_NOT_FOUND
-        const cached = AssetCache.get(name)
+        const key = host + '/' + name
+        const cached = AssetCache.get(key)
         if (cached) {
             return callback({
                 mimeType: mime,
@@ -75,10 +93,10 @@ function RegisterAssetProtocol() {
                 },
             })
         }
-        fs.readFile(path.join(ASSET_DIR, name), (err, buf) => {
+        fs.readFile(path.join(set.dir, name), (err, buf) => {
             if (err) return callback({ error: -6 })
             // wasm / 模型只读一次就缓存，避免同一次会话重复读盘
-            AssetCache.set(name, buf)
+            AssetCache.set(key, buf)
             callback({
                 mimeType: mime,
                 data: buf,
@@ -1204,6 +1222,41 @@ async function HandleInvoke(msg) {
                 })
                 return { ok: r.response === 1, response: r.response }
             }
+            case 'confirm-special-mask-exit': {
+                // 天空 / 皮肤 / 水面模式：效果在进入模式时就已经套在画面上了，
+                // 所以不管有没有手动改过选区，切模式或退出前都确认是丢弃还是先应用
+                const edited = !!(msg && msg.edited)
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'question',
+                    title: '离开特殊模式',
+                    message: '当前是天空 / 皮肤 / 水面模式，效果已经套在画面上。',
+                    detail: (edited
+                        ? '选区也被手动补选 / 去除过。'
+                        : '（选区没有手动修改，这项效果仍然只存在于预览里。）')
+                        + '效果不会自动压进底稿：切到别的模式会丢掉这次调整。可以先「应用并继续」把当前效果压进底稿，或「丢弃效果」直接离开。',
+                    buttons: ['取消', '丢弃效果', '应用并继续'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                const choice = r.response === 2 ? 'apply' : (r.response === 1 ? 'discard' : 'cancel')
+                return { choice: choice, response: r.response }
+            }
+            case 'confirm-mode-switch': {
+                // 普通模式下手动调过滑块：切模式会用新模式的默认配方覆盖这些值
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'question',
+                    title: '切换通透模式',
+                    message: '当前的通透滑块是手动调过的。',
+                    detail: '切换模式会用新模式的默认配方覆盖去灰 / 对比 / 饱和 / 色温 / 黑场 / 白场 / 曲线。'
+                        + '想保留当前效果，可以先点「应用」把效果压进底稿，再切换模式。',
+                    buttons: ['取消', '继续切换'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                return { ok: r.response === 1, response: r.response }
+            }
             case 'confirm-liquify-reset': {
                 // 「全部还原」会清掉所有轮次的液化调整：默认停在「取消」，避免误点一下全没了
                 const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
@@ -1340,6 +1393,19 @@ async function HandleInvoke(msg) {
                     filters,
                 })
                 return { canceled, filePath: filePath || '' }
+            }
+            case 'pick-ref-image': {
+                // AI 填充的参考图：只选一张浏览器能解码的普通图片（RAW 交给 <img> 解不开）。
+                // 返回路径即可，字节由渲染端用 read-file-bytes 读取并压到合适尺寸。
+                const { canceled, filePaths } = await dialog.showOpenDialog(G_MAIN_WINDOW, {
+                    title: '选择参考图',
+                    filters: [
+                        { name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'avif'] },
+                        { name: '所有文件', extensions: ['*'] },
+                    ],
+                    properties: ['openFile'],
+                })
+                return { canceled, path: (!canceled && filePaths && filePaths[0]) || '' }
             }
             case 'app-dir':
                 return __dirname

@@ -18,6 +18,7 @@
     "npmRebuild": false,
     "files": [
       "!AGENTS.md",
+      "!tmp/**",
       "!native/deps/**",
       "!native/src/**",
       "!native/binding.gyp",

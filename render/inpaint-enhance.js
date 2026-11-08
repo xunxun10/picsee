@@ -316,6 +316,8 @@
                                     viewWidth: roi.rw,
                                     viewHeight: roi.rh,
                                     region: true,
+                                    // 撤销区域高清修复时按这个补丁弹掉对应的应用前快照
+                                    patch: r.patch,
                                 })
                             } catch (e) { /* 对比只是附加功能，失败不影响结果 */ }
                         }

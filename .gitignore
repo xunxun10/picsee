@@ -2,6 +2,8 @@
 .node_modules_snapshots/
 
 .svn/
+# 本地测试/调试产物，不参与版本管理与打包
+tmp/
 dist.files.md5*.txt
 .trae
 .trae-html-share-packages/

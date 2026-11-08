@@ -9,11 +9,12 @@
 //   - 可以在软件里直接启动 / 停止 ComfyUI（只管理由本软件启动的进程）。
 //
 // 调用流程（ComfyUI HTTP API）：
-//   1. POST /upload/image 上传 ROI 原图（JPEG）和遮罩（PNG，黑白 / 灰度）
-//   2. POST /prompt 提交 Flux Fill 工作流，得到 prompt_id
+//   1. POST /upload/image 上传 ROI 原图（JPEG）、遮罩（PNG，黑白 / 灰度；只有 Flux 流程用）
+//      和可选的参考图（JPEG；只有 Qwen 流程用，作为 images.image_2）
+//   2. POST /prompt 提交当前工作流（Flux Fill / Qwen-Image 2.1），得到 prompt_id
 //   3. 轮询 GET /history/{prompt_id}，完成后从 outputs 里取预览图
 //   4. GET /view 下载结果图片，把二进制交给渲染进程贴回 ROI
-//   5. 上传的 ROI / 遮罩用完即删；结果图保留在 ComfyUI 的 temp 目录供网页端 history 预览，
+//   5. 上传的 ROI / 遮罩 / 参考图用完即删；结果图保留在 ComfyUI 的 temp 目录供网页端 history 预览，
 //      只保留最近 2 天，每次启动软件时清理一次（记录在应用数据目录 comfyui-temp.json）
 //
 // 配置保存在应用数据目录的 comfyui.json；ComfyUI 日志在 comfyui.log。
@@ -1448,18 +1449,26 @@ async function Run(msg, onProgress) {
 
     const image = toBuffer(msg && msg.image)
     const mask = toBuffer(msg && msg.mask)
+    // 参考图（可选）：只有 Qwen-Image 的编辑工作流接受多图输入，Flux Fill 没有参考图通道
+    const ref = toBuffer(msg && msg.ref)
     const width = Number(msg && msg.width) | 0
     const height = Number(msg && msg.height) | 0
     if (!image || !mask) return { ok: false, err: '本地 AI 填充参数不完整' }
     if (width < 64 || height < 64 || width > 4096 || height > 4096) {
         return { ok: false, err: '本地 AI 填充区域尺寸异常' }
     }
-    if (image.length > MAX_IMAGE_BYTES || mask.length > MAX_IMAGE_BYTES) {
+    if (image.length > MAX_IMAGE_BYTES || mask.length > MAX_IMAGE_BYTES ||
+        (ref && ref.length > MAX_IMAGE_BYTES)) {
         return { ok: false, err: '上传图块超过 20MB，请缩小涂抹范围后重试' }
+    }
+    const flow = WORKFLOWS[cfg.workflow] || WORKFLOWS['flux-fill-fp8']
+    if (ref && flow.arch !== 'qwen') {
+        return { ok: false, err: '当前本地模型不支持参考图：Flux Fill 只能按遮罩重绘，请在「本地 AI 设置」切换到 Qwen-Image 2.1 方案' }
     }
     const prompt = String((msg && msg.prompt) || DEFAULT_PROMPT).trim().slice(0, MAX_PROMPT_LEN) || DEFAULT_PROMPT
     let baseName = ''
     let maskName = ''
+    let refName = ''
     let submitted = false
     let completed = false
 
@@ -1472,7 +1481,7 @@ async function Run(msg, onProgress) {
         try {
             const comfy = resolveComfyDir(cfg.dir)
             if (!comfy || !fs.existsSync(path.join(comfy, 'main.py'))) return
-            for (const f of [baseName, maskName]) {
+            for (const f of [baseName, maskName, refName]) {
                 if (!f) continue
                 try { fs.unlinkSync(path.join(comfy, 'input', f)) } catch (e) { /* 忽略 */ }
             }
@@ -1498,13 +1507,16 @@ async function Run(msg, onProgress) {
             }
         }
 
-        const flow = WORKFLOWS[cfg.workflow] || WORKFLOWS['flux-fill-fp8']
         emit({ stage: 'uploading' })
         const stamp = Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex')
         baseName = await uploadImage(cfg, image, UPLOAD_PREFIX + 'base_' + stamp + '.jpg', mimeOf(image))
         // Qwen 是编辑模型，工作流没有遮罩输入：不上传遮罩，遮罩只在渲染端用于裁剪和贴回
         if (flow.usesMask) {
             maskName = await uploadImage(cfg, mask, UPLOAD_PREFIX + 'mask_' + stamp + '.png', 'image/png')
+        }
+        // 参考图只在 Qwen 流程上传；上面已经拦住 Flux + 参考图的组合
+        if (ref && flow.arch === 'qwen') {
+            refName = await uploadImage(cfg, ref, UPLOAD_PREFIX + 'ref_' + stamp + '.jpg', mimeOf(ref))
         }
         emit({ stage: 'preparing', message: '已上传图块，正在排队…' })
 
@@ -1513,7 +1525,7 @@ async function Run(msg, onProgress) {
         const differentialDiffusion = flow.useDifferentialDiffusion
             ? await hasNode(cfg, 'DifferentialDiffusion')
             : false
-        const wf = workflowOf(cfg, { baseName, maskName, prompt, seed, differentialDiffusion })
+        const wf = workflowOf(cfg, { baseName, maskName, refName, prompt, seed, differentialDiffusion })
         // 采样进度从日志读：只有本软件启动 / 接管的 ComfyUI 才写 comfyui.log
         const logWatch = !!managedPid()
         let logPos = logSize()

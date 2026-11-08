@@ -200,7 +200,7 @@ function buildFlux(loaders) {
 // 看到「未加噪的原图 latent + 局部噪声」会保留原图结构（水印原样留下）或把结构画乱；
 // 再加上 CFG 1 让提示词几乎不生效，就成了「基本没有效果 / 效果诡异」。
 function qwenEncodeNodes(loaders, cfg, ctx) {
-    return {
+    const wf = {
         1: loaders.gguf
             ? { class_type: loaders.unet, inputs: { unet_name: cfg.qwenUnet } }
             : { class_type: loaders.unet, inputs: { unet_name: cfg.qwenUnet, weight_dtype: 'default' } },
@@ -217,12 +217,20 @@ function qwenEncodeNodes(loaders, cfg, ctx) {
                 prompt: qwenPromptText(ctx.prompt),
                 negative_prompt: String(cfg.negative || '').slice(0, MAX_PROMPT_LEN),
                 vae: ['3', 0],
-                // 0：参考图保持自身尺寸（对齐到 32），输出 latent 与 ROI 同尺寸，贴回时不用缩放
+                // 0：参考图保持自身尺寸（对齐到 32），输出 latent 与第一张图（ROI）同尺寸，贴回时不用缩放
                 resolution: 0,
                 'images.image_1': ['4', 0],
             },
         },
     }
+    // 参考图（可选）：官方 TextEncodeQwenImage21 的 images 是 Autogrow 输入，
+    // 图1 = 要编辑的 ROI，图2 = 用户选的参考图；输出 latent 仍取决于图1。
+    // 节点放在 20 之后，避免和采样节点（6~12）的编号冲突。
+    if (ctx.refName) {
+        wf[20] = { class_type: 'LoadImage', inputs: { image: ctx.refName } }
+        wf[5].inputs['images.image_2'] = ['20', 0]
+    }
+    return wf
 }
 
 // 普通 Qwen 流程：KSampler，CFG 用方案里的 4（官方 blueprint 值）；1 时负面提示词和指令都不起作用。
