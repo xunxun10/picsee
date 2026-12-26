@@ -9,7 +9,7 @@
 支持 Windows 与 Linux x86/ARM64；提供 CR2 等 RAW 预览、选图比对、旋转保存、格式转换、批量压缩与内容编辑。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.3-blue.svg)](https://github.com/xunxun10/picsee/releases)
+[![Version](https://img.shields.io/badge/version-1.1.4-blue.svg)](https://github.com/xunxun10/picsee/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(x86%2FARM64)-9cf.svg)](#构建打包)
 [![Electron](https://img.shields.io/badge/Electron-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![Stars](https://img.shields.io/github/stars/xunxun10/picsee?style=social)](https://github.com/xunxun10/picsee/stargazers)
