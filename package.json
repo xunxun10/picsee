@@ -1,6 +1,6 @@
 {
   "name": "picsee",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "轻量看图软件",
   "main": "main.js",
   "scripts": {
@@ -19,16 +19,29 @@
     "files": [
       "!AGENTS.md",
       "!tmp/**",
+      "!.trae/**",
+      "!.trae-html-share-packages/**",
+      "!.vscode/**",
+      "!scripts/**",
+      "!dev.sh",
       "!native/deps/**",
       "!native/src/**",
       "!native/binding.gyp",
       "!native/build/Release/obj/**",
       "!native/build/Release/*.lib",
       "!native/build/Release/*.exp",
-      "!native/build/Release/*.pdb"
+      "!native/build/Release/*.pdb",
+      "!native/build/Release/*.ilk",
+      "!native/build/Release/*.iobj",
+      "!native/build/Release/*.ipdb",
+      "!node_modules/sharp/vendor/**/include/**",
+      "!node_modules/sharp/src/**",
+      "!node_modules/sharp/install/**",
+      "!node_modules/bare-*/prebuilds/**"
     ],
     "asarUnpack": [
-      "native/build/Release/*.node"
+      "native/build/Release/*.node",
+      "node_modules/sharp/**/*"
     ],
     "directories": {
       "output": "dist"
@@ -47,6 +60,9 @@
       "icon": "res/icon.ico",
       "target": [
         "dir"
+      ],
+      "files": [
+        "!node_modules/sharp/vendor/**/lib/**"
       ]
     },
     "linux": {

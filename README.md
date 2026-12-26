@@ -1,12 +1,43 @@
+<div align="center">
+
+<img src="res/icon.png" alt="PicSee" width="96" height="96" />
+
 # PicSee 图片浏览器
 
-基于 Electron 的轻量看图软件，支持 Windows 与 Linux x86/ARM64。
+**基于 Electron 的轻量看图与图片处理工具**
 
-提供选图比对功能，支持 CR2 等 RAW 图片预览，支持旋转保存、格式及大小转换、批量压缩等功能。
+支持 Windows 与 Linux x86/ARM64；提供 CR2 等 RAW 预览、选图比对、旋转保存、格式转换、批量压缩与内容编辑。
 
-对操作体验进行了特别优化，特别是大图、长图的使用体验。
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](https://github.com/xunxun10/picsee/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(x86%2FARM64)-9cf.svg)](#构建打包)
+[![Electron](https://img.shields.io/badge/Electron-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Stars](https://img.shields.io/github/stars/xunxun10/picsee?style=social)](https://github.com/xunxun10/picsee/stargazers)
 
-![1.00](res/desc.jpg)
+<p>
+  <a href="#-为什么选-picsee">为什么选</a> ·
+  <a href="#-界面预览">界面预览</a> ·
+  <a href="#功能特性">功能特性</a> ·
+  <a href="#快捷键">快捷键</a> ·
+  <a href="#开发">开发</a> ·
+  <a href="#许可证">许可证</a>
+</p>
+
+</div>
+
+***
+
+## 🎯 为什么选 PicSee
+
+- **适合谁**：需要快速看图、筛选比对照片、预览 CR2 等 RAW，或做格式转换、批量压缩的 Windows 与 UOS / deepin 用户。
+- **补什么缺口**：针对大图、长图优化浏览体验，内置相框 / 原图 / 漫画 / 筛选四种模式，并提供标注、水印、内容填充、液化、磨皮、调色、构图等编辑能力，无需在多个工具之间来回切换。
+- **立即下载**：前往 [Releases](https://github.com/xunxun10/picsee/releases) 下载 `picsee-win32-x64-*.zip` 或 `picsee-linux-arm64-*.zip`，解压后直接运行。
+
+## 🖼️ 界面预览
+
+<p align="center">
+  <img src="res/desc.gif" alt="PicSee 演示：相框 / 原图 / 旋转 / 漫画 / 筛选模式、右键菜单与调色编辑" width="900" />
+</p>
 
 ## 功能特性
 
