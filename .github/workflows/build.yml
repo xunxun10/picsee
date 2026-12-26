@@ -18,7 +18,8 @@ env:
 
 jobs:
   build-windows-x64:
-    runs-on: windows-latest
+    # 固定到 windows-2022（VS 2022），node-gyp 9 不支持 windows-latest 上的 VS 2026
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
