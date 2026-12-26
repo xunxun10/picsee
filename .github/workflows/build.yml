@@ -131,6 +131,7 @@ jobs:
             -w /workspace \
             -e PATH="/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e HOME=/root \
+            -e INCR_BASE_VERSION="${INCR_BASE_VERSION}" \
             debian:buster bash -euo pipefail -c '
               sed -i \
                 -e "s|http://deb.debian.org/debian|http://archive.debian.org/debian|g" \
