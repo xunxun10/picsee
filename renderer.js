@@ -1337,15 +1337,23 @@
         loadBase: () => loadFullImage(currentFile()),
         // 把标注按当前缩放 / 旋转反向映射到底图（自然方向），保存与切换共用
         paintDrawToBase: (ctx, bw, bh) => paintDrawToCanvas(ctx, bw, bh),
-        // 比对 edited.src 原图：返回可直接加载的 URL（RAW 走 raw.cache 的显示缓存）
+        // 比对 edited.src 原图：返回可直接加载的 URL（RAW 优先走全尺寸解码缓存，失败回退显示缓存）
         compareSource: async () => {
             const p = await findEditCompareSource()
             if (!p) return null
             let shown = p
-            try {
-                const d = await API.Invoke({ type: 'display-path', path: p })
-                if (d) shown = d
-            } catch (e) { /* 普通图片直接用原路径 */ }
+            if (isRaw(p)) {
+                try {
+                    const full = await API.Invoke({ type: 'raw-full-path', path: p })
+                    if (full) shown = full
+                } catch (e) { /* 回退显示缓存 */ }
+            }
+            if (shown === p) {
+                try {
+                    const d = await API.Invoke({ type: 'display-path', path: p })
+                    if (d) shown = d
+                } catch (e) { /* 普通图片直接用原路径 */ }
+            }
             return { url: fileUrl(shown), name: fileBase(p) }
         },
         save: saveContentEdit,
@@ -1460,15 +1468,15 @@
         return ''
     }
 
-    // ===== 相框 / 原图模式：按住单键 O 查看 edited.src 里的编辑前原图 =====
+    // ===== 相框 / 原图模式：按住空格查看 edited.src 里的编辑前原图 =====
     // 和内容编辑里的比对共用 #edit-compare-canvas 覆盖层：只做一层显示，
-    // 几何直接复制 #img-single（含缩放 / 旋转 / 平移），松开 O 立即回到当前画面。
+    // 几何直接复制 #img-single（含缩放 / 旋转 / 平移），松开空格立即回到当前画面。
     let cmpBrowsing = false
-    let cmpWant = false       // 当前是否希望显示比对（按住 O 为 true，松开 / 失焦为 false）
+    let cmpWant = false       // 当前是否希望显示比对（按住空格为 true，松开 / 失焦为 false）
     let cmpImg = null
     let cmpKey = ''
     let cmpBusy = false
-    const BROWSE_COMPARE_HINT = '正在查看 edited.src 编辑前原图（松开 O 返回）'
+    const BROWSE_COMPARE_HINT = '正在查看 edited.src 编辑前原图（松开空格返回）'
 
     function loadCompareImage(url) {
         return new Promise((resolve, reject) => {
@@ -1565,7 +1573,7 @@
                 cmpBusy = false
             }
         }
-        // 异步加载期间可能已经翻页 / 切换模式 / 松开 O
+        // 异步加载期间可能已经翻页 / 切换模式 / 松开空格
         if (currentFile() !== key || (State.mode !== 'NOT_OVERFLOW' && State.mode !== 'NORMAL') || !cmpWant) {
             cmpWant = false
             return false
@@ -1583,17 +1591,17 @@
         return true
     }
 
-    // 单键 O（Original）：无修饰键、不在输入框 / 下拉框 / 弹框里时按住查看比对
+    // 空格：相框 / 原图模式下无修饰键、不在输入框 / 下拉框 / 弹框里时按住查看比对
     function isBrowseCompareKey(e) {
         if (!e || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false
         if (e.isComposing || e.keyCode === 229) return false
-        return e.code === 'KeyO' || e.key === 'o' || e.key === 'O'
+        return e.code === 'Space' || e.key === ' '
     }
 
-    // 松开 O 只看按键本身：按住 O 后再碰 Shift 之类的修饰键也应立即恢复画面
+    // 松开空格只看按键本身：按住空格后再碰 Shift 之类的修饰键也应立即恢复画面
     function isCompareKeyCode(e) {
         if (!e || e.isComposing || e.keyCode === 229) return false
-        return e.code === 'KeyO' || e.key === 'o' || e.key === 'O'
+        return e.code === 'Space' || e.key === ' '
     }
 
     // 旋转保存的目标计划：直接写回原图，不做子目录备份。
@@ -3617,7 +3625,7 @@
     // 命令快捷键：对齐原 MFC 工程 IDR_MAINFRAME ACCELERATORS 的加速键表
     //   Ctrl+O 打开图片   Ctrl+C 复制到 _copied   Ctrl+X 移动到 _moved   Ctrl+P 标记当前图片
     //   Ctrl+A 格式转换   Ctrl+S 旋转后保存       Ctrl+F 全屏               Ctrl+D 删除到回收站
-    //   Ctrl+Shift+A 截屏  Ctrl+← 左旋            Ctrl+→ 右旋              空格 GIF 播放/暂停
+    //   Ctrl+Shift+A 截屏  Ctrl+← 左旋            Ctrl+→ 右旋              空格 GIF 播放/暂停 / 按住查看编辑前原图
     //   Ctrl+Alt+A 截屏（额外加的，兼容 QQ / 微信截图的习惯键位）
     //   Alt+B 相框  Alt+N 原图  Alt+M 漫画  Alt+X 筛选
     // 注意：原工程菜单文字把 Ctrl+P 写成“打印”，实际加速键绑的是标记位置；截屏键位由原表的 Ctrl+Shift+D 改为 Ctrl+Shift+A。
@@ -3652,7 +3660,7 @@
     }
 
     // 内容编辑期间要屏蔽的浏览 / 文件类按键：Ctrl / Alt 组合（旋转、旋转保存、打开 / 复制 /
-    // 移动 / 标记 / 格式转换 / 截屏 / 浏览模式）、删除、空格（GIF）、方向键（翻页 / 平移）
+    // 移动 / 标记 / 格式转换 / 截屏 / 浏览模式）、删除、空格、方向键（翻页 / 平移）
     // 文本类输入框里的 Ctrl+Z / Ctrl+Y 交给浏览器撤销文字；
     // 数字参数框不在此列（内容编辑各模块会把它转成撤销动作）。
     function IsTextInputEl(ae) {
@@ -3725,17 +3733,21 @@
                 return
             }
         }
-        // 相框 / 原图模式：按住单键 O 查看 edited.src 里的编辑前原图（松开立即返回）。
-        // 文字输入框 / 下拉框里保留普通字母输入；弹框与菜单打开时上面已经返回。
+        // 相框 / 原图模式：按住空格查看 edited.src 里的编辑前原图（松开立即返回）。
+        // GIF 动图保留空格播放 / 暂停，继续交给下面的命令快捷键处理；
+        // 文字输入框 / 下拉框里保留普通输入；弹框与菜单打开时上面已经返回。
         if (!ContentEdit.isActive() &&
             (State.mode === 'NOT_OVERFLOW' || State.mode === 'NORMAL') &&
             isBrowseCompareKey(e)) {
             const ae = document.activeElement
             if (ae && (ae.tagName === 'SELECT' || IsTextInputEl(ae))) return
-            if (!currentFile()) return
-            e.preventDefault()
-            if (!e.repeat) toggleBrowseCompare(true)
-            return
+            const f = currentFile()
+            if (!f) return
+            if (!isGifFile(f)) {
+                e.preventDefault()
+                if (!e.repeat) toggleBrowseCompare(true)
+                return
+            }
         }
         // 命令快捷键优先于方向键分支，否则 Ctrl+←/→ 会被当成翻页/拖动
         const act = shortcutAction(e)
@@ -3770,7 +3782,7 @@
         // 快捷键（全局）
         if (e.key === 'Delete') { delCurFile(); e.preventDefault() }
     })
-    // 单键 O 按住查看：松开 O 立即恢复当前画面；窗口失焦（Alt+Tab、点别的程序）
+    // 空格按住查看：松开空格立即恢复当前画面；窗口失焦（Alt+Tab、点别的程序）
     // 时也恢复，避免比对层一直盖着。内容编辑有自己的按住比对，这里不插手。
     document.addEventListener('keyup', (e) => {
         if (!isCompareKeyCode(e) || ContentEdit.isActive()) return

@@ -9,7 +9,7 @@
 支持 Windows 与 Linux，快速浏览常见图片和 RAW，并内置标注、水印、内容填充、AI 修复放大、液化、磨皮、调色、构图与图标生成等编辑能力。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.4-blue.svg)](https://github.com/xunxun10/picsee/releases)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](https://github.com/xunxun10/picsee/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-9cf.svg)](#下载)
 [![Stars](https://img.shields.io/github/stars/xunxun10/picsee?style=social)](https://github.com/xunxun10/picsee/stargazers)
 
@@ -21,7 +21,7 @@
   <a href="#下载">下载</a> ·
   <a href="#快捷键">快捷键</a> ·
   <a href="#开发与构建">开发与构建</a> ·
-  <a href="#第三方许可">第三方许可</a>
+  <a href="#依赖组件与第三方许可">依赖与许可</a>
 </p>
 
 </div>
@@ -60,7 +60,7 @@
 
 ## 内容编辑说明
 
-右键图片或点击底部入口进入内容编辑，左侧图标可在标注、水印、填充、液化、磨皮、调色、构图之间切换，已有效果会保留。点「保存」后按原图分辨率合成并写回原图位置，同时自动备份原图；`Enter` / `Ctrl+S` 保存，`Esc` 退出；按住 `O` 可随时对比编辑前的原图。编辑期间浏览和文件类快捷键会暂时锁定，避免误操作。
+右键图片或点击底部入口进入内容编辑，左侧图标按一般修图顺序排列，可在构图、调色、液化、磨皮、填充、标注、水印之间切换，已有效果会保留。点「保存」后按原图分辨率合成并写回原图位置，同时自动备份原图；`Enter` / `Ctrl+S` 保存，`Esc` 退出；按住 `O` 可随时对比编辑前的原图。编辑期间浏览和文件类快捷键会暂时锁定，避免误操作。
 
 ## 支持格式
 
@@ -88,8 +88,8 @@
 | 相框 / 原图 / 漫画 / 筛选模式 | `Alt+B` / `Alt+N` / `Alt+M` / `Alt+X` |
 | 退出筛选模式 | `Esc` |
 | 上一张 / 下一张 | `←` / `→` |
-| GIF 播放 / 暂停 | `空格` |
-| 按住查看编辑前原图 | `O` |
+| GIF 播放 / 暂停（GIF） | `空格` |
+| 相框 / 原图模式按住查看编辑前原图（非 GIF） | `空格`（内容编辑中为 `O`） |
 
 ## 开发与构建
 
@@ -109,32 +109,19 @@ npm run arm            # Linux ARM64
 
 三个打包命令都会先编译原生插件，插件必须在目标平台（同架构）上构建，例如 Linux ARM64 需在 arm64 环境编译；打包前请先关闭正在运行的 PicSee。RAW 解码依赖已随仓库内置，编译过程无需联网；原生插件不可用时软件仍可运行，RAW 会退化为内嵌预览。
 
-## 依赖组件
+## 依赖组件与第三方许可
 
-| 组件 | 版本 | 用途 |
-| --- | --- | --- |
-| [Electron](https://www.electronjs.org/) | 22.x | 跨平台桌面运行时 |
-| [LibRaw](https://www.libraw.org/) | 0.22.2 | RAW 解码 |
-| [libjpeg-turbo](https://libjpeg-turbo.org/) | 3.2.0 | LibRaw 的 JPEG 有损压缩 RAW 解码 |
-| [zlib](https://zlib.net/) | 1.3.1 | LibRaw 的 deflate 压缩 DNG 解码 |
-| [sharp](https://sharp.pixelplumbing.com/) | 0.32.6 | RAW 缓存 JPG 的缩放与编码 |
-| [twgl.js](https://github.com/greggman/twgl.js) | 7.0.0 | WebGL2 渲染辅助 |
-| [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) | 1.2.0 | 人脸关键点识别 |
-| [onnxruntime-web](https://github.com/microsoft/onnxruntime) | 1.19.2 | 本地语义分割推理 |
-| [SegFormer-B0 (ADE20K)](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512) | int8 | 天空 / 水面 / 人物语义分割 |
-
-## 第三方许可
-
-| 组件 | 许可 |
-| --- | --- |
-| LibRaw | LGPL-2.1 或 CDDL-1.0 二选一（本项目采用 CDDL-1.0，源码随仓库提供） |
-| libjpeg-turbo | IJG / BSD-3-Clause / zlib（[许可文本](native/deps/libjpeg-turbo/LICENSE.md)） |
-| zlib | zlib License（[许可文本](native/deps/zlib/LICENSE)） |
-| sharp | Apache-2.0 |
-| twgl.js | MIT（[许可文本](render/vendor/twgl.LICENSE.md)） |
-| MediaPipe Face Landmarker | Apache-2.0 |
-| onnxruntime-web | MIT（Microsoft） |
-| SegFormer-B0 | NVIDIA Source Code License，**仅限非商业用途**（训练数据 ADE20K 同样限制为非商业 / 研究用途，[声明](res/seg/NOTICE.md)） |
+| 组件 | 版本 | 用途 | 许可 |
+| --- | --- | --- | --- |
+| [Electron](https://www.electronjs.org/) | 22.x | 跨平台桌面运行时 | MIT |
+| [LibRaw](https://www.libraw.org/) | 0.22.2 | RAW 解码 | LGPL-2.1 或 CDDL-1.0（本项目采用 CDDL-1.0，源码随仓库提供） |
+| [libjpeg-turbo](https://libjpeg-turbo.org/) | 3.2.0 | LibRaw 的 JPEG 有损压缩 RAW 解码 | IJG / BSD-3-Clause / zlib（[许可文本](native/deps/libjpeg-turbo/LICENSE.md)） |
+| [zlib](https://zlib.net/) | 1.3.1 | LibRaw 的 deflate 压缩 DNG 解码 | zlib License（[许可文本](native/deps/zlib/LICENSE)） |
+| [sharp](https://sharp.pixelplumbing.com/) | 0.32.6 | RAW 缓存 JPG 的缩放与编码 | Apache-2.0 |
+| [twgl.js](https://github.com/greggman/twgl.js) | 7.0.0 | WebGL2 渲染辅助 | MIT（[许可文本](render/vendor/twgl.LICENSE.md)） |
+| [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) | 1.2.0 | 人脸关键点识别 | Apache-2.0 |
+| [onnxruntime-web](https://github.com/microsoft/onnxruntime) | 1.19.2 | 本地语义分割推理 | MIT（Microsoft） |
+| [SegFormer-B0 (ADE20K)](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512) | int8 | 天空 / 水面 / 人物语义分割 | NVIDIA Source Code License，**仅限非商业用途**（训练数据 ADE20K 同样限制为非商业 / 研究用途，[声明](res/seg/NOTICE.md)） |
 
 各第三方组件的完整许可文本随仓库及发布包提供。
 

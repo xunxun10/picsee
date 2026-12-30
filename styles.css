@@ -359,7 +359,14 @@ body.content-edit #focus-borders {
     /* 拖动操作条时不让触摸手势触发页面滚动 / 缩放 */
     touch-action: none;
 }
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint, #grade-bar-hint, #geometry-bar-hint { margin-right: 4px; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #liquify-bar-hint, #retouch-bar-hint, #grade-bar-hint, #geometry-bar-hint {
+    display: inline-block;
+    height: 24px;
+    margin-right: 4px;
+    font-size: 12px;
+    line-height: 24px;
+    vertical-align: middle;
+}
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
 #draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status, #geometry-bar-hint, #geometry-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
@@ -464,6 +471,15 @@ body.content-edit #inpaint-canvas { z-index: 1; }
     background: rgba(255, 255, 255, 0.9);
     border-color: rgba(0, 0, 0, 0.16);
     color: #333;
+    vertical-align: middle;
+}
+/* 调色操作条统一用小按钮高度（和天空类型按钮一致），所有按钮文字按同一条中线对齐 */
+#grade-bar .btn {
+    box-sizing: border-box;
+    height: 22px;
+    padding: 0 8px;
+    font-size: 12px;
+    line-height: 20px;
     vertical-align: middle;
 }
 #draw-bar .btn:hover, #wm-bar .btn:hover, #inpaint-bar .btn:hover, #liquify-bar .btn:hover, #retouch-bar .btn:hover, #grade-bar .btn:hover, #geometry-bar .btn:hover { background: #fff; }
@@ -2046,7 +2062,9 @@ body.fullscreen #viewport { bottom: 0; }
 /* 9 个工具按钮：成组排列，选中态沿用橙色高亮 */
 .liquify-tools {
     display: inline-block;
+    height: 26px;
     margin-right: 6px;
+    line-height: 0;
     vertical-align: middle;
     white-space: nowrap;
 }
@@ -2376,28 +2394,41 @@ body.fullscreen #viewport { bottom: 0; }
     padding-right: 6px;
 }
 #grade-bar-hint { margin-right: 8px; }
+/* 按钮组里的空白文本会把行盒撑高，固定成按钮本身的高度，整组就和其他按钮同高对齐 */
+#grade-bar .retouch-presets {
+    height: 22px;
+    line-height: 0;
+    vertical-align: middle;
+}
 /* 通透模式：四个单选按钮，同一时间只有一个高亮 */
-#grade-mode-group { margin-right: 10px; }
-#grade-mode-group > span:first-child { margin-right: 4px; }
-#grade-mode-group .grade-mode-btn {
+.grade-mode-group { margin-right: 10px; }
+.grade-mode-group > span:first-child {
+    display: inline-block;
+    height: 22px;
+    margin-right: 4px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+.grade-mode-group .grade-mode-btn {
     margin: 0 2px 0 0;
-    padding: 2px 8px;
+    padding: 0 8px;
     font-size: 12px;
     vertical-align: middle;
 }
 /* 特殊模式类型（天空 / 皮肤 / 水面的子类型）：只在对应模式下出现，和模式一样单选。
    按钮由 grade.js 按当前方案动态生成，避免在 HTML 里堆三套。 */
 #grade-special-group { margin-right: 10px; }
-#grade-special-group > span:first-child { margin-right: 4px; color: #777; }
-#grade-special-group .grade-special-btn {
-    margin: 0 2px 0 0;
-    padding: 2px 6px;
-    font-size: 12px;
+#grade-special-group > span:first-child {
+    display: inline-block;
+    height: 22px;
+    margin-right: 4px;
+    color: #777;
+    line-height: 22px;
     vertical-align: middle;
 }
-#grade-special-group #grade-special-region {
-    margin-left: 4px;
-    padding: 2px 6px;
+#grade-special-group .grade-special-btn {
+    margin: 0 2px 0 0;
+    padding: 0 6px;
     font-size: 12px;
     vertical-align: middle;
 }
@@ -2501,7 +2532,7 @@ body.fullscreen #viewport { bottom: 0; }
 #grade-cast-remove-row .grade-rm-m { color: #a03aa0; }
 #grade-cast-remove-row .grade-rm-y { color: #a07a00; }
 #grade-cast-remove-row .btn {
-    padding: 2px 10px;
+    padding: 0 10px;
     background: rgba(255, 255, 255, 0.9);
     border-color: rgba(0, 0, 0, 0.24);
     font-size: 12px;
@@ -2509,7 +2540,7 @@ body.fullscreen #viewport { bottom: 0; }
 #grade-tone-size-val { width: 38px; }
 /* 打光行的撤销 / 清除是按钮，和滑块拉开一点距离，避免看起来像行尾文字 */
 #grade-light-row .btn {
-    padding: 2px 10px;
+    padding: 0 10px;
     background: rgba(255, 255, 255, 0.9);
     border-color: rgba(0, 0, 0, 0.24);
     font-size: 12px;

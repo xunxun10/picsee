@@ -172,7 +172,6 @@
     let specialLabel = null
     let specialBtnWrap = null
     let specialBtns = []
-    let specialRegionBtn = null
     let regionBtn = null
     let regionRow = null
     let regionHint = null
@@ -274,7 +273,9 @@
     let maskAlpha = null           // 蒙版透明度（= 减弱量 0..255），和画布同尺寸
     let maskImg = null             // 写回画布用的 ImageData（只改 alpha 通道）
     let maskBase = null            // 这一笔开始时的蒙版快照：新的一笔从它往上累加
-    let maskCov = null             // 这一笔的笔刷覆盖（0..255，同一处取最大值，笔内不重复叠加）
+    let maskAcc = null             // 这一笔累计的笔刷覆盖：同一处反复涂过按次数累加
+    let maskPrev = null            // 上一笔刷点在各像素的覆盖：只在覆盖上升时累计，保留径向羽化形状
+    let maskTouched = null         // 涂抹过的区域（0/255），显示蒙版时加强到 0 也仍能看到
     let maskPending = null         // 还没写回画布的涂抹矩形
     let maskScratchA = null        // 「均匀」用的临时缓冲（横向 / 纵向平均）
     let maskScratchB = null
@@ -1037,7 +1038,7 @@
             const y = geom.oy + toneCursorNorm.nv * geom.ih
             const scale = W > 0 ? geom.iw / W : 1
             const r = Math.max(3, toneSize * 0.5 * scale)
-            const inner = Math.max(1, r * (1 - clamp(toneFeather, 0, 100) / 100 * 0.95))
+            const inner = Math.max(1, featherInner(r, toneFeather))
             const mode = toneStroke ? toneStroke.mode : effectiveToneMode()
             const color = mode === 'darken' ? 'rgba(120, 190, 255, 0.98)' : 'rgba(255, 220, 120, 0.98)'
             ctx.beginPath()
@@ -1071,7 +1072,7 @@
             const y = geom.oy + maskCursorNorm.nv * geom.ih
             const scale = W > 0 ? geom.iw / W : 1
             const r = Math.max(3, brushSize * 0.5 * scale)
-            const inner = Math.max(1, r * (1 - clamp(brushFeather, 0, 100) / 100 * 0.95))
+            const inner = Math.max(1, featherInner(r, brushFeather))
             const mode = maskStroke ? maskStroke.mode : effectiveMaskMode()
             const color = mode === 'even'
                 ? 'rgba(150, 240, 140, 0.98)'
@@ -1107,7 +1108,7 @@
             const y = geom.oy + regionCursorNorm.nv * geom.ih
             const scale = W > 0 ? geom.iw / W : 1
             const r = Math.max(3, regionBrushSize * 0.5 * scale)
-            const inner = Math.max(1, r * (1 - clamp(regionBrushFeather, 0, 100) / 100 * 0.95))
+            const inner = Math.max(1, featherInner(r, regionBrushFeather))
             const mode = effectiveRegionMode() || regionEditMode
             const color = mode === 'erase'
                 ? 'rgba(255, 120, 110, 0.98)'
@@ -1414,9 +1415,10 @@
 
     // ===== 减弱蒙版 =====
     // 蒙版和底图同比例（长边最多 MASK_MAX），只存透明度 = 「回到原图的比例」。
-    // 每一笔往蒙版里写入一份固定的强度（默认 15%），所以：
-    //   - 同一笔里反复经过同一处不叠加（笔刷覆盖取这一笔的最大值）；
-    //   - 松开再涂一笔会继续累加（15% 涂 4 笔约 60%），涂满为止；
+    // 每一遍涂过往蒙版里写入一份固定的强度（默认 15%），所以：
+    //   - 同一处反复涂过会持续累加（15% 涂 4 遍约 60%），按住不用松开也会累加；
+    //   - 笔刷沿路径按 12% 半径采样，每个笔刷点按间距归一化，涂一遍只推一档，
+    //     不会因为同一条路径上的笔刷点重叠而一次推满；
     //   - 不同区域天然可以有不同减弱量，不再被全局滑块一刀切。
     // 「强度」滑块只影响之后的新笔迹，已经涂好的部分保持原样。
     // 笔刷内圈实心、外圈线性羽化；「加强」是同一份强度往回减（线性擦除，不是乘性）。
@@ -1425,9 +1427,22 @@
     }
 
     function featherInner(rad, feather) {
-        // 羽化 0 也保留一点软边，避免出现生硬锯齿；羽化 100 几乎从中心开始衰减
+        // 主体范围随羽化值非线性收窄：默认 70 仍保留约 2/3 半径的实心主体，
+        // 只有外侧一段柔和过渡；羽化 100 才从中心附近开始衰减。
         const f = clamp(feather == null ? brushFeather : feather, 0, 100) / 100
-        return Math.max(0.05, 1 - f * 0.95) * rad
+        return Math.max(0.05, 1 - 0.95 * f * f * f) * rad
+    }
+
+    // 径向羽化曲线：内圈满强度，外圈 smoothstep 过渡到 1，不会只中心生效
+    function brushFalloff(t) {
+        return 1 - t * t * (3 - 2 * t)
+    }
+
+    function brushCoverage(dist, rad, inner) {
+        if (!(dist < rad)) return 0
+        if (dist <= inner) return 1
+        const t = (dist - inner) / Math.max(1e-4, rad - inner)
+        return t >= 1 ? 0 : brushFalloff(t)
     }
 
     function ensureMaskCanvas() {
@@ -1456,7 +1471,9 @@
         maskCtx.clearRect(0, 0, w, h)
         maskAlpha = new Uint8ClampedArray(w * h)
         maskBase = new Uint8ClampedArray(w * h)
-        maskCov = new Uint8Array(w * h)
+        maskAcc = new Float32Array(w * h)
+        maskPrev = new Uint8Array(w * h)
+        maskTouched = new Uint8Array(w * h)
         maskImg = maskCtx.createImageData(w, h)
         maskPending = null
         maskNeedsFullUpload = true
@@ -1464,15 +1481,15 @@
         return true
     }
 
-    // 把一个笔刷点写进蒙版。覆盖取「这一笔内的最大值」，所以同一笔刷过同一处只算一次；
-    // 数值上等于 maskBase 加上（加强则是减去）一份 strength × 覆盖。
+    // 把一个笔刷点写进蒙版：像素覆盖比上一次更高时，把上升的差值累加进 maskAcc。
+    // 顺着路径涂一遍，上升量正好汇成该像素离路径的径向覆盖（保留完整羽化范围）；
+    // 掉头再涂一遍会再次上升，所以按住反复涂抹会继续累加，不会沿途重复叠乘。
     function applyMaskDab(mx, my, stroke, sign) {
         if (!maskAlpha || !(stroke.rad > 0)) return null
         if (stroke.mode === 'even') return evenMaskDab(mx, my, stroke)
-        if (!maskBase || !maskCov) return null
+        if (!maskBase || !maskAcc || !maskPrev) return null
         const rad = stroke.rad
         const inner = featherInner(rad, stroke.feather)
-        const soft = Math.max(1e-4, rad - inner)
         const amount = clamp(stroke.strength == null ? 1 : stroke.strength, 0, 1) * 255
         if (!(amount > 0)) return null
         const r2 = rad * rad
@@ -1494,11 +1511,19 @@
                 const dx = x + 0.5 - mx
                 const dist = Math.sqrt(dx * dx + dy2)
                 if (dist >= rad) continue
-                const cov = dist <= inner ? 255 : (((1 - (dist - inner) / soft) * 255 + 0.5) | 0)
-                if (cov <= maskCov[p]) continue
-                maskCov[p] = cov
-                const v = maskBase[p] + sign * amount * cov / 255
-                maskAlpha[p] = v < 0 ? 0 : (v > 255 ? 255 : v)
+                const cov = brushCoverage(dist, rad, inner)
+                if (!(cov > 0)) continue
+                const covByte = (cov * 255 + 0.5) | 0
+                const prev = maskPrev[p]
+                if (covByte > prev) {
+                    maskPrev[p] = covByte
+                    maskAcc[p] += (covByte - prev) / 255
+                    const v = maskBase[p] + sign * amount * maskAcc[p]
+                    maskAlpha[p] = v < 0 ? 0 : (v > 255 ? 255 : v)
+                } else if (covByte < prev) {
+                    maskPrev[p] = covByte
+                }
+                if (maskAlpha[p] > 0 && maskTouched) maskTouched[p] = 1
             }
         }
         return { x0, y0, x1, y1 }
@@ -1511,7 +1536,6 @@
         const rad = stroke.rad
         if (!(rad > 0) || !maskAlpha) return null
         const inner = featherInner(rad, stroke.feather)
-        const soft = Math.max(1e-4, rad - inner)
         const br = Math.max(1, Math.round(rad * EVEN_BLEND_RADIUS))
         const dx0 = Math.max(0, Math.floor(mx - rad))
         const dx1 = Math.min(maskW - 1, Math.ceil(mx + rad))
@@ -1561,11 +1585,12 @@
                 const dx = x + 0.5 - mx
                 const dist = Math.sqrt(dx * dx + dy2)
                 if (dist >= rad) continue
-                const cov = dist <= inner ? 1 : 1 - (dist - inner) / soft
+                const cov = brushCoverage(dist, rad, inner)
                 if (!(cov > 0)) continue
                 const target = b[brow + x]
                 const w = cov * EVEN_BLEND_MIX
                 maskAlpha[p] = maskAlpha[p] + (target - maskAlpha[p]) * w
+                if (maskAlpha[p] > 0 && maskTouched) maskTouched[p] = 1
             }
         }
         return { x0: dx0, y0: dy0, x1: dx1, y1: dy1 }
@@ -1594,8 +1619,14 @@
         const d = maskImg.data
         for (let y = y0; y <= y1; y++) {
             let p = y * maskW + x0
-            let o = p * 4 + 3
-            for (let x = x0; x <= x1; x++, p++, o += 4) d[o] = maskAlpha[p]
+            let o = p * 4
+            for (let x = x0; x <= x1; x++, p++, o += 4) {
+                const touched = maskTouched && maskTouched[p] ? 255 : 0
+                d[o] = touched
+                d[o + 1] = touched
+                d[o + 2] = touched
+                d[o + 3] = maskAlpha[p]
+            }
         }
         maskCtx.putImageData(maskImg, 0, 0, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
     }
@@ -1652,6 +1683,7 @@
     // 松开 Shift 时如果正在涂抹，保持这一笔开始时的方向，避免画到一半突然反转
     function beginMaskStroke(e) {
         if (!maskCtx || !maskMode) return false
+        if (maskStroke) endMaskStroke()
         const p = normFromClient(e)
         if (!p) return false
         const mode = effectiveMaskMode()
@@ -1663,17 +1695,21 @@
         }
         e.preventDefault()
         maskPointerId = e.pointerId
+        const rad = Math.max(0.75, brushSize * 0.5 * maskScale())
+        const spacing = Math.max(1, rad * 0.12)
         maskStroke = {
             mode,
-            rad: Math.max(0.75, brushSize * 0.5 * maskScale()),
+            rad,
             feather: brushFeather,
             strength,
+            spacing,
             points: [],
         }
         if (mode !== 'even') {
-            // 这一笔从现在这张蒙版往上累加：笔内去重，笔与笔之间叠加
+            // 这一笔从现在这张蒙版往上累加：同一处反复涂过会继续累加
             maskBase.set(maskAlpha)
-            maskCov.fill(0)
+            maskAcc.fill(0)
+            maskPrev.fill(0)
         }
         maskPending = null
         maskStrokes.push(maskStroke)
@@ -1713,7 +1749,7 @@
         const dx = mx - maskLastPoint.x
         const dy = my - maskLastPoint.y
         const dist = Math.sqrt(dx * dx + dy * dy)
-        const spacing = Math.max(1, maskStroke.rad * 0.12)
+        const spacing = maskStroke.spacing || Math.max(1, maskStroke.rad * 0.12)
         if (dist < spacing) return true
         const steps = Math.floor(dist / spacing)
         const ux = dx / dist
@@ -1753,7 +1789,9 @@
         maskPainted = false
         maskPending = null
         if (maskAlpha) maskAlpha.fill(0)
-        if (maskCov) maskCov.fill(0)
+        if (maskAcc) maskAcc.fill(0)
+        if (maskPrev) maskPrev.fill(0)
+        if (maskTouched) maskTouched.fill(0)
         if (maskCtx && maskCanvas) maskCtx.clearRect(0, 0, maskW, maskH)
         maskDirty = null
         maskNeedsFullUpload = true
@@ -1773,11 +1811,13 @@
     function rebuildMask() {
         if (!maskAlpha) return
         maskAlpha.fill(0)
-        maskCov.fill(0)
+        maskAcc.fill(0)
+        if (maskTouched) maskTouched.fill(0)
         for (const s of maskStrokes) {
             // 每一笔都从「落笔之前」的蒙版往上累加，重现当时的叠加顺序
             maskBase.set(maskAlpha)
-            maskCov.fill(0)
+            maskAcc.fill(0)
+            maskPrev.fill(0)
             const sign = s.mode === 'strengthen' ? -1 : 1
             for (const pt of s.points) applyMaskDab(pt.x, pt.y, s, sign)
         }
@@ -2013,7 +2053,6 @@
         if (!toneData || !(stroke.rad > 0)) return null
         const rad = stroke.rad
         const inner = featherInner(rad, stroke.feather)
-        const soft = Math.max(1e-4, rad - inner)
         const amount = clamp(stroke.flow, 0, 255)
         if (!(amount > 0)) return null
         const r2 = rad * rad
@@ -2035,7 +2074,7 @@
                 const dx = x + 0.5 - mx
                 const dist = Math.sqrt(dx * dx + dy2)
                 if (dist >= rad) continue
-                const cov = dist <= inner ? 1 : Math.max(0, 1 - (dist - inner) / soft)
+                const cov = brushCoverage(dist, rad, inner)
                 if (!(cov > 0)) continue
                 const v = toneData[p] + sign * amount * cov
                 toneData[p] = v < 0 ? 0 : (v > 255 ? 255 : v)
@@ -2380,6 +2419,8 @@
     // ===== 覆盖层指针（打光 / 减弱蒙版 / 明暗笔刷 / 空格拖动） =====
     function onOverlayDown(e) {
         if (!active || !enabled || e.button !== 0) return
+        // 以指针事件的 Shift 状态为准，避免按键状态残留把加强 / 减弱方向带反
+        if (typeof e.shiftKey === 'boolean' && e.shiftKey !== shiftDown) shiftDown = e.shiftKey
         if (spaceDown) {
             overlayPan = { x: e.clientX, y: e.clientY }
             e.preventDefault()
@@ -3307,10 +3348,6 @@
             regionBtn.classList.toggle('on', on)
             regionBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
         }
-        if (specialRegionBtn) {
-            specialRegionBtn.classList.toggle('on', regionToolOpen)
-            specialRegionBtn.setAttribute('aria-pressed', regionToolOpen ? 'true' : 'false')
-        }
         if (regionAddBtn) {
             const on = regionToolOpen && regionEditMode === 'add'
             regionAddBtn.classList.toggle('on', on)
@@ -3380,7 +3417,7 @@
             if (maskMode) setMaskMode(null)
             if (maskView) setMaskView(false)
             if (castOpen || castPick) closeCastRow()
-            // 特殊模式下参数行要留着：用户刚选完模式，就能在第二行直接看到选区按钮和类型
+            // 特殊模式下参数行要留着：用户刚选完模式，就能在第二行直接看到类型按钮
             if (!specialCfg() && clarityOpen) setClarityOpen(false)
             if (!regionCanvas) detectRegion()
             if (!regionEditMode) regionEditMode = 'add'
@@ -3523,23 +3560,33 @@
     }
 
     // 补选 / 去除：直接把笔刷圈内写成 255 / 0，边缘按羽化过渡。
-    // 加强 / 减弱：以「这一笔开始前」的选区为基准，按「强度 × 覆盖」往 255 / 0 推；
-    //   同一笔里反复经过同一处只算一次（取这一笔的最大覆盖），松开再涂一笔才继续累加。
-    //   早先是逐点读画布再乘性衰减，笔迹沿路径每 12% 半径采样一次，同一像素一笔内会被
-    //   叠十几下，30% 的「减弱」也会瞬间变成 0——看起来和「去除」一样，加强则瞬间顶到 255。
+    // 加强 / 减弱：以「这一笔开始前」的选区为基准，按「强度 × 累计覆盖」往 255 / 0 推；
+    //   像素覆盖比上一笔刷点更高时把上升量记入累计，顺着路径涂一遍正好得到径向覆盖，
+    //   掉头再涂一遍会再次上升，所以按住反复涂抹会继续累加，且保留整圈羽化范围。
     // 均匀：取笔刷范围内的平均值，再按覆盖混回去，抹平补选 / 去除留下的高低差。
     function applyRegionDab(mx, my, mode) {
         if (!regionCtx) return
-        const r = Math.max(2, regionBrushSize * 0.5 * regionScale())
-        const inner = Math.max(1, r * (1 - clamp(regionBrushFeather, 0, 100) / 100 * 0.95))
+        const st = (mode === 'strengthen' || mode === 'weaken') ? regionStroke : null
+        const strokeBased = !!(st && st.base && st.img && st.acc && st.prev)
+        const r = strokeBased ? st.rad : Math.max(2, regionBrushSize * 0.5 * regionScale())
+        const inner = strokeBased ? st.inner : Math.max(1, featherInner(r, regionBrushFeather))
         if (mode === 'add' || mode === 'erase') {
             const v = mode === 'erase' ? 0 : 255
-            const g = regionCtx.createRadialGradient(mx, my, inner, mx, my, r)
-            g.addColorStop(0, 'rgba(' + v + ',' + v + ',' + v + ',1)')
-            g.addColorStop(1, 'rgba(' + v + ',' + v + ',' + v + ',0)')
-            regionCtx.fillStyle = g
             regionCtx.beginPath()
             regionCtx.arc(mx, my, r, 0, Math.PI * 2)
+            if (!(r > inner + 0.01)) {
+                regionCtx.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')'
+                regionCtx.fill()
+                return
+            }
+            const g = regionCtx.createRadialGradient(mx, my, inner, mx, my, r)
+            const stops = 8
+            for (let i = 0; i <= stops; i++) {
+                const t = i / stops
+                const cov = brushFalloff(t)
+                g.addColorStop(t, 'rgba(' + v + ',' + v + ',' + v + ',' + cov + ')')
+            }
+            regionCtx.fillStyle = g
             regionCtx.fill()
             return
         }
@@ -3551,10 +3598,7 @@
         const bw = x1 - x0 + 1
         const bh = y1 - y0 + 1
         const r2 = r * r
-        const soft = Math.max(1e-4, r - inner)
-        const amt = clamp(regionBrushStrength, 0, 100) / 100
-        const st = (mode === 'strengthen' || mode === 'weaken') ? regionStroke : null
-        const strokeBased = !!(st && st.base && st.img && st.cov)
+        const amt = strokeBased ? st.amt : clamp(regionBrushStrength, 0, 100) / 100
         let img = null
         let d = null
         if (strokeBased) {
@@ -3595,23 +3639,26 @@
                 const dist2 = dx * dx + dy2
                 if (dist2 >= r2) { p += 4; continue }
                 const dist = Math.sqrt(dist2)
-                const cov = dist <= inner ? 1 : Math.max(0, 1 - (dist - inner) / soft)
-                if (cov <= 0) { p += 4; continue }
+                const cov = brushCoverage(dist, r, inner)
+                if (!(cov > 0)) { p += 4; continue }
                 if (strokeBased) {
-                    // 本笔内取最大覆盖：同一像素只按最深的那一次算，不会沿途累加
                     const idx = y * regionW + x
-                    const cov255 = (cov * 255 + 0.5) | 0
-                    if (cov255 > st.cov[idx]) {
-                        st.cov[idx] = cov255
+                    const covByte = (cov * 255 + 0.5) | 0
+                    const prev = st.prev[idx]
+                    if (covByte > prev) {
+                        st.prev[idx] = covByte
+                        st.acc[idx] += (covByte - prev) / 255
+                        const t = clamp(st.acc[idx] * amt, 0, 1)
                         const v = d[p]
-                        let nv = mode === 'strengthen'
-                            ? v + (255 - v) * cov * amt
-                            : v * (1 - cov * amt)
-                        nv = nv < 0 ? 0 : (nv > 255 ? 255 : nv)
+                        const nv = mode === 'strengthen'
+                            ? v + (255 - v) * t
+                            : v * (1 - t)
                         work[p] = nv
                         work[p + 1] = nv
                         work[p + 2] = nv
                         work[p + 3] = 255
+                    } else if (covByte < prev) {
+                        st.prev[idx] = covByte
                     }
                 } else {
                     const v = d[p]
@@ -3632,6 +3679,14 @@
         } catch (e) { /* 忽略 */ }
     }
 
+    function regionStrokeGeom() {
+        const raw = regionBrushSize * 0.5 * regionScale()
+        const rad = Math.max(2, raw)
+        const inner = Math.max(1, featherInner(rad, regionBrushFeather))
+        const spacing = Math.max(1, raw * 0.12)
+        return { rad, inner, spacing }
+    }
+
     function addRegionPoint(mx, my) {
         if (!regionStroke) return
         regionStroke.points.push({ x: mx, y: my })
@@ -3641,6 +3696,7 @@
 
     function beginRegionStroke(e) {
         if (!regionCtx || !regionToolOpen || !regionEditMode) return false
+        if (regionStroke) endRegionStroke()
         const p = normFromClient(e)
         if (!p) return false
         e.preventDefault()
@@ -3652,21 +3708,34 @@
             if (regionUndo.length > 12) regionUndo.shift()
         }
         const mode = effectiveRegionMode() || regionEditMode
-        regionStroke = { mode, points: [], last: null }
-        // 加强 / 减弱以这一笔开始前的选区为基准：笔内只认最大覆盖、不沿途累加，
-        // 松开后再涂一笔才继续往 100% / 0% 推。
+        const sx = p.nu * regionW
+        const sy = p.nv * regionH
+        const geom = regionStrokeGeom()
+        regionStroke = {
+            mode,
+            points: [],
+            last: null,
+            spacing: geom.spacing,
+            rad: geom.rad,
+            inner: geom.inner,
+            amt: clamp(regionBrushStrength, 0, 100) / 100,
+        }
+        // 加强 / 减弱以这一笔开始前的选区为基准，按累计覆盖往 100% / 0% 推；
+        // 同一处在一笔里反复涂过也会继续累加，不必松开重按。
         if (snap && (mode === 'strengthen' || mode === 'weaken')) {
             try {
                 regionStroke.base = snap
                 regionStroke.img = new ImageData(new Uint8ClampedArray(snap.data), regionW, regionH)
-                regionStroke.cov = new Uint8Array(regionW * regionH)
+                regionStroke.acc = new Float32Array(regionW * regionH)
+                regionStroke.prev = new Uint8Array(regionW * regionH)
             } catch (err) {
                 regionStroke.base = null
                 regionStroke.img = null
-                regionStroke.cov = null
+                regionStroke.acc = null
+                regionStroke.prev = null
             }
         }
-        addRegionPoint(p.nu * regionW, p.nv * regionH)
+        addRegionPoint(sx, sy)
         invalidateRegionTexture()
         setTouched(true)
         updateRegionUi()
@@ -3693,7 +3762,7 @@
         const dx = mx - regionStroke.last.x
         const dy = my - regionStroke.last.y
         const dist = Math.sqrt(dx * dx + dy * dy)
-        const spacing = Math.max(1, regionBrushSize * 0.5 * regionScale() * 0.12)
+        const spacing = regionStroke.spacing || Math.max(1, regionBrushSize * 0.5 * regionScale() * 0.12)
         if (dist < spacing) return true
         const steps = Math.floor(dist / spacing)
         const ux = dx / dist
@@ -4075,7 +4144,9 @@
         maskAlpha = null
         maskImg = null
         maskBase = null
-        maskCov = null
+        maskAcc = null
+        maskPrev = null
+        maskTouched = null
         maskPending = null
         maskScratchA = null
         maskScratchB = null
@@ -4323,7 +4394,6 @@
         specialGroup = el('grade-special-group')
         specialLabel = el('grade-special-label')
         specialBtnWrap = el('grade-special-btns')
-        specialRegionBtn = el('grade-special-region')
         regionBtn = el('grade-region')
         regionRow = el('grade-region-row')
         regionHint = el('grade-region-hint')
@@ -4437,10 +4507,6 @@
         if (regionBtn) {
             regionBtn.addEventListener('click', toggleEffectBrush)
             regionBtn.addEventListener('mousedown', (e) => e.preventDefault())
-        }
-        if (specialRegionBtn) {
-            specialRegionBtn.addEventListener('click', () => setRegionTool(!regionToolOpen))
-            specialRegionBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (regionAddBtn) {
             regionAddBtn.addEventListener('click', () => setRegionEditMode('add'))
@@ -4870,6 +4936,7 @@
             overlayPan = null
             if (maskStroke) endMaskStroke()
             if (toneStroke) endToneStroke()
+            if (regionStroke) endRegionStroke()
             maskCursorNorm = null
             toneCursorNorm = null
             updateOverlayState()

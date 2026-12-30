@@ -582,13 +582,16 @@ void main() {
         mask = clamp(texture(uMask, vec2(uv.x, 1.0 - uv.y)).a, 0.0, 1.0);
         c = mix(c, src.rgb, mask);
     }
-    if (uMaskView > 0.5 && mask > 0.001) {
+    if (uMaskView > 0.5) {
         // 和特殊模式选区保持一致：红色越深 = 该处调色效果越强。
-        // mask 是「回到原图的比例」，剩余效果 = 1 - mask；完全减弱处保留一点淡红，
-        // 方便看清涂过哪里，同时仍然明显比强效果区淡。
-        float painted = smoothstep(0.001, 0.03, mask);
-        float strength = 1.0 - mask;
-        c = mix(c, vec3(1.0, 0.30, 0.18), painted * (0.10 + 0.55 * strength));
+        // R 通道记录涂抹过的范围，alpha 是「回到原图的比例」；加强到 alpha=0 时
+        // 仍按涂抹范围显示深红，不会看起来像选区 / 蒙版被擦没了。
+        vec4 mt = texture(uMask, vec2(uv.x, 1.0 - uv.y));
+        float touched = clamp(mt.r, 0.0, 1.0);
+        if (touched > 0.001) {
+            float strength = 1.0 - clamp(mt.a, 0.0, 1.0);
+            c = mix(c, vec3(1.0, 0.30, 0.18), touched * (0.10 + 0.55 * strength));
+        }
     }
 
     fragColor = vec4(clamp(c, 0.0, 1.0), src.a);

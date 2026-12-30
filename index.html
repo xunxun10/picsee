@@ -45,16 +45,16 @@
     <!-- 筛选模式放大后的「还原大小」按钮 -->
     <div id="choose-restore" class="hidden">还原大小</div>
 
-    <!-- 内容编辑模式：左侧竖向图标切换子模式（标注 / 水印 / 填充 / 液化 / 磨皮 / 调色 / 构图），切换时各自的编辑数据都保留；
+    <!-- 内容编辑模式：左侧竖向图标按一般修图顺序切换子模式（构图 / 调色 / 液化 / 磨皮 / 填充 / 标注 / 水印），切换时各自的编辑数据都保留；
          子模式按钮下方是比对 edited.src 原图 / 统一保存 / 退出 -->
     <div id="edit-rail" class="hidden" role="group" aria-label="内容编辑">
-      <button class="edit-rail-btn" data-sub="draw" title="标注：在图片上画方框、圆形、直线、箭头或写文字" aria-label="标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
-      <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
-      <button class="edit-rail-btn" data-sub="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全" aria-label="内容填充"><svg class="ico"><use href="#ico-fill" /></svg></button>
+      <button class="edit-rail-btn" data-sub="geometry" title="构图：镜头畸变（可自动检测 / 拉线校畸）、拉线 / 滑块调平、裁切画面" aria-label="构图"><svg class="ico"><use href="#ico-geometry" /></svg></button>
+      <button class="edit-rail-btn" data-sub="grade" title="调色：通透去灰 / 去雾，亮度、对比度、饱和度、色温" aria-label="调色"><svg class="ico"><use href="#ico-grade" /></svg></button>
       <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻，以及人脸识别微调五官" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
       <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，自动做双曲线明暗均衡；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
-      <button class="edit-rail-btn" data-sub="grade" title="调色：通透去灰 / 去雾，亮度、对比度、饱和度、色温" aria-label="调色"><svg class="ico"><use href="#ico-grade" /></svg></button>
-      <button class="edit-rail-btn" data-sub="geometry" title="构图：镜头畸变（可自动检测 / 拉线校畸）、拉线 / 滑块调平、裁切画面" aria-label="构图"><svg class="ico"><use href="#ico-geometry" /></svg></button>
+      <button class="edit-rail-btn" data-sub="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全" aria-label="内容填充"><svg class="ico"><use href="#ico-fill" /></svg></button>
+      <button class="edit-rail-btn" data-sub="draw" title="标注：在图片上画方框、圆形、直线、箭头或写文字" aria-label="标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
+      <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
       <span class="edit-rail-sep" aria-hidden="true"></span>
       <button class="edit-rail-btn edit-rail-compare" id="edit-compare" title="比对 edited.src 里的编辑前原图与当前内容（点击切换，或按住单键 O 查看、松开返回）" aria-label="比对编辑前原图" aria-pressed="false"><svg class="ico"><use href="#ico-compare" /></svg></button>
       <button class="edit-rail-btn edit-rail-save" id="edit-save" title="保存内容编辑结果（Enter / Ctrl+S，按原图分辨率写回原图位置，原图备份到 edited.src 文件夹）" aria-label="保存内容编辑结果"><svg class="ico"><use href="#ico-save" /></svg></button>
@@ -547,7 +547,7 @@
          通透第二行是模式单选 + 特殊类型 + 总强度，第三行是黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温滑块，
          点「通透」才展开，选模式后出效果；特殊模式进入时自动打开选区笔刷 -->
     <div id="grade-bar" class="hidden">
-      <span id="grade-bar-hint" title="按住拖动操作条，双击回到顶部居中">调色</span>
+      <span id="grade-bar-hint" title="按住拖动操作条，双击回到顶部居中 · 快捷键：W 去偏色 · 1 提亮 · 2 压暗 · 空格对比">调色</span>
       <span class="retouch-presets" role="group" aria-label="调色工具">
         <button class="btn" id="grade-auto" aria-pressed="false" title="通透：去灰 / 去雾模块（把灰蒙蒙的画面拉开层次、看得更透）。点一下展开第二行的模式（七选一）与总强度、第三行的去灰 / 亮度 / 对比 / 饱和 / 色温滑块；先选模式，效果才会按模式给出来，之后可以继续拖滑块微调；再点一次收起参数（效果保留）">通透</button>
         <button class="btn" id="grade-cast" aria-pressed="false" title="修正偏色：点开参数后，按「自动」由程序估计并中和整体色偏（偏暖 / 偏冷 / 偏绿），或用「吸管」点一块本该是白 / 灰的地方手动校正；也可按色相手动去掉偏红 / 偏绿 / 偏蓝 / 偏青 / 偏品 / 偏黄（W）">去偏色</button>
@@ -573,17 +573,15 @@
           <button type="button" class="btn grade-mode-btn" data-mode="skin" role="radio" aria-checked="false" title="皮肤：先用肤色范围快速识别，再由本地人脸关键点 + 人物范围精修出脸 / 脖子 / 手，只在这块区域轻提曝光、压高光、橙色降饱和提亮；保留皮肤纹理，不把毛孔放大">皮肤</button>
           <button type="button" class="btn grade-mode-btn" data-mode="water" role="radio" aria-checked="false" title="水面：自动识别水面 / 倒影，只在这块区域去灰、净化水色、远处轻压曝光；保留波光和主体倒影">水面</button>
         </span>
-        <span class="retouch-field grade-special-group hidden" id="grade-special-group" role="group" aria-label="特殊模式类型与选区">
+        <span class="retouch-field grade-special-group hidden" id="grade-special-group" role="group" aria-label="特殊模式类型">
           <span id="grade-special-label">类型</span>
           <span id="grade-special-btns" role="radiogroup" aria-label="特殊模式类型"></span>
-          <button type="button" class="btn" id="grade-special-region" aria-pressed="false" title="选区：在当前特殊模式里直接打开补选 / 去除 / 加强 / 减弱 / 均匀笔刷，不用先离开模式；自动识别不准时先把选区修好，再拖下面的滑块">选区</button>
         </span>
         <label class="retouch-field" title="总强度：按比例缩放这一组的全部调整（黑白场、去灰、曲线、亮度、对比、饱和、色温）；天空 / 皮肤 / 水面模式下连配方里的选区 HSL、高光 / 阴影、纹理、降噪、选区曝光一起缩放。100 为各滑块当前值的完整效果，0 为完全关闭；把滑块调低不会丢参数，调回来即可恢复">
           <span>总强度</span>
           <input type="range" id="grade-amount" min="0" max="100" step="1" value="100" aria-label="通透总强度">
           <span class="retouch-val" id="grade-amount-val">100</span>
         </label>
-        <span class="retouch-tip">W 去偏色 · 1 / 2 明暗 · 空格对比</span>
       </div>
       <div class="retouch-row hidden" id="grade-param-row">
         <label class="retouch-field" title="黑场：暗部裁掉多少。100 为按住 Alt 拖黑色色阶、停在刚出现第一处黑点时的位置（亮度 0.4% 分位）；调低保留更多暗部，0 为不拉黑场">
@@ -702,7 +700,7 @@
           <input type="range" id="grade-tone-size" min="20" max="1200" step="10" value="260" aria-label="明暗笔刷大小">
           <span class="retouch-val" id="grade-tone-size-val">260</span>
         </label>
-        <label class="retouch-field" title="羽化：0 边缘较实，100 几乎从笔刷中心就开始柔和过渡；默认 70">
+        <label class="retouch-field" title="羽化：0 边缘较实，100 几乎从笔刷中心就开始柔和过渡；默认 70 时内圈约 2/3 半径保持满强度，外圈 1/3 柔和过渡">
           <span>羽化</span>
           <input type="range" id="grade-tone-feather" min="0" max="100" step="1" value="70" aria-label="明暗羽化">
           <span class="retouch-val" id="grade-tone-feather-val">70</span>
@@ -771,12 +769,12 @@
           <input type="range" id="grade-mask-size" min="20" max="1200" step="10" value="300" aria-label="笔刷大小">
           <span class="retouch-val" id="grade-mask-size-val">300</span>
         </label>
-        <label class="retouch-field" title="羽化：0 边缘较实，100 几乎从笔刷中心就开始柔和过渡；默认 70">
+        <label class="retouch-field" title="羽化：0 边缘较实，100 几乎从笔刷中心就开始柔和过渡；默认 70 时内圈约 2/3 半径保持满强度，外圈 1/3 柔和过渡">
           <span>羽化</span>
           <input type="range" id="grade-mask-feather" min="0" max="100" step="1" value="70" aria-label="羽化">
           <span class="retouch-val" id="grade-mask-feather-val">70</span>
         </label>
-        <label class="retouch-field" title="强度：每一笔写入的减弱量，默认 15（涂一笔减弱 15%）；同一处重复涂抹会累加，涂满后完全回到原图；只影响之后的新笔迹，已涂好的部分不变">
+        <label class="retouch-field" title="强度：每一遍写入的减弱量，默认 15（涂一遍减弱 15%）；同一处反复涂抹会累加（按住不用松开也会累加），涂满后完全回到原图；只影响之后的新笔迹，已涂好的部分不变">
           <span>强度</span>
           <input type="range" id="grade-mask-strength" min="0" max="100" step="1" value="15" aria-label="减弱强度">
           <span class="retouch-val" id="grade-mask-strength-val">15</span>
@@ -799,12 +797,12 @@
           <input type="range" id="grade-region-size" min="20" max="1200" step="10" value="300" aria-label="选区笔刷大小">
           <span class="retouch-val" id="grade-region-size-val">300</span>
         </label>
-        <label class="retouch-field" title="选区羽化：边缘从笔刷中心开始向外过渡，越大越柔和；修地平线 / 发丝时调大，补小块时调小">
+        <label class="retouch-field" title="选区羽化：内圈保持满强度，只在笔刷外缘一段柔和过渡，越大过渡带越宽；修地平线 / 发丝时调大，补小块时调小">
           <span>羽化</span>
           <input type="range" id="grade-region-feather" min="0" max="100" step="1" value="70" aria-label="选区羽化">
           <span class="retouch-val" id="grade-region-feather-val">70</span>
         </label>
-        <label class="retouch-field" title="加强 / 减弱每笔的幅度：30 表示一次把选区强度往目标方向推 30%，只影响之后的新笔迹">
+        <label class="retouch-field" title="加强 / 减弱每遍的幅度：30 表示每涂过一遍把选区强度往目标方向推 30%，同一处按住反复涂抹会继续累加；只影响之后的新笔迹">
           <span>强度</span>
           <input type="range" id="grade-region-strength" min="0" max="100" step="1" value="30" aria-label="选区加强减弱强度">
           <span class="retouch-val" id="grade-region-strength-val">30</span>
@@ -925,10 +923,10 @@
     <div class="cm-item" data-cmd="drawline">添加标注</div>
     <div class="cm-item" data-cmd="watermark">添加水印</div>
     <div class="cm-item" data-cmd="inpaint">内容填充</div>
-    <div class="cm-item" data-cmd="geometry">构图</div>
-    <div class="cm-item" data-cmd="grade">调色</div>
-    <div class="cm-item cm-parent">人像修复<span class="cm-arrow">&gt;</span>
+    <div class="cm-item cm-parent">修图美化<span class="cm-arrow">&gt;</span>
       <div class="cm-sub">
+        <div class="cm-item" data-cmd="geometry">构图</div>
+        <div class="cm-item" data-cmd="grade">调色</div>
         <div class="cm-item" data-cmd="liquify">液化修复</div>
         <div class="cm-item" data-cmd="retouch">人像磨皮</div>
       </div>
@@ -1535,7 +1533,7 @@
 
           <div class="help-item">
             <div class="help-item-title">比对编辑前原图</div>
-            <p>相框 / 原图模式下按住 <kbd>O</kbd> 会把同目录 <code>edited.src</code> 里保存前备份的原图盖到当前画面上，松开立即返回；放大、旋转、拖动时比对层跟着一起变。没有备份（还没用内容编辑保存过）时会给出提示。在文字框 / 下拉框里 <kbd>O</kbd> 仍是普通输入。</p>
+            <p>相框 / 原图模式下按住 <kbd>空格</kbd> 会把同目录 <code>edited.src</code> 里保存前备份的原图盖到当前画面上，松开立即返回；放大、旋转、拖动时比对层跟着一起变。没有备份（还没用内容编辑保存过）时会给出提示。GIF 动图仍保留 <kbd>空格</kbd> 播放 / 暂停。在文字框 / 下拉框里 <kbd>空格</kbd> 仍是普通输入。</p>
           </div>
 
           <div class="help-item">
@@ -1564,8 +1562,8 @@
 
           <div class="help-item">
             <div class="help-item-title">进入与切换</div>
-            <p>右键「添加标注」「添加水印」「内容填充」「构图」「调色」「人像修复 → 液化修复 / 人像磨皮」进入同一个「内容编辑」模式，并切到对应的子模式；水印和填充也可点状态栏左侧图标或底部工具栏进入。仅相框 / 原图模式可用。</p>
-            <p>左侧图标列从上到下为标注、水印、填充、液化、磨皮、调色、构图，点图标即可互相切换。切换时已做的效果会合并到底图，来回切换不会丢失，但合并后不能再单独撤销。</p>
+            <p>右键「添加标注」「添加水印」「内容填充」「修图美化 → 构图 / 调色 / 液化修复 / 人像磨皮」进入同一个「内容编辑」模式，并切到对应的子模式；水印和填充也可点状态栏左侧图标或底部工具栏进入。仅相框 / 原图模式可用。</p>
+            <p>左侧图标列从上到下按一般修图顺序排列：构图、调色、液化、磨皮、填充、标注、水印，点图标即可互相切换。切换时已做的效果会合并到底图，来回切换不会丢失，但合并后不能再单独撤销。</p>
           </div>
 
           <div class="help-item">
@@ -1645,7 +1643,7 @@
             <p><b>皮肤模式</b>：选「皮肤」后，先用肤色范围（YCbCr 的 Cb / Cr 椭圆）快速选一版，随后在后台复用液化 / 磨皮的人脸关键点生成精确的「面部皮肤」蒙版（自动挖掉眼睛、眉毛、嘴唇），再用语义分割的人物范围补上脖子、肩膀和手，木头 / 米色墙面不会被选进来。羽化后只在这块蒙版里轻提曝光（约 +0.08EV）、对比 +8、压高光 -16、提阴影 +6，橙色降饱和 / 提亮，红色轻降；清晰度只给很低的局部对比，保留皮肤纹理，不把毛孔放大。面部还会用同一份关键点自动做减淡 / 加深：额头、鼻梁、颧骨、下巴轻提，下颌线、太阳穴、脸颊外缘轻压，找回面部体积；眼睛单独提亮眼白、增加虹膜 / 睫毛对比。减淡 / 加深只乘皮肤选区，眼睛不受选区影响（肤色蒙版本来就把眼睛挖掉了），力度同样随「总强度」缩放。第二行会出现「皮肤范围」：<b>自动</b>按覆盖面积选择面部 / 身体力度，也可以手动指定<b>面部</b> / <b>身体</b>。头发、眼睛、嘴唇被误选时，用「选区 → 去除」笔刷擦掉。</p>
             <p><b>水面模式</b>：选「水面」后，先用蓝 / 青色调、较低位置和明亮低饱和反光找出一版，绿色植被和暖色地面会扣权重；随后本地语义分割模型在后台精修，湖面 / 河面 / 泳池会整块保留，岸边、桥和倒影主体分得更干净。第二行会出现「水面类型」：<b>自动</b>按绿色 / 黄色占比和反光比例判断，也可以手动指定<b>清水</b> / <b>浑水</b> / <b>倒影</b>。清水去灰 + 对比 + 蓝青降明度，保留波光；浑水多去一点朦胧、降绿黄饱和，避免脏绿脏黄；倒影力度更轻、少压高光，保留主体倒影的反光质感。</p>
             <p><b>本地识别与加载</b>：天空 / 水面 / 皮肤的精修都在本机完成，不联网。模型只在第一次进入特殊模式时加载（约 15 MB，按画面缓存），正常看图、普通调色、通透参数都不会触发；老设备或模型不可用时自动退回颜色法的选区，功能不受影响。</p>
-            <p><b>选区 / 效果蒙版</b>：第一行的「选区」是统一入口。普通模式下它打开减弱蒙版笔刷（加强 / 减弱 / 均匀）；天空 / 皮肤 / 水面模式下它打开选区笔刷，<b>补选</b>（绿）把涂到处加入选区、<b>去除</b>（红）把涂到处移出选区、<b>加强 / 减弱</b>把选区强度往 100% / 0% 推（一笔推一档，笔内不叠加）、<b>均匀</b>把补选 / 去除留下的高低差抹成平滑过渡；边缘都按「羽化」过渡；选区外轮廓另有一层自动羽化（只柔化「选区 ↔ 非选区」这条外边，内侧多个笔迹的交接不会被抹平）。选区本身就是特殊模式的效果蒙版：选区外 <code>gw = 0</code>，所有特殊模式调整都不生效，所以加强 / 减弱和普通模式的减弱蒙版是同一套思路，只是作用在选区上；普通模式仍然保留减弱蒙版，它乘在整张效果的最后，显示时同样按「红色越深 = 该处调色效果越强（减弱越少）」给出透明度。</p>
+            <p><b>选区 / 效果蒙版</b>：第一行的「选区」是统一入口。普通模式下它打开减弱蒙版笔刷（加强 / 减弱 / 均匀）；天空 / 皮肤 / 水面模式下它打开选区笔刷，<b>补选</b>（绿）把涂到处加入选区、<b>去除</b>（红）把涂到处移出选区、<b>加强 / 减弱</b>把选区强度往 100% / 0% 推（每涂过一遍推一档，同一处按住反复涂抹也会继续累加，不必松开重按）、<b>均匀</b>把补选 / 去除留下的高低差抹成平滑过渡；边缘都按「羽化」过渡；选区外轮廓另有一层自动羽化（只柔化「选区 ↔ 非选区」这条外边，内侧多个笔迹的交接不会被抹平）。选区本身就是特殊模式的效果蒙版：选区外 <code>gw = 0</code>，所有特殊模式调整都不生效，所以加强 / 减弱和普通模式的减弱蒙版是同一套思路，只是作用在选区上；普通模式仍然保留减弱蒙版，它乘在整张效果的最后，显示时同样按「红色越深 = 该处调色效果越强（减弱越少）」给出透明度。</p>
             <p><b>进入特殊模式先修选区</b>：选「天空 / 皮肤 / 水面」后，选区笔刷会自动打开并默认叠加显示当前蒙版，行首提示常驻覆盖率和「自动 / 手动」；特殊模式类型按钮旁边也有一个「选区」按钮，随时可以重新打开，不用先离开模式。修好后再点一次「选区」收起笔刷、调第三行的滑块；<b>显示</b>只控制红色遮罩是否叠加，不会退出笔刷或清空当前补选 / 去除 / 加强 / 减弱，可以边看边涂；红色越深 = 该处效果越强（选区权重越高），减弱 / 羽化过的边缘偏淡。「撤销」回退一笔，「恢复自动」清掉手动修改，「重新识别」按当前底图重跑一次。特殊模式的效果在进入模式时就已经套在画面上，所以不管有没有手动改过选区，切换模式或退出调色前都会弹窗确认「丢弃效果 / 应用并继续 / 取消」，不会直接丢掉。保存（<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd>）时会先自动「应用」再写文件：效果已经压进底稿并保存，之后切换模式 / 退出不再弹这个确认；保存后又改过选区或滑块时才恢复确认。</p>
             <p><b>对比 / 应用 / 保存</b>：按住 <kbd>空格</kbd> 或「对比」查看调色前的原图，按住 <kbd>空格</kbd> 拖动可以平移画面；<kbd>Enter</kbd> / <kbd>Ctrl+S</kbd> 保存。点「应用」会把当前的通透、亮度 / 对比 / 饱和 / 色温、去偏色与手动去色、打光、明暗笔迹、选区 / 效果蒙版按原图分辨率压进底稿，然后把滑块、光源与蒙版全部清零，可以在新底稿上继续叠加。保存时如果还有没「应用」的效果，会先自动执行一次「应用」再合成写盘（和手动点「应用」同一套流程），所以保存后切换模式不会再问「丢弃 / 应用」，画面与文件也不会各留一层。应用只改内存里的底稿，不写入文件；保存前自动应用后如果写盘失败，底稿仍算未保存改动，退出时会提醒。有调整还没保存时，关闭窗口、退出或翻页前会先提示。切换子模式时同样会把当前效果合并到底图，再次进入调色时参数与笔迹归零。需要 WebGL2。</p>
           </div>
@@ -1716,9 +1714,9 @@
               <tr><td><kbd>Ctrl+A</kbd></td><td>格式及大小转换</td><td><kbd>Ctrl+S</kbd></td><td>旋转后保存</td></tr>
               <tr><td><kbd>Ctrl+F</kbd></td><td>全屏</td><td><kbd>Ctrl+D</kbd> / <kbd>Delete</kbd></td><td>删除（回收站，不可用时移入 _del）</td></tr>
               <tr><td><kbd>Ctrl+Shift+A</kbd> / <kbd>Ctrl+Alt+A</kbd></td><td>截屏</td><td><kbd>Ctrl+←</kbd> / <kbd>Ctrl+→</kbd></td><td>左旋 / 右旋</td></tr>
-              <tr><td><kbd>空格</kbd></td><td>GIF 播放/暂停</td><td><kbd>Alt+B</kbd></td><td>相框模式</td></tr>
+              <tr><td><kbd>空格</kbd></td><td>GIF 播放 / 暂停；非 GIF 图在相框 / 原图模式按住查看编辑前原图</td><td><kbd>Alt+B</kbd></td><td>相框模式</td></tr>
               <tr><td><kbd>Alt+N</kbd></td><td>原图模式</td><td><kbd>Alt+M</kbd></td><td>漫画模式</td></tr>
-              <tr><td><kbd>Alt+X</kbd></td><td>筛选模式</td><td><kbd>O</kbd></td><td>相框 / 原图模式按住查看编辑前原图</td></tr>
+              <tr><td><kbd>Alt+X</kbd></td><td>筛选模式</td><td><kbd>O</kbd></td><td>内容编辑按住查看编辑前原图</td></tr>
             </tbody>
           </table>
         </div>
