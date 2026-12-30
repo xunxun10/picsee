@@ -51,7 +51,7 @@
       <button class="edit-rail-btn" data-sub="geometry" title="构图：镜头畸变（可自动检测 / 拉线校畸）、拉线 / 滑块调平、裁切画面" aria-label="构图"><svg class="ico"><use href="#ico-geometry" /></svg></button>
       <button class="edit-rail-btn" data-sub="grade" title="调色：通透去灰 / 去雾，亮度、对比度、饱和度、色温" aria-label="调色"><svg class="ico"><use href="#ico-grade" /></svg></button>
       <button class="edit-rail-btn" data-sub="liquify" title="液化：推、平滑、旋转、收缩、膨胀、左推、重建、冻结、解冻，以及人脸识别微调五官" aria-label="液化"><svg class="ico"><use href="#ico-liquify" /></svg></button>
-      <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，自动做双曲线明暗均衡；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
+      <button class="edit-rail-btn" data-sub="retouch" title="磨皮：自动识别皮肤，压平 2~16px 的粗糙颗粒与斑块，保留毛孔微纹理和发丝；补涂 / 恢复只修例外" aria-label="磨皮"><svg class="ico"><use href="#ico-retouch" /></svg></button>
       <button class="edit-rail-btn" data-sub="inpaint" title="内容填充：涂抹要去掉的内容，用周围纹理或 AI 补全" aria-label="内容填充"><svg class="ico"><use href="#ico-fill" /></svg></button>
       <button class="edit-rail-btn" data-sub="draw" title="标注：在图片上画方框、圆形、直线、箭头或写文字" aria-label="标注"><svg class="ico"><use href="#ico-annotate" /></svg></button>
       <button class="edit-rail-btn" data-sub="watermark" title="添加水印：在图片上添加日期或文字水印" aria-label="添加水印"><svg class="ico"><use href="#ico-watermark" /></svg></button>
@@ -472,12 +472,12 @@
         <button class="btn retouch-preset" data-preset="fine" title="精致（3）：更强，适合特写；建议配合对比检查质感">精致</button>
       </span>
       <span class="retouch-sep" aria-hidden="true"></span>
-      <label class="retouch-field" title="磨皮强度：压掉皮肤上的斑块层，并自动去小斑点 / 痘印，相当于 PS 双曲线的局部提亮 / 压暗；0 为关闭">
+      <label class="retouch-field" title="磨皮强度：压掉皮肤上的粗糙颗粒与斑块层（约 2~16px），保留毛孔微纹理与大结构光影；35 起步已有明显效果，0 为关闭">
         <span>磨皮</span>
         <input type="range" id="retouch-strength" min="0" max="100" step="1" value="35" aria-label="磨皮强度">
         <span class="retouch-val" id="retouch-strength-val">35</span>
       </label>
-      <label class="retouch-field" title="质感：毛孔 / 绒毛的保留比例；调到 0 会明显塑料，建议 50 以上">
+      <label class="retouch-field" title="质感：毛孔 / 绒毛的保留比例；越低越平滑，调到 0 会偏塑料，建议 50 以上">
         <span>质感</span>
         <input type="range" id="retouch-texture" min="0" max="100" step="1" value="65" aria-label="质感保留">
         <span class="retouch-val" id="retouch-texture-val">65</span>

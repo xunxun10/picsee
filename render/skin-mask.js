@@ -116,6 +116,51 @@
 
     // 脸轮廓 / 五官分别栅格化：五官洞必须在羽化之后挖掉，
     // 否则把整张蒙版一模糊，眼睛 / 眉毛 / 嘴唇的小洞又会被周围皮肤填满。
+    // FaceMesh 的 FACE_OVAL 顶点（尤其 10 号额头顶点）常落在发际线下方，
+    // 有刘海 / 碎发时额头顶部会被整块切掉；所以填充时把额头中间一段轮廓
+    // 向上扩出一截（两侧太阳穴不扩，避免把头发圈进来），再用肤色精修去掉
+    // 扩进来的头发，保住额头顶部皮肤。
+    const FOREHEAD_EXTEND = 0.10
+    function traceFaceOval(ctx, pts, sx, sy, idx) {
+        let topY = Infinity, bottomY = -Infinity, minX = Infinity, maxX = -Infinity
+        for (const k of idx) {
+            const p = pts[k]
+            if (!p) continue
+            if (p.y < topY) topY = p.y
+            if (p.y > bottomY) bottomY = p.y
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+        }
+        const H = Math.max(1, bottomY - topY)
+        const extra = H * FOREHEAD_EXTEND
+        // 额头中心：取最上方一小段轮廓点的平均 x，避免把两侧太阳穴的头发扩进来
+        let cx = 0, cn = 0
+        const band = topY + H * 0.05
+        for (const k of idx) {
+            const p = pts[k]
+            if (!p || p.y > band) continue
+            cx += p.x
+            cn++
+        }
+        if (cn) cx /= cn
+        else cx = (minX + maxX) / 2
+        ctx.beginPath()
+        let started = false
+        for (const k of idx) {
+            const p = pts[k]
+            if (!p) continue
+            const t = clamp((bottomY - p.y) / H, 0, 1)
+            // 横向按离额头中心的距离收窄：只在正上方扩出额头，太阳穴位置不动
+            const u = Math.abs(p.x - cx) / Math.max(1, Math.max(cx - minX, maxX - cx))
+            const uw = 1 - smoothstep(0.15, 0.62, u)
+            const x = p.x * sx
+            const y = (p.y - extra * t * uw) * sy
+            if (!started) { ctx.moveTo(x, y); started = true }
+            else ctx.lineTo(x, y)
+        }
+        ctx.closePath()
+    }
+
     function rasterizeFaces(faces, srcW, srcH, w, h) {
         const sx = w / Math.max(1, srcW)
         const sy = h / Math.max(1, srcH)
@@ -137,7 +182,7 @@
             ctx.fillStyle = '#fff'
             for (const f of faces) {
                 if (!f || !f.points) continue
-                tracePolygon(ctx, f.points, sx, sy, FACE_OVAL)
+                traceFaceOval(ctx, f.points, sx, sy, FACE_OVAL)
                 ctx.fill()
             }
         })

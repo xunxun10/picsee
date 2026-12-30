@@ -1,11 +1,12 @@
-// 人像磨皮（双曲线磨皮的自动化版本）
+// 人像磨皮（多尺度频率分离的自动化版本）
 //
 // 交互层：自动识别人脸 -> 生成皮肤蒙版 -> 实时预览 -> 只修例外（补涂 / 恢复 / 去斑）。
 // 阴影 / 高光不满意时用「提亮 / 压暗」笔刷重塑，明暗单独成层，不依赖皮肤蒙版。
-// 渲染层见 render/retouch-gl.js，蒙版生成见 render/skin-mask.js。
+// 渲染层见 render/retouch-gl.js（2~16px 中频压平 + 匀肤 + 暗部细结构保护），
+// 蒙版生成见 render/skin-mask.js。
 //
 // 默认只暴露两个滑块：
-//   磨皮 = 压掉「斑块层」的强度（相当于 PS 的双曲线提亮 / 压暗）
+//   磨皮 = 压掉粗糙颗粒 / 斑块的强度（2~16px 中频）
 //   质感 = 毛孔层保留多少（避免磨成塑料）
 // 「更多」里才是匀肤、去油光、明暗力度、笔刷大小。
 //
@@ -18,7 +19,7 @@
     // 2：提亮 / 压暗默认力度从 50 调到 35；旧配置里的 50 不再沿用（其余参数保留）
     const CFG_VER = 2
     const DEFAULTS = { strength: 35, texture: 65, chroma: 25, oil: 0, tone: 35, blobScale: 1 }
-    // 斑块尺度三档 -> 相对 R_LARGE(5% 脸宽) 的倍率：小 = 只压细碎不均，大 = 连大片淡色沉也匀
+    // 斑块尺度三档 -> 磨皮带通半径的倍率：小 = 只压细碎不均，大 = 连稍大一些的色沉 / 细纹也匀
     const BLOB_FACTORS = [0.6, 1, 1.6]
     const PRESETS = {
         natural: { name: '自然', strength: 35, texture: 65, chroma: 25, oil: 0 },
@@ -195,22 +196,33 @@
         return { x: 0, y: 0, w: Math.max(64, canvas.width), h: Math.max(64, canvas.height) }
     }
 
-    function fitRectToStage(r, maxZoom) {
+    function fitRectToStage(r, maxZoom, span, dropRatio) {
         if (!canvas) return
         const a = stageArea()
         const rw = Math.max(1, r.x1 - r.x0), rh = Math.max(1, r.y1 - r.y0)
         const ang = viewAngle()
         const odd = Math.round(ang / (Math.PI / 2)) % 2 !== 0
         const dw = odd ? rh : rw, dh = odd ? rw : rh
-        let sc = Math.min(a.w / dw, a.h / dh)
+        const k = span > 0 ? span : 1
+        let sc = Math.min(a.w * k / dw, a.h * k / dh)
         sc = Math.min(sc, maxZoom || Infinity)
         if (!(sc > 0) || !isFinite(sc)) sc = 1
         viewC.scale = sc
         const rcx = (r.x0 + r.x1) / 2, rcy = (r.y0 + r.y1) / 2
         const dx = (rcx - W / 2) * sc, dy = (rcy - H / 2) * sc
         const ca = Math.cos(ang), sa = Math.sin(ang)
+        // 目标中心稍微下移，给顶部操作条留出视觉空间
+        const targetY = a.y + a.h / 2 + (dropRatio ? a.h * dropRatio : 0)
         viewC.centerX = a.x + a.w / 2 - (dx * ca - dy * sa)
-        viewC.centerY = a.y + a.h / 2 - (dx * sa + dy * ca)
+        viewC.centerY = targetY - (dx * sa + dy * ca)
+    }
+
+    // 自动放大到脸部时只占画面约 2/3，不铺满整屏；整体略向下偏，避开顶部按钮
+    const FACE_FIT_SPAN = 2 / 3
+    const FACE_FIT_DROP = 0.09
+    function fitFaceToStage(box, maxZoom) {
+        if (!canvas || !box) return
+        fitRectToStage(box, maxZoom, FACE_FIT_SPAN, FACE_FIT_DROP)
     }
 
     function refitView() {
@@ -218,15 +230,7 @@
         if (wholeView || !faceBox) {
             fitRectToStage({ x0: 0, y0: 0, x1: W, y1: H }, 1)
         } else {
-            const fw = Math.max(1, faceBox.x1 - faceBox.x0)
-            const fh = Math.max(1, faceBox.y1 - faceBox.y0)
-            const pad = Math.max(fw, fh) * 0.05 + 10
-            fitRectToStage({
-                x0: Math.max(0, faceBox.x0 - pad),
-                y0: Math.max(0, faceBox.y0 - pad),
-                x1: Math.min(W, faceBox.x1 + pad),
-                y1: Math.min(H, faceBox.y1 + pad),
-            }, 2)
+            fitFaceToStage(faceBox, 2)
         }
         viewC.scale = Math.max(0.02, viewC.scale)
     }
@@ -1509,7 +1513,7 @@
             notifyUnsaved()
             wholeView = false
             viewKey = ''
-            fitRectToStage(region, 4)
+            fitFaceToStage(region, 4)
             viewC.scale = Math.max(0.02, viewC.scale)
             showFaceHint()
             setStatus(added
@@ -2358,7 +2362,7 @@
             if (rotated && !changed) {
                 const sc = Math.max(1, viewC.scale || 1)
                 if (wholeView || !faceBox) fitRectToStage({ x0: 0, y0: 0, x1: W, y1: H }, sc)
-                else fitRectToStage(faceBox, sc)
+                else fitFaceToStage(faceBox, sc)
             } else {
                 refitView()
             }

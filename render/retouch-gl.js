@@ -1,34 +1,28 @@
 // 磨皮预览 / 导出的 WebGL2 渲染层
 //
-// 思路（第三代算法：三频带频率分离 + 局部对比度补偿）
+// 思路（第四代算法：gamma 空间多尺度带通压平，针对 2~16px 的皮肤颗粒 / 斑块）
 //
-//   1. 在**线性光**里取亮度 I，乘上皮肤蒙版（premultiplied）得到 (I·m, m)；
-//      所有模糊都在「只统计皮肤」的归一化空间里做，除回来就是皮肤自己的局部基准。
+//   1. 在 gamma 空间取亮度 Y，乘上皮肤蒙版（premultiplied）得到 (Y·m, m)；
+//      所有模糊都在「只统计皮肤」的归一化空间里做，除回来就是皮肤自己的局部基准，
+//      头发 / 背景不参与统计，不会把发丝晕成光晕。
 //   2. 三个半径都是**图像空间**的（按脸宽取百分比），再乘当前缩放换算到工作像素，
-//      所以同一张图在 25% / 100% / 200% 下量到的频带是同一条 —— 预览和导出一致。
-//        rPore  = 0.15% 脸宽   → 毛孔层
-//        rMid   = 0.6% 脸宽    → 细纹 / 斑块分界（≈ 24MP 原片的 6~12px，和影楼频率分离同量级）
-//        rLarge = 5% 脸宽      → 大尺度光照
+//      所以同一张图在 25% / 100% / 200% 下量到的频带是同一条 —— 预览和导出一致：
+//        rFine  = 0.3% 脸宽   ≈ 2px    毛孔 / 微纹理分界
+//        rSmall = 1.2% 脸宽   ≈ 8px    小斑点 / 粗糙度
+//        rMid   = 2.4% 脸宽   ≈ 16px   斑块 / 肤色不均 / 细纹（眼袋、法令纹、痘印）
+//      实测原图与参考效果图的频谱差：主要压掉 2~16px 的中频（约 40~55%），
+//      保留 <2px 的毛孔微纹理（只轻压约 10%，由「质感」滑块控制）和 >16px 的
+//      大结构光影（基本不动），这样磨完是通透而不是糊 / 塑料。
 //   3. 三个带：
-//        fine   = I - L(rPore)              毛孔 / 绒毛（0~3px）
-//        mid    = L(rPore) - L(rMid)        细纹（3~12px）
-//        blotch = L(rMid) - L(rLarge)       斑块 / 肤色不均（12~100px）
-//      注意「糊」的根因不是高频丢了，而是低频被压掉之后**局部对比度**下降。所以这里
-//      一律用显式带通，毛孔层原样不动，绝不会被误当成斑块层吃掉。
-//   4. 合成：
-//        dI = -k·m·softknee(blotch)         斑块用软膝压：小偏差全压，鼻影 / 下颌这类
-//                                           大结构基本不动
-//             -k·m·uMidK·mid                质感低时额外匀掉一点细纹
-//             +m²·k·(texGain + clarity)·fine 对比度补偿：把被压低频带走的那部分
-//                                           「脆感」加回去（影楼流程的高反差保留）；
-//                                           乘 m² 是为了在头发 / 衣领交界上不放大边缘
-//             -spot                         小斑点 / 痘印：把局部离群的像素拉回 mid
-//                                           半径的基准（相当于自动修复画笔），
-//                                           平滑光影在这个尺度上近乎线性，不会被误伤
-//      前几项再过一道相对亮度限幅，杜绝强边缘光晕；去斑项放在限幅之后，
-//      否则暗处的斑点会被自己的亮度卡住、拉不回来。
-//   5. 色度（gamma 空间，更接近视觉）：小色差（肤色不均）按软膝压掉，强离群的
-//      色斑（痘印 / 红斑）单独拉回基准，大面积肤色渐变和唇色保留，避免塑料感。
+//        fine  = Y - L(rFine)               毛孔 / 绒毛（0~2px）
+//        small = L(rFine) - L(rSmall)       粗糙 / 小斑点（2~8px）
+//        mid   = L(rSmall) - L(rMid)        斑块 / 细纹（8~16px）
+//      修正：dY = -m·[ (1-质感)·0.30·fine + 0.72·k·small + 0.62·k·mid ]
+//      不再额外放大高频 / 加 clarity，避免发丝和睫毛边缘出现白边 / 颗粒。
+//   4. 色度（gamma 空间 CbCr）：向大尺度肤色基准混合（半径同 rMid），把红一块 /
+//      黄一块的肤色不均匀掉，蒙版外与头发不改。
+//   5. 暗部细结构保护：比大尺度皮肤基准暗很多的像素（发丝、睫毛、眉毛、鼻孔）
+//      自动收掉强度，进一步保住头发细节。
 //
 // 半径用小整数级别的降采样实现「连续」变化：level = ceil(log2(r / 12))，
 // 级内半径 r / 2^level 是实数，所以拖滑块不会跳档。预览和导出共用同一套 shader。
@@ -39,38 +33,24 @@
     const CFG = {
         EXPORT_TILE: 1024,
         MAX_BLUR_RADIUS: 12,      // 单级盒模糊半宽上限（两遍 ≈ 高斯）
-        LEVEL_MAX: 5,             // 最多 1/32 降采样（大脸 rLarge 也能连续变化）
+        LEVEL_MAX: 5,             // 最多 1/32 降采样（大脸也能连续变化）
         CROP_MAX: 4096,
         CROP_MAX_PIXELS: 8.3e6,
         EXPORT_HALO: 6,
-        R_PORE: 0.0015,           // 毛孔层尺度（相对脸宽）
-        R_MID: 0.006,             // 细纹 / 斑块分界
-        R_LARGE: 0.05,            // 大尺度光照
-        TAU: 0.05,                // 斑块软膝（相对当前亮度）：小偏差全压，大结构保留
-        CLARITY: 0.25,            // 每 1.0 磨皮强度补回的局部对比度
-        MID_REMOVE: 0.35,         // 质感调到最低时额外压掉的中频比例
-        TEX_GAIN: 1.0,            // 「质感」滑块 -> 毛孔层增益的幅度（0 最平，1 最锐）
-        CR_KNEE: 0.040,           // 匀肤：只压小于这个色度偏差的部分
-        SPOT_LO: 0.07,            // 小斑点判定下限（相对局部基准）
-        SPOT_HI: 0.22,            // 超过这个偏差视为斑点，整块拉回基准
-        SPOT_K_LO: 0.06,          // 磨皮强度到多少开始去斑
-        SPOT_K_HI: 0.32,          // 到多少去斑拉满
-        CR_SPOT_LO: 0.055,        // 色斑（痘印 / 局部红斑）判定下限
-        CR_SPOT_HI: 0.12,
-        CORR_LIMIT: 0.34,         // 明暗修正上限（相对当前亮度）
+        R_FINE: 0.003,            // 毛孔层尺度（相对脸宽，约 2px）
+        R_SMALL: 0.012,           // 粗糙 / 小斑点尺度（约 8px）
+        R_MID: 0.024,             // 斑块 / 细纹尺度（约 16px）
+        FINE_REMOVE: 0.30,        // 质感=0 时毛孔层压掉的比例
+        BAND_SMALL: 0.72,         // 强度=100% 时 small 带压掉的比例
+        BAND_MID: 0.62,           // 强度=100% 时 mid 带压掉的比例
+        STRENGTH_EXP: 0.35,       // 强度曲线指数：让默认 35 也有清晰可感的磨皮
+        CORR_LIMIT: 0.45,         // 明暗修正上限（相对当前亮度）
     }
 
     function clamp01(v) {
         v = +v
         if (!isFinite(v)) return 0
         return v < 0 ? 0 : (v > 1 ? 1 : v)
-    }
-
-    function smoothstep01(a, b, x) {
-        if (!(b > a)) return x >= b ? 1 : 0
-        let t = (x - a) / (b - a)
-        t = t < 0 ? 0 : (t > 1 ? 1 : t)
-        return t * t * (3 - 2 * t)
     }
 
     const VERT = `#version 300 es
@@ -133,7 +113,7 @@ vec3 yccToRgb(float y, float cb, float cr) {
         y + 1.772 * (cb - 0.5));
 }`
 
-    // prep A：线性光亮度 × 蒙版权重，以及蒙版权重本身（归一化用）
+    // prep A：gamma 空间亮度 × 蒙版权重，以及蒙版权重本身（归一化用）
     const PREP_L = `#version 300 es
 precision highp float;
 precision highp int;
@@ -150,9 +130,9 @@ void main() {
     vec2 p = viewPoint(gl_FragCoord.xy, uFlipH);
     if (p.x < 0.0) discard;
     vec2 uv = (p - uSrcOrigin) / uSrcSize;
-    vec3 lin = srgbToLin(clamp(texture(uSource, uv).rgb, 0.0, 1.0));
+    vec3 c = clamp(texture(uSource, uv).rgb, 0.0, 1.0);
     float m = texture(uMask, p / uImageSize).r;
-    float I = dot(lin, LUMA);
+    float I = dot(c, W601);
     oColor = vec4(I * m, m, 0.0, 0.0);
 }`
 
@@ -215,6 +195,7 @@ void main() {
     oColor = sum / max(n, 1.0);
 }`
 
+    // 合成：多尺度带通压平 + 色度匀肤 + 去油光 + 提亮压暗笔迹
     const COMPOSE = `#version 300 es
 precision highp float;
 precision highp int;
@@ -222,28 +203,19 @@ precision highp int;
 uniform sampler2D uSource;
 uniform sampler2D uRaw;       // 磨皮前的原图（不含去斑补丁），只给「看原图」/ 分屏左半边用
 uniform sampler2D uMask;
-uniform sampler2D uBlurP;     // (I·m, m) 毛孔尺度
-uniform sampler2D uBlurM;     // (I·m, m) 细纹尺度
-uniform sampler2D uBlurL;     // (I·m, m) 大尺度光照
-uniform sampler2D uChromaTex; // (Cb·m, Cr·m, m) 大尺度
+uniform sampler2D uBlurFine;  // (Y·m, m) 毛孔尺度
+uniform sampler2D uBlurSmall; // (Y·m, m) 粗糙 / 小斑点尺度
+uniform sampler2D uBlurMid;   // (Y·m, m) 斑块 / 细纹尺度
+uniform sampler2D uChromaTex; // (Cb·m, Cr·m, m) 大尺度肤色基准
 uniform vec2  uSrcOrigin;
 uniform vec2  uSrcSize;
 uniform vec2  uWorkSize;
 uniform float uFlipH;
-uniform float uStrength;      // 0-1
-uniform float uChroma;        // 0-1
-uniform float uOil;           // 0-1
+uniform float uStrength;      // 已做强度曲线映射的 0-1
+uniform float uTexture;       // 质感 0-1（越高毛孔保留越多）
+uniform float uChroma;        // 匀肤 0-1
+uniform float uOil;           // 去油光 0-1
 uniform float uLimit;         // 修正限幅（相对亮度）
-uniform float uTau;           // 斑块软膝（相对亮度）
-uniform float uClarity;       // 对比度补偿系数
-uniform float uMidK;          // 中频额外压制比例
-uniform float uTexGain;       // 质感滑块带来的毛孔增益
-uniform float uCrKnee;        // 匀肤软膝（CbCr 距离）
-uniform float uSpotLo;        // 小斑点判定下限（相对局部基准）
-uniform float uSpotHi;        // 小斑点判定上限（超过即视为斑点）
-uniform float uSpotK;         // 去斑强度（由磨皮强度推出来）
-uniform float uCrSpotLo;      // 色斑判定下限
-uniform float uCrSpotHi;      // 色斑判定上限
 uniform int   uIdentity;
 uniform int   uShowMask;
 uniform int   uSplit;
@@ -262,7 +234,6 @@ void main() {
     // 「看原图」和分屏左半边要的是真正的原图：去斑补丁也还没贴上的样子
     bool rawSide = (uIdentity == 1) ||
         (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x);
-    // 导出时 identity / split 都是 0，这里连采样都省掉
     vec3 raw = src.rgb;
     if (uIdentity == 1 || uSplit == 1) raw = texture(uRaw, uv).rgb;
     float m0 = texture(uMask, p / uImageSize).r;
@@ -274,101 +245,62 @@ void main() {
     }
 
     vec2 wuv = gl_FragCoord.xy / uWorkSize;
-
-    vec3 lin = srgbToLin(clamp(src.rgb, 0.0, 1.0));
-    float I = dot(lin, LUMA);
+    vec3 srcC = clamp(src.rgb, 0.0, 1.0);
+    float Y = dot(srcC, W601);
 
     // 三个尺度的皮肤基准（加权平均后除回蒙版权重）
-    vec4 bp = texture(uBlurP, wuv);
-    vec4 bm = texture(uBlurM, wuv);
-    vec4 bl = texture(uBlurL, wuv);
-    float Lp = bp.r / max(bp.g, 0.002);
-    float Lm = bm.r / max(bm.g, 0.002);
-    float Ll = bl.r / max(bl.g, 0.002);
+    vec4 bf = texture(uBlurFine, wuv);
+    vec4 bs = texture(uBlurSmall, wuv);
+    vec4 bm = texture(uBlurMid, wuv);
+    float LF = bf.r / max(bf.g, 0.002);
+    float LS = bs.r / max(bs.g, 0.002);
+    float LM = bm.r / max(bm.g, 0.002);
 
     // 深色细节保护：睫毛、眉毛、发丝、鼻孔这些「比大尺度皮肤基准暗很多」的细结构，
-    // 一磨就糊成一片。按相对暗度把这一点的强度收掉；痘印 / 色斑通常没这么暗，
-    // 阈值放在更暗的一侧，不会影响自动去斑。
-    float dark = clamp((Ll - I) / max(Ll, 0.02), 0.0, 1.0);
+    // 一磨就糊成一片。按相对暗度把这一点的强度收掉；痘印 / 色斑通常没这么暗。
+    float dark = clamp((LM - Y) / max(LM, 0.02), 0.0, 1.0);
     float m = m0 * (1.0 - smoothstep(0.62, 0.82, dark));
 
-    // 三频带：毛孔 / 细纹 / 斑块。毛孔层不参与压制，只参与补偿，
-    // 所以「糊」不会从高频这里来。
-    float fine   = I - Lp;
-    float mid    = Lp - Lm;
-    float blotch = Lm - Ll;
+    // 三个带：毛孔 / 小斑点 / 斑块
+    float fFine  = Y - LF;
+    float fSmall = LF - LS;
+    float fMid   = LS - LM;
 
     float k = clamp(uStrength, 0.0, 1.0);
+    float tex = clamp(uTexture, 0.0, 1.0);
+    float dY = m * (
+        -(1.0 - tex) * ${CFG.FINE_REMOVE} * fFine
+        - ${CFG.BAND_SMALL} * k * fSmall
+        - ${CFG.BAND_MID} * k * fMid);
 
-    // 斑块层软膝：小偏差（真的不均）全压，大的明暗结构（鼻影、下颌、眼窝）留下。
-    // 用 smoothstep 而不是 tanh，是为了让「完全压掉」和「完全保留」之间有一段明确的过渡，
-    // 不然 tanh 在强结构上也会被削掉三成。
-    float lt = uTau * max(I, 0.02);
-    float cut = 1.0 - smoothstep(lt, lt * 4.0, abs(blotch));
-    float bEff = blotch * cut;
+    // 相对亮度限幅：强边缘 / 蒙版边缘即使有少量漏网，也不会被推成亮边或黑洞
+    float lim = uLimit * max(Y, 0.02);
+    dY = lim * tanh(dY / lim);
 
-    float dI = -k * m * bEff;
-    dI -= k * m * uMidK * mid;
-    // 对比度补偿：把被压低频带走的那部分「脆感」按强度加回来。
-    // 这里用 m² 收一下边，避免在头发 / 衣领的交界上把边缘对比一起放大。
-    dI += k * m * m * (uTexGain + uClarity) * fine;
+    float y2 = clamp(Y + dY, 0.0, 1.0);
 
-    // 相对亮度限幅：斑块再黑也不会把这一块压成一块灰饼，强边缘不会起光晕
-    float lim = uLimit * max(I, 0.02);
-    dI = lim * tanh(dI / lim);
-
-    // 小斑点 / 痘印：局部明显偏离皮肤基准的像素直接拉回基准（自动修复画笔）。
-    // 参照用 mid 半径的基准 —— 平滑光影在这个尺度上几乎是线性的，I - Lm 接近 0；
-    // 斑点 / 痘印是「局部的」，会明显离群，所以不会被光影误伤。
-    // 这一项放在限幅之后：它的幅度天然被局部偏差约束，又正好需要「暗处也能拉回来」，
-    // 走上面的相对亮度限幅会被自己的暗部卡住。
-    float baseS = max((I + Lm) * 0.5, 0.02);
-    float relS = abs(I - Lm) / baseS;
-    // 只在「完全在皮肤内部」的地方去斑：m 在羽化带上时不做，
-    // 否则嘴唇 / 头发边缘会被拉向皮肤基准，出现一圈亮边
-    float inSkin = smoothstep(0.55, 0.95, m);
-    float wS = smoothstep(uSpotLo, uSpotHi, relS) * uSpotK * inSkin;
-    // 用「已经修正过的亮度」去和基准比，这样「质感」把毛孔 / 细节加回来时
-    // 不会顺带把斑点也加回来
-    dI -= (I + dI - Lm) * wS;
-
-    float gain = clamp((I + dI) / max(I, 1e-4), 0.25, 4.0);
-    vec3 rgb = linToSrgb(clamp(lin * gain, 0.0, 1.0));
+    // 匀肤：向大尺度肤色基准混合，只匀掉细碎的偏红 / 偏黄 / 不均；
+    // 大尺度肤色渐变（腮红、修容）本身就在基准里，不会被抹平。
+    vec4 ct = texture(uChromaTex, wuv);
+    vec2 cbase = clamp(vec2(ct.r, ct.g) / max(ct.b, 0.002), 0.0, 1.0);
+    vec2 csrc = vec2(cbOf(srcC), crOf(srcC));
+    vec2 cbcr = mix(csrc, cbase, clamp(uChroma, 0.0, 1.0) * m);
+    vec3 rgb = clamp(yccToRgb(y2, cbcr.x, cbcr.y), 0.0, 1.0);
 
     // 去油光：只压皮肤里的高光，软膝
     float yg = dot(rgb, W601);
     float hi = smoothstep(0.70, 0.96, yg);
     rgb *= 1.0 - clamp(uOil, 0.0, 1.0) * m * hi * 0.30;
-    // 压完高光要重新取一次亮度，否则上面的压暗会在下面 yccToRgb 时被丢掉
-    yg = dot(rgb, W601);
-
-    // 匀肤：只压「离群」的小色差；大面积肤色渐变、唇色这类大偏差保留，
-    // 避免把脸抹成一块单色（那是塑料感的主要来源）
-    vec4 ct = texture(uChromaTex, wuv);
-    float tw = max(ct.b, 0.002);
-    vec2 base = clamp(vec2(ct.r, ct.g) / tw, 0.0, 1.0);
-    vec2 dev = vec2(cbOf(rgb), crOf(rgb)) - base;
-    float dl = length(dev);
-    float att = clamp(uChroma, 0.0, 1.0) * m *
-        (1.0 - smoothstep(uCrKnee * 0.6, uCrKnee * 1.8, dl));
-    // 色斑：局部明显偏红 / 偏黄的离群色度，单独拉回基准（痘印、红斑）
-    float attS = uSpotK * inSkin * smoothstep(uCrSpotLo, uCrSpotHi, dl);
-    float attAll = 1.0 - (1.0 - att) * (1.0 - attS);
-    vec2 mixed = base + dev * (1.0 - attAll);
-    vec3 outRgb = clamp(yccToRgb(yg, mixed.x, mixed.y), 0.0, 1.0);
 
     // 提亮 / 压暗：在大尺度皮肤光照（低频）上做幂次塑形，再把同样的差值
     // 加回每个像素，最后让 RGB 同比缩放。
-    // 这样只改明暗、不改色相 / 饱和度，同时毛孔、绒毛这些高频纹理的幅度
-    // 不会被一起压平 / 拉爆，看起来像重新打光，而不是给皮肤糊上一层灰。
-    //   提亮：1 - (1-B)^(1+a)   —— 暗部抬得多，高光保留层次
-    //   压暗：B^(1+a)           —— B 取低频基准，压暗更柔和、暗部不糊死
     if (abs(tone) > 0.002) {
-        vec3 tl = srgbToLin(clamp(outRgb, 0.0, 1.0));
+        vec3 tl = srgbToLin(clamp(rgb, 0.0, 1.0));
         float Lt = max(dot(tl, LUMA), 1e-4);
         // 只在皮肤内部用低频基准；背景 / 头发没有稳定的蒙版基准，退回逐像素
-        float skinW = smoothstep(0.20, 0.65, bl.g) * smoothstep(0.0, 0.5, m0);
-        float base = mix(Lt, max(Ll, 1e-4), skinW);
+        float skinW = smoothstep(0.20, 0.65, bm.g) * smoothstep(0.0, 0.5, m0);
+        float lmLin = dot(srgbToLin(clamp(vec3(LM), 0.0, 1.0)), LUMA);
+        float base = mix(Lt, max(lmLin, 1e-4), skinW);
         float e = tone > 0.0
             ? 1.0 + 0.90 * tone
             : 1.0 - 0.50 * tone;
@@ -379,12 +311,10 @@ void main() {
         // 提亮不越过 1；压暗再深也留一点结构，不压成纯黑
         Lt2 = tone > 0.0 ? min(Lt2, 1.0) : max(Lt2, Lt * 0.25);
         tl *= clamp(Lt2 / Lt, 0.10, 4.0);
-        outRgb = clamp(linToSrgb(clamp(tl, 0.0, 1.0)), 0.0, 1.0);
+        rgb = clamp(linToSrgb(clamp(tl, 0.0, 1.0)), 0.0, 1.0);
     }
 
-    // 蒙版只在修正量上乘一次（之前 dI 和最终 mix 各乘一次，等于 m²，
-    // 脸上会被磨得一片一片的）
-    vec3 outColor = outRgb;
+    vec3 outColor = rgb;
     if (uIdentity == 1) outColor = raw;
     if (uShowMask == 1) outColor = mix(outColor, vec3(0.10, 0.92, 0.36), m0 * 0.42);
     if (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x) outColor = raw;
@@ -449,28 +379,26 @@ void main() {
     }
 
     // 预览用：图像空间的三个半径 × 当前缩放 → 工作像素。
-    // 不用 1.5 / 6 这种硬下限（那会让缩小预览量到和导出不一样的频带），
     // 只在视口装不下时才截断，保证放大 / 缩小看到的是同一件事。
     function previewRadii(baseW, scale, vw, vh, blob) {
         const b = blob > 0 ? blob : 1
         const lim = Math.min(Math.max(32, 0.4 * Math.min(vw, vh)),
             CFG.MAX_BLUR_RADIUS * Math.pow(2, CFG.LEVEL_MAX) * 0.95)
-        const large = Math.min(Math.max(1, baseW * CFG.R_LARGE * b * scale), lim)
-        const mid = Math.min(Math.max(0.5, baseW * CFG.R_MID * scale),
-            Math.max(1, large * 0.5))
-        const pore = Math.min(Math.max(0.5, baseW * CFG.R_PORE * scale),
+        const mid = Math.min(Math.max(1, baseW * CFG.R_MID * b * scale), lim)
+        const small = Math.min(Math.max(0.5, baseW * CFG.R_SMALL * b * scale),
             Math.max(0.5, mid * 0.5))
-        return { pore: pore, mid: mid, large: large }
+        const fine = Math.min(Math.max(0.5, baseW * CFG.R_FINE * scale),
+            Math.max(0.5, small * 0.5))
+        return { fine: fine, small: small, mid: mid }
     }
 
-    // 导出用：同一套图像空间半径，但给瓦片 halo 设个上限，避免大脸时
-    // 工作纹理把显存撑爆（halo 超过 ~500px 的收益已经很小了）
+    // 导出用：同一套图像空间半径，给大脸设个上限避免瓦片 halo 过大
     function exportRadii(baseW, blob) {
         const b = blob > 0 ? blob : 1
-        const large = Math.min(Math.max(10, baseW * CFG.R_LARGE * b), 160)
-        const mid = Math.min(Math.max(2, baseW * CFG.R_MID), Math.max(3, large * 0.5))
-        const pore = Math.min(Math.max(1, baseW * CFG.R_PORE), Math.max(1.5, mid * 0.5))
-        return { pore: pore, mid: mid, large: large }
+        const mid = Math.min(Math.max(10, baseW * CFG.R_MID * b), 160)
+        const small = Math.min(Math.max(4, baseW * CFG.R_SMALL * b), Math.max(4, mid * 0.5))
+        const fine = Math.min(Math.max(1, baseW * CFG.R_FINE), Math.max(1, small * 0.5))
+        return { fine: fine, small: small, mid: mid }
     }
 
     function create(canvas) {
@@ -698,9 +626,9 @@ void main() {
             }
         }
 
-        // 三条模糊链各自占一组乒乓对，否则落在同一降采样级别时会互相覆盖
-        function ensureTargets(w, h, LL, lvP, lvM) {
-            const key = w + 'x' + h + '|' + LL + '|' + lvP + '|' + lvM
+        // 各尺度模糊链各自占一组乒乓对，否则落在同一降采样级别时会互相覆盖
+        function ensureTargets(w, h, LL, lvF, lvS, lvM) {
+            const key = w + 'x' + h + '|' + LL + '|' + lvF + '|' + lvS + '|' + lvM
             if (targets && targetKey === key) return targets
             freeTargets(targets)
             targets = null
@@ -723,10 +651,10 @@ void main() {
                     b: makeTarget(gl, d[0], d[1], fmt),
                 }
             }
-            pair('pore', lvP)
+            pair('fine', lvF)
+            pair('small', lvS)
             pair('mid', lvM)
-            pair('large', LL)
-            pair('chroma', LL)
+            pair('chroma', lvM)
 
             let ok = true
             for (const x of t.A) if (!x) ok = false
@@ -801,16 +729,16 @@ void main() {
         }
 
         // workW/H：当前渲染目标尺寸；mode=1 时 p = tileOrigin + px
-        // radii：{ pore, mid, large }，已经是工作像素（屏幕像素 / 瓦片像素）
+        // radii：{ fine, small, mid }，已经是工作像素（屏幕像素 / 瓦片像素）
         function run(view, mode, flipH, tileOrigin, workW, workH, radii, params, outFbo) {
             if (lost || !sourceTex || !maskTex) return false
-            const lvP = levelFor(radii.pore)
+            const lvF = levelFor(radii.fine)
+            const lvS = levelFor(radii.small)
             const lvM = levelFor(radii.mid)
-            const lvL = levelFor(radii.large)
-            const LL = lvL.L
-            // 半径必须单调（rPore ≤ rMid ≤ rLarge），否则频带会反过来
-            if (lvM.L > LL || lvP.L > LL) return false
-            const t = ensureTargets(workW, workH, LL, lvP.L, lvM.L)
+            const LL = Math.max(lvF.L, lvS.L, lvM.L)
+            // 半径必须单调（fine ≤ small ≤ mid），否则频带会反过来
+            if (lvF.L > lvS.L || lvS.L > lvM.L) return false
+            const t = ensureTargets(workW, workH, LL, lvF.L, lvS.L, lvM.L)
             if (!t) return false
 
             // ---- prep ----
@@ -843,13 +771,14 @@ void main() {
             }
 
             // ---- 三个尺度的皮肤基准（各自一条链，互不覆盖） ----
-            const bP = blur2(t.A[lvP.L], t.pairs.pore.a, t.pairs.pore.b, lvP.r)
+            const bF = blur2(t.A[lvF.L], t.pairs.fine.a, t.pairs.fine.b, lvF.r)
+            const bS = blur2(t.A[lvS.L], t.pairs.small.a, t.pairs.small.b, lvS.r)
             const bM = blur2(t.A[lvM.L], t.pairs.mid.a, t.pairs.mid.b, lvM.r)
-            const bL = blur2(t.A[LL], t.pairs.large.a, t.pairs.large.b, lvL.r)
-            // ---- 色度：和斑块层同一个大尺度 ----
-            const chroma = blur2(t.C[LL], t.pairs.chroma.a, t.pairs.chroma.b, lvL.r)
+            // ---- 色度：用斑块层的大尺度做肤色基准 ----
+            const chroma = blur2(t.C[lvM.L], t.pairs.chroma.a, t.pairs.chroma.b, lvM.r)
 
             const k = clamp01(params.strength)
+            const kEff = k > 0 ? Math.pow(k, CFG.STRENGTH_EXP) : 0
             const tex = clamp01(params.texture)
 
             // ---- 合成 ----
@@ -861,26 +790,17 @@ void main() {
                 uRaw: rawTex || sourceTex,
                 uMask: maskTex,
                 uTone: toneTex || ensureNeutralTone(),
-                uBlurP: bP.tex,
-                uBlurM: bM.tex,
-                uBlurL: bL.tex,
+                uBlurFine: bF.tex,
+                uBlurSmall: bS.tex,
+                uBlurMid: bM.tex,
                 uChromaTex: chroma.tex,
                 uSrcOrigin: srcOrigin,
                 uSrcSize: srcSize,
-                uStrength: k,
+                uStrength: kEff,
+                uTexture: tex,
                 uChroma: clamp01(params.chroma),
                 uOil: clamp01(params.oil),
                 uLimit: CFG.CORR_LIMIT,
-                uTau: CFG.TAU,
-                uClarity: CFG.CLARITY,
-                uMidK: CFG.MID_REMOVE * (1 - tex),
-                uTexGain: (tex - 0.5) * CFG.TEX_GAIN,
-                uCrKnee: CFG.CR_KNEE,
-                uSpotLo: CFG.SPOT_LO,
-                uSpotHi: CFG.SPOT_HI,
-                uSpotK: smoothstep01(CFG.SPOT_K_LO, CFG.SPOT_K_HI, k),
-                uCrSpotLo: CFG.CR_SPOT_LO,
-                uCrSpotHi: CFG.CR_SPOT_HI,
                 uIdentity: params.identity ? 1 : 0,
                 uShowMask: params.showMask ? 1 : 0,
                 uSplit: params.split ? 1 : 0,
@@ -901,7 +821,7 @@ void main() {
             const baseW = view.faceW || Math.min(view.W, view.H) * 0.5
             const radii = previewRadii(baseW, view.scale, vw, vh, params.blobScale)
             // 三条模糊链各跑两遍（H+V ×2），halo 要盖住最大一级模糊的支撑范围
-            const pad = Math.ceil(radii.large * 3 + radii.mid * 2) + 16
+            const pad = Math.ceil(radii.mid * 3 + radii.small * 2) + 16
 
             // 可见图像矩形 + halo
             const cosA = Math.cos(-view.angle), sinA = Math.sin(-view.angle)
@@ -960,7 +880,7 @@ void main() {
 
             const baseW = faceW || Math.min(W, H) * 0.5
             const radii = exportRadii(baseW, params.blobScale)
-            const halo = Math.ceil(radii.large * 3 + radii.mid * 2) + CFG.EXPORT_HALO
+            const halo = Math.ceil(radii.mid * 3 + radii.small * 2) + CFG.EXPORT_HALO
             const T = CFG.EXPORT_TILE
             const cols = Math.ceil(W / T)
             const rows = Math.ceil(H / T)
