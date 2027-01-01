@@ -43,7 +43,7 @@ function show_help() {
     echo "  incr label  仅生成 dist.files.md5 标签文件"
     echo "  clean     清理 dist 目录下的构建产物"
     echo "  push      将本地多个 commit squash 后推送到远程"
-    echo "  release   读取 package.json 版本号，检查工作区、分支同步和 change_log 后创建并推送 tag，触发 GitHub Actions 自动发布 Release"
+    echo "  release   读取 package.json 版本号，检查工作区、分支同步和 change_log 后创建并推送 tag（已存在时确认后重建），触发 GitHub Actions 自动发布 Release"
     echo "  sync      将本地文件/目录 scp 到远程主机（用法: ./dev.sh sync <[user@]host[:端口]:目录> [本地路径]；不传本地路径则同步 git 变更文件含新增，端口默认 2222）"
     echo "  help      显示此帮助信息"
 }
@@ -605,18 +605,34 @@ function release(){
         exit 1
     fi
 
+    local head_sha local_tag=""
+    head_sha=$(git rev-parse HEAD)
     if git rev-parse -q --verify "refs/tags/$version" >/dev/null 2>&1; then
-        Error "本地已存在 tag: $version"
-        exit 1
+        local_tag=$(git rev-parse "refs/tags/$version")
     fi
-    local remote_tag
+    local remote_tag remote_sha=""
     if ! remote_tag=$(git ls-remote --tags origin "refs/tags/$version"); then
         Error "查询远程 tag 失败，请检查网络或远程仓库配置"
         exit 1
     fi
     if [ -n "$remote_tag" ]; then
-        Error "远程已存在 tag: $version"
-        exit 1
+        remote_sha=$(echo "$remote_tag" | awk '{print $1}')
+    fi
+
+    if [ -n "$local_tag" ] || [ -n "$remote_sha" ]; then
+        Info "tag $version 已存在（本地: ${local_tag:-无}，远程: ${remote_sha:-无}，当前提交: $head_sha）"
+        read -p "是否重建 tag 并重新触发发布? (y/N): " confirm
+        if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+            Info "已取消"
+            _elapsed $t_start
+            return
+        fi
+    fi
+
+    if [ -n "$local_tag" ]; then
+        Info "删除本地旧 tag: $version"
+        git tag -d "$version" >/dev/null
+        CheckOption "删除本地 tag 失败"
     fi
 
     Info "创建 tag: $version"
@@ -624,7 +640,17 @@ function release(){
     CheckOption "创建 tag 失败"
 
     Info "推送 tag 到远程并触发 GitHub Actions 自动发布..."
-    if ! git push origin "refs/tags/$version"; then
+    if [ -n "$remote_sha" ] && [ "$remote_sha" == "$head_sha" ]; then
+        # 远程 tag 已指向当前提交，推送不会产生新的 tag 事件；先提示手动重跑
+        Info "远程 tag 已指向当前提交，无需更新远程 tag；如需重新构建请在 GitHub Actions 手动重新运行该 tag 的流水线"
+        _elapsed $t_start
+        return
+    fi
+    local push_args=()
+    if [ -n "$remote_sha" ]; then
+        push_args+=(--force)
+    fi
+    if ! git push "${push_args[@]}" origin "refs/tags/$version"; then
         Error "推送 tag 失败，已删除本地 tag: $version"
         git tag -d "$version" >/dev/null 2>&1
         exit 1
