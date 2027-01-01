@@ -25,7 +25,7 @@ const is_windows = process.platform === 'win32'
 // 页面用 loadFile('index.html') 加载，来源是 file://；fetch('file://') 和动态 <script>
 // 读取本地文件都会被拦（webSecurity 开着），而液化的人脸识别 / 调色选区需要运行时加载
 // wasm 与模型。所以注册一个只读的私有协议，把 res 下的资源暴露给渲染进程：
-//   - mediapipe：人脸关键点的 4 个文件
+//   - mediapipe：人脸 / 姿态关键点的运行库与模型
 //   - seg：天空 / 水面用的 ONNX 模型与 onnxruntime-web 的 wasm 加载器
 //   - 只放行白名单里的文件，路径先取 basename，天然挡掉 ../ 穿越
 //   - 返回正确的 MIME（.wasm 必须是 application/wasm，.mjs 必须是 text/javascript）
@@ -41,12 +41,14 @@ const ASSET_SETS = {
             'vision_wasm_internal.js': 'text/javascript',
             'vision_wasm_internal.wasm': 'application/wasm',
             'face_landmarker.task': 'application/octet-stream',
+            'pose_landmarker_lite.task': 'application/octet-stream',
         },
     },
     seg: {
         dir: path.join(__dirname, 'res', 'seg'),
         files: {
             'segformer-b0-ade20k.onnx': 'application/octet-stream',
+            'pphumansegv2-lite.onnx': 'application/octet-stream',
             'ort-wasm-simd-threaded.wasm': 'application/wasm',
             'ort-wasm-simd-threaded.mjs': 'text/javascript',
         },
@@ -1256,6 +1258,26 @@ async function HandleInvoke(msg) {
                     noLink: true,
                 })
                 return { ok: r.response === 1, response: r.response }
+            }
+            case 'confirm-grade-kind-switch': {
+                // 风格和通透是同级二选一：切换前让用户选择取消 / 丢弃并切换 / 先应用当前效果再继续；
+                // 选「应用并继续」会把当前效果（通透或风格，连同其它已生效工具）压进底稿再切换，实现叠加
+                const fromStyle = !!(msg && msg.from === 'style')
+                const name = String((msg && msg.name) || '').slice(0, 24)
+                const r = await dialog.showMessageBox(G_MAIN_WINDOW, {
+                    type: 'question',
+                    title: '切换风格 / 通透',
+                    message: '风格和通透是同级二选一，预览里只生效一个。',
+                    detail: fromStyle
+                        ? ('当前风格' + (name ? '「' + name + '」' : '') + '还没有应用到底稿。想和通透叠加，可以先「应用并继续」把风格压进底稿，再选通透模式；只想要通透可以「丢弃并切换」；或「取消」留在当前。')
+                        : '当前的通透调整还没有应用到底稿。想和风格叠加，可以先「应用并继续」把通透压进底稿，再选风格；只想要风格可以「丢弃并切换」；或「取消」留在当前。',
+                    buttons: ['取消', '丢弃并切换', '应用并继续'],
+                    defaultId: 0,
+                    cancelId: 0,
+                    noLink: true,
+                })
+                const choice = r.response === 2 ? 'apply' : (r.response === 1 ? 'discard' : 'cancel')
+                return { choice: choice, response: r.response }
             }
             case 'confirm-liquify-reset': {
                 // 「全部还原」会清掉所有轮次的液化调整：默认停在「取消」，避免误点一下全没了

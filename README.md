@@ -46,10 +46,10 @@
 - **填充**：涂抹去除杂物或水印，支持参考区域、颜色范围、复制、多次应用与普通 / 加强模式
 - **AI 填充**：只处理涂抹区域，支持云端千问图像编辑与本地 ComfyUI（Flux Fill / Qwen-Image 2.1），支持参考图、提示词翻译与历史记录，可查看 AI 返回图并调整范围重贴
 - **AI 增强**：本地 AI 支持整图 / 局部高清修复与多种 2 倍放大策略
-- **液化**：手动推拉变形，支持自动识别人脸并调整五官
-- **磨皮**：自动识别皮肤，磨皮、去斑、提亮 / 压暗
-- **调色**：通透去灰、去偏色、打光、明暗与局部蒙版
-- **构图**：镜头畸变校正、水平调平与裁切
+- **液化**：手动推拉变形，支持自动识别人脸并调整五官（自动放大到脸部约 2/3 并略向下偏），以及独立的瘦腿 / 瘦手臂面板：展开即默认选中「增加涂抹」，直接在肢体内部涂抹，只采用涂到的区域并自动整理成连续光滑的区域（轻微涂出或没涂满也能兼容）、用橙色 / 蓝色标出范围（瘦腿对突出的部位加强收窄；调整时只影响识别区域，外部冻结不动；面板「间隔」可调区域外的过渡缓冲像素（默认 4px，缓冲内平滑衰减，让边缘轮廓随形变收拢、不在原地残留）），支持增加 / 减少涂抹笔迹，以及一键切换隐藏标色查看原图
+- **磨皮**：自动识别人脸皮肤，按脸 / 补涂区域分别计算磨皮半径与肤色 / 明暗基准，支持磨皮、匀肤、去油光、皮肤去灰 / 红润 / 提亮、去斑与提亮 / 压暗
+- **调色**：进入自动选中通透，第一行「风格」按钮展开风格行（温暖色 / 日系清新 / 冷暖色调 / 清冷纯净 / 复古暖色 / 浮光跃金），与通透同级二选一、通过「应用」叠加；选区提供通用「人体识别」（用本地 PP-HumanSeg 专用人体分割模型，在全局最终蒙版上自动选中人体并调整人体区域内数值、选区整体强度、显示开关、手动补选 / 去除修边与明确的完成方式），另有通透去灰、去偏色、特殊操作（海变蓝 / 水变绿 / 枯草返青 / 暖调）、打光、明暗与效果蒙版
+- **构图**：镜头畸变校正、水平调平与裁切（默认自由裁切，右键可选择当前比例锁定与常用长宽比）
 - 编辑过程随时对比原图，统一保存，原图自动备份
 
 ### 其他小功能
@@ -119,9 +119,10 @@ npm run arm            # Linux ARM64
 | [zlib](https://zlib.net/) | 1.3.1 | LibRaw 的 deflate 压缩 DNG 解码 | zlib License（[许可文本](native/deps/zlib/LICENSE)） |
 | [sharp](https://sharp.pixelplumbing.com/) | 0.32.6 | RAW 缓存 JPG 的缩放与编码 | Apache-2.0 |
 | [twgl.js](https://github.com/greggman/twgl.js) | 7.0.0 | WebGL2 渲染辅助 | MIT（[许可文本](render/vendor/twgl.LICENSE.md)） |
-| [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) | 1.2.0 | 人脸关键点识别 | Apache-2.0 |
+| [MediaPipe Face / Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision) | 1.2.0 | 人脸与人体姿态关键点识别 | Apache-2.0 |
 | [onnxruntime-web](https://github.com/microsoft/onnxruntime) | 1.19.2 | 本地语义分割推理 | MIT（Microsoft） |
-| [SegFormer-B0 (ADE20K)](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512) | int8 | 天空 / 水面 / 人物语义分割 | NVIDIA Source Code License，**仅限非商业用途**（训练数据 ADE20K 同样限制为非商业 / 研究用途，[声明](res/seg/NOTICE.md)） |
+| [SegFormer-B0 (ADE20K)](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512) | int8 | 天空 / 水面语义分割 | NVIDIA Source Code License，**仅限非商业用途**（训练数据 ADE20K 同样限制为非商业 / 研究用途，[声明](res/seg/NOTICE.md)） |
+| [PP-HumanSegV2-Lite](https://github.com/PaddlePaddle/PaddleSeg) | 192×192 fp32 | 调色人体识别（专用人体分割） | Apache-2.0（[声明](res/seg/NOTICE.md)） |
 
 各第三方组件的完整许可文本随仓库及发布包提供。
 

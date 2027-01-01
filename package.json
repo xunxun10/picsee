@@ -37,7 +37,8 @@
       "!node_modules/sharp/vendor/**/include/**",
       "!node_modules/sharp/src/**",
       "!node_modules/sharp/install/**",
-      "!node_modules/bare-*/prebuilds/**"
+      "!node_modules/bare-*/prebuilds/**",
+      "!node_modules/sharp/vendor/**/lib/**"
     ],
     "asarUnpack": [
       "native/build/Release/*.node",
@@ -60,9 +61,6 @@
       "icon": "res/icon.ico",
       "target": [
         "dir"
-      ],
-      "files": [
-        "!node_modules/sharp/vendor/**/lib/**"
       ]
     },
     "linux": {

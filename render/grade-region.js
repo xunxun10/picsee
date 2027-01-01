@@ -35,7 +35,9 @@
         return { w: w, h: h, data: data }
     }
 
-    // 把 0..1 的权重图写成画布：RGBA 四个通道都写同一个值，shader 取 .r。
+    // 把 0..1 的权重图写成画布：RGB 写权重，alpha 固定 255（不透明）。
+    // 若 alpha 也写成权重，之后 drawImage 到黑色底图做 source-over 时会把颜色再乘一次
+    // alpha（0.5 → 0.25），羽化渐变被压成近乎硬边、效果一下就到 100%。
     function canvasFromMask(mask, w, h) {
         const c = document.createElement('canvas')
         c.width = w
@@ -48,7 +50,7 @@
             d[k * 4] = a
             d[k * 4 + 1] = a
             d[k * 4 + 2] = a
-            d[k * 4 + 3] = a
+            d[k * 4 + 3] = 255
         }
         ctx.putImageData(img, 0, 0)
         return c

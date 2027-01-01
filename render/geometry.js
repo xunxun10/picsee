@@ -25,6 +25,8 @@
     const HANDLE_HIT = 12          // 边 / 角命中范围（CSS 像素）
     const HANDLE_LEN = 18          // 角上的 L 形把手长度（CSS 像素）
 
+    // 裁切比例：free 不锁定比例，orig 锁定当前画面比例（原图 / 浏览时旋转后的屏幕方向），
+    // 其它为常用长宽比（按屏幕方向：16:9 始终是横向 16:9，9:16 是竖向 9:16）。
     const ASPECT_VALUES = {
         free: 0,
         orig: 0,
@@ -33,6 +35,12 @@
         '3:2': 3 / 2,
         '16:9': 16 / 9,
         '9:16': 9 / 16,
+        '2:1': 2,
+        '3:1': 3,
+    }
+
+    function isAspectValue(v) {
+        return typeof v === 'string' && Object.prototype.hasOwnProperty.call(ASPECT_VALUES, v)
     }
 
     // RAW 保存时输出 JPG（透明空边会变黑），与 renderer 的 RAW_EXT 保持一致
@@ -53,17 +61,18 @@
     let angleVal = null
     let distortEl = null
     let distortVal = null
-    let aspectEl = null
     let detectBtn = null
     let alignBtn = null
     let curveBtn = null
+    let cropBtn = null
+    let cropMenuEl = null
 
     let source = null
     let W = 0
     let H = 0
     let angle = 0
     let distort = 0
-    let aspect = 'orig'
+    let aspect = 'free'
     let crop = { x: 0, y: 0, w: 1, h: 1 }
 
     let previewSrc = null
@@ -75,6 +84,7 @@
     let spaceDown = false
     let alignMode = false          // 拉线调平：拖一条线自动摆正
     let alignDrag = null           // { a, b, ax, ay, bx, by, pointerId }
+    let cropMode = false           // 专注裁切：隐藏顶部操作条，只留裁切框；Esc 退出
     let curveMode = false          // 拉线校畸：沿弯曲的边拖线，反算镜头畸变
     let curveDrag = null           // { pts: [{nu,nv}], pointerId }
     let curveLines = []            // 已采样的线（预览源图像素坐标）
@@ -365,10 +375,31 @@
         }
     }
 
+    // 锁定比例时的夹取：贴边 / 过小时都把宽高等比缩放到合法范围，不会因为分别夹取
+    // 宽和高而把比例拉偏（例如窄竖幅缩到最小时，宽不能被单独抬到 MIN_CROP）。
+    function clampCropAspect(rect, aN) {
+        if (!(aN > 0)) return clampCrop(rect)
+        let r = fitAspect(rect, aN)
+        const maxW = Math.min(1, aN)
+        const minW = Math.min(maxW, Math.max(MIN_CROP, MIN_CROP * aN))
+        if (r.w < minW) {
+            const w = minW
+            const h = w / aN
+            const cx = r.x + r.w / 2
+            const cy = r.y + r.h / 2
+            r = {
+                x: clamp(cx - w / 2, 0, 1 - w),
+                y: clamp(cy - h / 2, 0, 1 - h),
+                w,
+                h,
+            }
+        }
+        return r
+    }
+
     function setCrop(rect, keepAspect) {
-        let r = rect
-        if (keepAspect) r = fitAspect(r, aspectNorm())
-        crop = clampCrop(r)
+        const aN = keepAspect ? aspectNorm() : 0
+        crop = aN > 0 ? clampCropAspect(rect, aN) : clampCrop(rect)
         // 用户自己框过之后就以他的构图为谁，不再随调平 / 畸变自动收边
         cropManual = true
         cropSaved = false
@@ -377,14 +408,19 @@
         scheduleOverlay()
     }
 
-    // 自动收边用的像素宽高比：固定比例按设置，自由比例沿用当前裁切框的形状。
-    function autoCropRatio() {
-        if (aspect !== 'free') {
-            let ratio = aspect === 'orig' ? W / H : (ASPECT_VALUES[aspect] || W / H)
-            if (viewTurned()) ratio = 1 / ratio
-            return ratio
-        }
-        return currentPixelRatio()
+    // 当前比例对应的「底图像素」宽高比（未按浏览朝向交换）：
+    //   - orig 锁定当前画面比例：底图坐标里永远是 W/H（屏幕转了 90° 时显示宽高自动互换，
+    //     归一化比例仍为 1:1，不能在这里再反转一次）
+    //   - 显式比例：16:9 按屏幕方向理解，浏览时画面转了 90° 就要换成竖向 9:16 的底图比例
+    //   - free 不锁定：沿用当前裁切框的形状，自动收边 / 自动裁切时不会改变选框比例
+    function aspectPixelRatio() {
+        if (!(W > 0 && H > 0)) return 0
+        if (aspect === 'free') return currentPixelRatio()
+        if (aspect === 'orig') return W / H
+        let ratio = ASPECT_VALUES[aspect] || 0
+        if (!(ratio > 0)) return W / H
+        if (viewTurned()) ratio = 1 / ratio
+        return ratio
     }
 
     // 调平 / 畸变之后，把裁切框自动收回到「完全落在画面内」的最大矩形。
@@ -394,7 +430,9 @@
     function autoFitCrop() {
         const lib = warpLib()
         if (!lib || !(W > 0 && H > 0)) return
-        crop = clampCrop(lib.autoCrop(W, H, angle, distort, autoCropRatio()))
+        const r = lib.autoCrop(W, H, angle, distort, aspectPixelRatio())
+        const aN = aspect === 'free' ? 0 : aspectNorm()
+        crop = aN > 0 ? clampCropAspect(r, aN) : clampCrop(r)
         cropSaved = false
     }
 
@@ -511,31 +549,68 @@
         return { x: x0, y: y0, w: Math.max(MIN_CROP, x1 - x0), h: Math.max(MIN_CROP, y1 - y0) }
     }
 
-    // 锁定比例时以对面边 / 角为锚点，拖动一条边只改变这一侧，另一侧保持不动。
+    // 锁定比例时以对边 / 对角为锚点缩放，并保证结果始终落在画面内：
+    // 拖到画面边缘时等比缩小，不会因为单边被夹回 [0,1] 而把比例拉坏。
+    //   - 角：锚定对角，按指针位置求目标宽高，取满足比例的最大值
+    //   - 边：锚定对边，另一方向围绕原中心等比伸缩（可放大也可缩小）
     function resizeLocked(handle, p, s) {
         const aN = aspectNorm()
         if (!(aN > 0)) return resizeFree(handle, p, s)
-        const ax = handle.indexOf('w') >= 0 ? s.x + s.w
-            : (handle.indexOf('e') >= 0 ? s.x : s.x + s.w / 2)
-        const ay = handle.indexOf('n') >= 0 ? s.y + s.h
-            : (handle.indexOf('s') >= 0 ? s.y : s.y + s.h / 2)
-        let w = Math.max(MIN_CROP, Math.abs(p.nu - ax))
-        let h = Math.max(MIN_CROP, Math.abs(p.nv - ay))
-        if (handle === 'e' || handle === 'w') h = s.h
-        if (handle === 'n' || handle === 's') w = s.w
-        if (w / h > aN) w = h * aN
-        else h = w / aN
-        if (w > 1) { const k = 1 / w; w *= k; h *= k }
-        if (h > 1) { const k = 1 / h; w *= k; h *= k }
-        let x
-        let y
-        if (handle.indexOf('w') >= 0) x = ax - w
-        else if (handle.indexOf('e') >= 0) x = ax
-        else x = ax - w / 2
-        if (handle.indexOf('n') >= 0) y = ay - h
-        else if (handle.indexOf('s') >= 0) y = ay
-        else y = ay - h / 2
-        return { x, y, w, h }
+        const hasW = handle.indexOf('w') >= 0
+        const hasE = handle.indexOf('e') >= 0
+        const hasN = handle.indexOf('n') >= 0
+        const hasS = handle.indexOf('s') >= 0
+        // 归一化坐标下要保持 w / h = aN，且宽高都 >= MIN_CROP
+        const minW = Math.max(MIN_CROP, MIN_CROP * aN)
+        if ((hasW || hasE) && (hasN || hasS)) {
+            const ax = hasW ? s.x + s.w : s.x
+            const ay = hasN ? s.y + s.h : s.y
+            const maxW = hasW ? ax : 1 - ax
+            const maxH = hasN ? ay : 1 - ay
+            const limit = Math.min(maxW, maxH * aN)
+            let w = Math.max(MIN_CROP, hasW ? ax - p.nu : p.nu - ax)
+            let h = Math.max(MIN_CROP, hasN ? ay - p.nv : p.nv - ay)
+            if (w / h > aN) w = h * aN
+            else h = w / aN
+            w = clamp(w, Math.min(minW, limit), limit)
+            h = w / aN
+            return {
+                x: hasW ? ax - w : ax,
+                y: hasN ? ay - h : ay,
+                w,
+                h,
+            }
+        }
+        if (hasW || hasE) {
+            const ax = hasW ? s.x + s.w : s.x
+            const cy = s.y + s.h / 2
+            const maxW = hasW ? ax : 1 - ax
+            const maxH = 2 * Math.min(cy, 1 - cy)
+            const limit = Math.min(maxW, maxH * aN)
+            let w = hasW ? ax - p.nu : p.nu - ax
+            w = clamp(w, Math.min(minW, limit), limit)
+            const h = w / aN
+            return {
+                x: hasW ? ax - w : ax,
+                y: cy - h / 2,
+                w,
+                h,
+            }
+        }
+        const ay = hasN ? s.y + s.h : s.y
+        const cx = s.x + s.w / 2
+        const maxH = hasN ? ay : 1 - ay
+        const maxW = 2 * Math.min(cx, 1 - cx)
+        const limit = Math.min(maxW, maxH * aN)
+        let w = aN * (hasN ? ay - p.nv : p.nv - ay)
+        w = clamp(w, Math.min(minW, limit), limit)
+        const h = w / aN
+        return {
+            x: cx - w / 2,
+            y: hasN ? ay - h : ay,
+            w,
+            h,
+        }
     }
 
     function applyDrag(p) {
@@ -553,16 +628,18 @@
             setCrop({ x, y, w: start.w, h: start.h }, false)
             return
         }
+        const locked = aspectNorm() > 0
         if (drag.type === 'new') {
             let r = rectFromPoints(drag.anchor, p)
-            if (aspectNorm() > 0) r = fitAspect(r, aspectNorm())
-            setCrop(r, false)
+            if (locked) r = fitAspect(r, aspectNorm())
+            setCrop(r, locked)
             return
         }
-        const r = aspectNorm() > 0
+        const r = locked
             ? resizeLocked(drag.handle, p, start)
             : resizeFree(drag.handle, p, start)
-        setCrop(r, false)
+        // 锁定比例时再过一遍 fitAspect，避免浮点误差或边界夹取把比例拉偏
+        setCrop(r, locked)
     }
 
     function onOverlayDown(e) {
@@ -893,11 +970,51 @@
         if (angleVal) angleVal.textContent = fmtAngle(angle)
         if (distortEl) distortEl.value = String(distort)
         if (distortVal) distortVal.textContent = (distort > 0 ? '+' : '') + String(Math.round(distort))
-        if (aspectEl) aspectEl.value = aspect
         if (cmpBtn) cmpBtn.classList.toggle('on', !!(comparing || spaceDown || cmpDown))
         if (alignBtn) alignBtn.classList.toggle('on', !!alignMode)
         if (curveBtn) curveBtn.classList.toggle('on', !!curveMode)
+        updateCropModeUi()
+        updateCropMenuUi()
         refreshStatus()
+    }
+
+    // ===== 裁切右键菜单（退出裁切 + 比例选择） =====
+    function updateCropMenuUi() {
+        if (!cropMenuEl) return
+        const items = cropMenuEl.querySelectorAll('[data-crop-aspect]')
+        for (let i = 0; i < items.length; i++) {
+            const v = items[i].dataset.cropAspect
+            items[i].classList.toggle('mode-active', v === aspect)
+        }
+    }
+
+    function showCropMenu(x, y) {
+        if (!cropMenuEl) return
+        updateCropMenuUi()
+        cropMenuEl.classList.remove('hidden')
+        cropMenuEl.style.left = x + 'px'
+        cropMenuEl.style.top = y + 'px'
+        const r = cropMenuEl.getBoundingClientRect()
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        let nx = x
+        let ny = y
+        if (nx + r.width > vw - 4) nx = Math.max(4, vw - r.width - 4)
+        if (ny + r.height > vh - 4) ny = Math.max(4, vh - r.height - 4)
+        cropMenuEl.style.left = nx + 'px'
+        cropMenuEl.style.top = ny + 'px'
+    }
+
+    function hideCropMenu() {
+        if (cropMenuEl) cropMenuEl.classList.add('hidden')
+    }
+
+    // 「裁切」按钮只在进入专注裁切时按下高亮；默认不选中
+    function updateCropModeUi() {
+        if (!cropBtn) return
+        const on = !!cropMode
+        cropBtn.classList.toggle('on', on)
+        cropBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
     }
 
     function refreshCompare() {
@@ -987,6 +1104,7 @@
     function setAlignMode(on) {
         alignMode = !!on
         alignDrag = null
+        if (alignMode && cropMode) setCropMode(false)
         if (curveMode && alignMode) setCurveMode(false)
         if (alignBtn) alignBtn.classList.toggle('on', alignMode)
         updateOverlayState()
@@ -1081,6 +1199,7 @@
     function setCurveMode(on) {
         curveMode = !!on
         curveDrag = null
+        if (curveMode && cropMode) setCropMode(false)
         if (curveMode && alignMode) setAlignMode(false)
         if (!curveMode) curveLines = []
         if (curveBtn) curveBtn.classList.toggle('on', curveMode)
@@ -1138,19 +1257,47 @@
         }
     }
 
+    // 进入 / 退出专注裁切：进入时隐藏顶部操作条，只留裁切框，按 Esc 退出并恢复操作条。
+    // 裁切框在普通构图状态下也可以直接拖动，这里只是让出画面方便构图。
+    function setCropMode(on) {
+        if (!active) return
+        const next = !!on
+        if (next === cropMode) return
+        if (next) {
+            if (alignMode) setAlignMode(false)
+            if (curveMode) setCurveMode(false)
+        }
+        cropMode = next
+        drag = null
+        alignDrag = null
+        curveDrag = null
+        hideCropMenu()
+        if (bar) bar.classList.toggle('hidden', next)
+        updateCropModeUi()
+        updateOverlayState()
+        scheduleOverlay()
+        if (next) {
+            const ae = document.activeElement
+            if (ae && bar && bar.contains(ae) && typeof ae.blur === 'function') {
+                try { ae.blur() } catch (e) { /* 忽略 */ }
+            }
+            try { document.documentElement.style.removeProperty('--geometry-bar-h') } catch (e) { /* 忽略 */ }
+            setStatus('裁切：拖动框内移动、拖边 / 角缩放；右键选择比例 / 退出，按 Esc 退出裁切')
+            info('裁切：拖动框内移动、拖边 / 角缩放；右键选择比例 / 退出，按 Esc 退出裁切')
+        } else {
+            updateBarMetrics()
+            ensureBarFits()
+            refreshStatus()
+            info('已退出裁切')
+        }
+    }
+
     function doAutoCrop() {
         const lib = warpLib()
-        let ratio
-        if (aspect === 'free') {
-            ratio = currentPixelRatio()
-        } else if (aspect === 'orig') {
-            ratio = W / H
-        } else {
-            ratio = ASPECT_VALUES[aspect] || W / H
-            if (viewTurned()) ratio = 1 / ratio
-        }
+        const ratio = aspectPixelRatio()
         const r = lib.autoCrop(W, H, angle, distort, ratio, crop)
-        crop = clampCrop(r)
+        const aN = aspect === 'free' ? 0 : aspectNorm()
+        crop = aN > 0 ? clampCropAspect(r, aN) : clampCrop(r)
         // 这是「自动收边」的结果，后面继续调平 / 畸变时仍然自动跟着收
         cropManual = false
         cropSaved = false
@@ -1162,6 +1309,9 @@
 
     function doFullCrop() {
         crop = fullCrop()
+        // 恢复整图时比例回到默认的「不锁定（自由）」
+        aspect = 'free'
+        updateCropMenuUi()
         // 用户明确要整张画面：之后调平 / 畸变不再自动裁掉空边（状态栏会提示会变黑）
         cropManual = true
         cropSaved = false
@@ -1169,15 +1319,15 @@
         scheduleOverlay()
         refreshStatus()
         setStatus(cropHasEmpty()
-            ? '裁切范围已恢复到整张画面：' + emptyEdgeHint()
-            : '裁切范围已恢复到整张画面')
+            ? '裁切范围已恢复到整张画面（不锁定比例）：' + emptyEdgeHint()
+            : '裁切范围已恢复到整张画面（不锁定比例）')
     }
 
     function doReset() {
         angle = 0
         distort = 0
         crop = fullCrop()
-        aspect = 'orig'
+        aspect = 'free'
         cropManual = false
         cropSaved = false
         curveDrag = null
@@ -1200,11 +1350,12 @@
         } else {
             const aN = aspectNorm()
             if (aN > 0) {
-                crop = clampCrop(fitAspect(crop, aN))
+                crop = clampCropAspect(crop, aN)
                 cropSaved = false
             }
         }
         setTouched(hasEffect())
+        updateCropMenuUi()
         scheduleOverlay()
         refreshStatus()
     }
@@ -1229,6 +1380,7 @@
         drag = null
         alignMode = false
         alignDrag = null
+        cropMode = false
         curveMode = false
         curveDrag = null
         curveLines = []
@@ -1236,8 +1388,9 @@
         angle = 0
         distort = 0
         crop = warpLib().normalizeRect(crop)
-        if (aspectEl) aspect = aspectEl.value || 'orig'
-        if (aspect === 'free') aspect = 'free'
+        // 默认不锁定比例；进入裁切后可在右键菜单里选比例
+        aspect = 'free'
+        hideCropMenu()
         if (!ensurePreview()) {
             active = false
             enabled = false
@@ -1267,6 +1420,7 @@
         drag = null
         alignMode = false
         alignDrag = null
+        cropMode = false
         curveMode = false
         curveDrag = null
         curveLines = []
@@ -1287,10 +1441,12 @@
             if (ctx) ctx.clearRect(0, 0, overlay.width, overlay.height)
         }
         hideUnderlying(false)
+        hideCropMenu()
         if (bar) bar.classList.add('hidden')
         if (cmpBtn) cmpBtn.classList.remove('on')
         if (alignBtn) alignBtn.classList.remove('on')
         if (curveBtn) curveBtn.classList.remove('on')
+        if (cropBtn) cropBtn.classList.remove('on')
         previewSrc = null
         previewLens = null
         previewLensDistort = NaN
@@ -1383,9 +1539,9 @@
         cropSaved = false
         touched = false
         unsavedReported = false
-        // 退出内容编辑后裁切框会清空，比例也回到「原始」，下次进入从头开始
-        aspect = 'orig'
-        if (aspectEl) aspectEl.value = 'orig'
+        // 退出内容编辑后裁切框会清空，比例也回到「不锁定（自由）」，下次进入从头开始
+        aspect = 'free'
+        updateCropMenuUi()
         notifyUnsaved()
     }
 
@@ -1395,6 +1551,9 @@
             drag = null
             alignDrag = null
             curveDrag = null
+            cropMode = false
+            hideCropMenu()
+            updateCropModeUi()
             comparing = false
             cmpDown = false
         }
@@ -1412,6 +1571,9 @@
             drag = null
             alignDrag = null
             curveDrag = null
+            cropMode = false
+            hideCropMenu()
+            updateCropModeUi()
             if (overlay) overlay.style.cursor = ''
             try { document.documentElement.style.removeProperty('--geometry-bar-h') } catch (e) { /* 忽略 */ }
         } else {
@@ -1427,7 +1589,7 @@
     function debugState() {
         return {
             active, enabled, busy, touched, W, H, angle, distort, aspect,
-            alignMode, aligning: !!alignDrag, detecting,
+            alignMode, aligning: !!alignDrag, detecting, cropMode,
             curveMode, curveLines: curveLines.length,
             curvePts: curveDrag ? curveDrag.pts.length : 0,
             crop: { ...crop }, comparing: comparing || spaceDown || cmpDown,
@@ -1446,10 +1608,11 @@
         angleVal = el('geometry-angle-val')
         distortEl = el('geometry-distort')
         distortVal = el('geometry-distort-val')
-        aspectEl = el('geometry-aspect')
         detectBtn = el('geometry-detect')
         alignBtn = el('geometry-align')
         curveBtn = el('geometry-curve')
+        cropBtn = el('geometry-crop')
+        cropMenuEl = el('cropmenu')
 
         if (root.PicSeeBarDrag && bar) root.PicSeeBarDrag.attach(bar)
 
@@ -1460,12 +1623,6 @@
         if (distortEl) {
             distortEl.addEventListener('input', () => setDistort(distortEl.value))
             distortEl.addEventListener('dblclick', () => { distortEl.value = '0'; setDistort(0) })
-        }
-        if (aspectEl) {
-            aspectEl.addEventListener('change', () => {
-                aspect = aspectEl.value || 'orig'
-                applyAspect()
-            })
         }
         const autoBtn = el('geometry-auto')
         if (autoBtn) {
@@ -1480,6 +1637,47 @@
             curveBtn.addEventListener('click', () => setCurveMode(!curveMode))
             curveBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
+        if (cropBtn) {
+            cropBtn.addEventListener('click', () => setCropMode(true))
+            cropBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (cropMenuEl) {
+            cropMenuEl.addEventListener('mousedown', (e) => e.preventDefault())
+            cropMenuEl.addEventListener('click', (e) => {
+                const act = e.target.closest ? e.target.closest('[data-crop-act]') : null
+                if (act) {
+                    hideCropMenu()
+                    if (act.dataset.cropAct === 'exit') setCropMode(false)
+                    return
+                }
+                const item = e.target.closest ? e.target.closest('[data-crop-aspect]') : null
+                if (!item) return
+                const v = item.dataset.cropAspect
+                aspect = isAspectValue(v) ? v : 'free'
+                applyAspect()
+                updateCropMenuUi()
+                hideCropMenu()
+                info('裁切比例：' + item.textContent.trim())
+            })
+        }
+        // 裁切模式下右键只弹退出 / 比例菜单，不弹应用主菜单
+        window.addEventListener('contextmenu', (e) => {
+            if (!active || !enabled || !cropMode) return
+            if (cropMenuEl && cropMenuEl.contains(e.target)) {
+                e.preventDefault()
+                e.stopPropagation()
+                return
+            }
+            if (document.querySelector('.modal:not(.hidden)')) return
+            e.preventDefault()
+            e.stopPropagation()
+            showCropMenu(e.clientX, e.clientY)
+        }, true)
+        document.addEventListener('pointerdown', (e) => {
+            if (!cropMenuEl || cropMenuEl.classList.contains('hidden')) return
+            if (cropMenuEl.contains(e.target)) return
+            hideCropMenu()
+        }, true)
         if (detectBtn) {
             detectBtn.addEventListener('click', doDetectDistort)
             detectBtn.addEventListener('mousedown', (e) => e.preventDefault())
@@ -1543,6 +1741,16 @@
         window.addEventListener('pointerup', (e) => {
             if (drag || alignDrag || curveDrag) endDrag(e)
         })
+
+        // 专注裁切时 Esc 先退出裁切（恢复操作条），不直接退出内容编辑
+        window.addEventListener('keydown', (e) => {
+            if (!active || !enabled || !cropMode) return
+            if (e.key !== 'Escape') return
+            if (document.querySelector('.modal:not(.hidden)')) return
+            e.preventDefault()
+            e.stopPropagation()
+            setCropMode(false)
+        }, true)
 
         // 空格对比：和其它子模式一致，按住看构图前的原图；
         // 带 Ctrl / Alt 的组合不当作空格对比。

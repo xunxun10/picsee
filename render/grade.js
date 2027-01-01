@@ -14,8 +14,9 @@
 // 工具按钮（通透 / 去偏色 / 明暗 / 打光 / 选区）互斥，同一时间只展开一个；
 // 另有「去偏色」：按画面里近中性的像素自动估计光源颜色并在线性光里拉平，也可以用吸管在
 // 白 / 灰处取样手动校正，或按色相手动去掉红 / 绿 / 蓝 / 青 / 品 / 黄（自动结果不准时的兜底）；
-// 「打光」：在画面上拖出一个光源（按下的点是光源中心，拖多远就是范围），中心可以放到
-// 画面外；支持最多 4 个光源叠加，每个光源可选种类（柔光 / 均匀 / 聚光 / 丁达尔）、
+// 「打光」：点「添加光源」新增一个光源（默认在画面中央），之后可直接拖动光源移动、拖外圈
+// 调整范围；按住 Ctrl 点击画面可在点击处再新增一个光源；中心可以放到画面外；支持最多 4 个
+// 光源叠加，每个光源可选种类（柔光 / 均匀 / 聚光 / 丁达尔）、
 // 形状（圆形 / 伞形 / 条形 / 扇形）与角度，共用光强 / 光温 / 光边；
 // 「明暗」：提亮 / 压暗笔刷，和磨皮里的同名功能一样只改明暗不改色相；
 // 以及「减弱蒙版」：在画面上涂抹，把涂过的地方平滑地淡回原图（「加强」反向擦除，
@@ -26,6 +27,7 @@
 
     const MAX_PIXELS = 8.2e6      // 预览位图像素上限（超出时等比缩小位图，仍按 CSS 尺寸显示）
     const MASK_MAX = 2048         // 减弱蒙版长边上限：羽化边缘不需要更高分辨率
+    const BODY_MAX = 512          // 人体选区画布长边上限：够修发丝 / 衣角，又不会让边界笔刷卡顿
     const MASK_BRUSH_MIN = 20     // 笔刷直径（图像像素）
     const MASK_BRUSH_MAX = 1200
     const MASK_HISTORY_MAX = 40   // 可撤销的涂抹笔数
@@ -33,6 +35,7 @@
     const EVEN_BLEND_MIX = 0.55    // 「均匀」每个笔刷点的混合比例：越大抹得越快
     const LIGHT_MARGIN = 0.45     // 打光时覆盖层向图片四周多出的比例，用来放置画面外的光源
     const LIGHT_MAX = 4
+    const LIGHT_DEFAULT_R = 0.22  // 新增光源的默认半径（占画面宽度）
     // 提亮 / 压暗：和减弱蒙版同分辨率的一张灰度图，128 为中性，>128 提亮，<128 压暗
     const TONE_MAX = MASK_MAX
     const TONE_NEUTRAL = 128
@@ -78,7 +81,7 @@
             curve: 20, local: 0.55, dehaze: 0.2, vib: 0.8, skin: 0,
         },
         sky: {
-            name: '天空', desc: '只处理天空：自动识别天空区域，按天空类型选重点，地面完全不动',
+            name: '天空', desc: '只处理天空：自动识别天空区域，按当前照片天空的实际情况选重点，地面完全不动',
             clarity: 45, contrast: 8, saturation: 2,
             blacks: 100, whites: 88,
             curve: 30, local: 1.1, dehaze: 1.2, vib: 0.6, skin: 0, sky: 1,
@@ -97,16 +100,88 @@
         },
     }
 
+    // 调色风格：第一行「风格」按钮展开的风格行对应的整体色彩风格（独立于通透模式与第三行滑块）。
+    // 这些风格由 shader 里的一层「风格」统一完成：明度、曝光软肩、色温 / 色调、哑光抬黑、
+    // 对比 / 饱和、绿 / 蓝色相微调、清晰度、高光、锐化、冷暖分离色调与最后亮度；
+    // 仍然按选区权重作用，普通模式全图、天空 / 皮肤 / 水面模式只作用在选区内。
+    // 滑块、模式与风格可以叠加，互不覆盖数值。
+    const STYLES = {
+        none: { name: '默认', desc: '不使用风格，只保留通透、去偏色与手动参数' },
+        warm: {
+            name: '温暖色',
+            desc: '暖阳氛围：整体偏暖、肤色红润、亮部带金色，色彩更饱满',
+            bright: 0.04, temp: 0.75, tint: 0.12, sat: 0.48, contrast: 0.02, fade: 0.16,
+            shadow: [0.035, 0.010, -0.015],
+            high: [0.085, 0.040, -0.040],
+            green: -0.05, blueHue: 0, blueSat: 0, cyan: 0, warm: 0.12, clarity: 0.08,
+        },
+        fresh: {
+            name: '日系清新',
+            desc: '明亮轻透的日系空气感：抬暗部、低对比、奶油高光与青色阴影，草木更清透',
+            bright: 0.95, temp: -0.10, tint: -0.02, sat: 0.42, contrast: -0.18, fade: 0.62,
+            shadow: [0.010, 0.038, 0.060],
+            high: [0.020, 0.028, 0.030],
+            green: 1.25, blueHue: -0.045, blueSat: 0.42, cyan: 0.42, warm: 0, clarity: 0,
+        },
+        tealorange: {
+            name: '冷暖色调',
+            desc: '冷青阴影配暖橙高光，提高对比与色彩，通透又有电影感',
+            bright: 0.10, temp: 0.0, tint: 0.0, sat: 0.62, contrast: 0.58, fade: 0.0,
+            shadow: [-0.080, 0.030, 0.110],
+            high: [0.060, 0.025, -0.010],
+            green: 0.25, blueHue: -0.060, blueSat: 0.55, cyan: 1.05, warm: 0.75, clarity: 0.80,
+        },
+        coolpure: {
+            name: '清冷纯净',
+            desc: '清冷青蓝调，蓝天更纯净、对比清晰，画面干净克制',
+            bright: -0.10, temp: -0.24, tint: -0.015, sat: 0.05, contrast: 0.26, fade: 0.0,
+            shadow: [-0.020, 0.010, 0.040],
+            high: [-0.005, 0.010, 0.040],
+            green: 0.02, blueHue: -0.015, blueSat: 0.0, cyan: 0.05, warm: 0, clarity: 0.22,
+        },
+        vintage: {
+            name: '复古暖色',
+            desc: '暖橙奶油调、低对比哑光与抬高的暗部，像带暖色滤镜的旧照片',
+            bright: 0.50, temp: 0.88, tint: 0.0, sat: 0.32, contrast: -0.05, fade: 0.48,
+            shadow: [0.090, 0.045, 0.002],
+            high: [0.130, 0.095, 0.020],
+            green: -0.20, blueHue: 0, blueSat: -0.45, cyan: 0, warm: 0.08, clarity: 0,
+        },
+        goldenglow: {
+            name: '浮光跃金',
+            gold: true,
+            desc: '浮光跃金：浓郁暖金与高饱和色彩，S 形明暗对比让暗部更深、金色高光更亮，细节锐利；原图光照少时会补一点高光，原图亮度够则不额外加',
+            // 配方顺序：明度 +50 → 亮度 +100 → 对比度 +30 → 色彩清晰度 +100 → 高光 +100 →
+            // 锐化 +30 → 色温 +30 → 最后亮度 -30。各档按 shader 软肩 / S 曲线 / 色彩浓度
+            // 校准到参考图观感（对照「浮光跃金二-2」）：压暗部、提亮部、显著提高色彩浓度，
+            // 高光泛金而不死白，暗部偏暖深；shadow / high / sat / warm 与色温共同组成暖金分离色调。
+            // 高光 +100 按原图亮度自适应：暗图 / 光照少的图才给亮部补亮，原图够亮就不补，
+            // 配合软肩避免亮图高光过曝。
+            value: 0.50, bright: 0.38, contrast: 0.30, clarity: 1.00,
+            highlight: 1.00, sharpen: 0.30, temp: 0.30, postBright: -0.24,
+            sat: 0.14, fade: 0.0,
+            shadow: [0.042, 0.020, -0.270],
+            high: [0.020, 0.040, 0.0],
+            green: 0, blueHue: 0, blueSat: 0, cyan: 0, warm: 0.26,
+        },
+    }
+
     // 特殊模式：自动识别选区后只处理选区内。每个方案单独放在一个文件里
     // （grade-sky.js / grade-skin.js / grade-water.js），主文件只负责通用流程：
     // 检测 → 套配方 → 把配方和选区送进 shader → 手动选区笔刷。
     const SPECIAL_MODES = {
-        sky: { label: '天空类型', module: 'GradeSky' },
+        sky: { label: '当前天空', module: 'GradeSky' },
         skin: { label: '皮肤范围', module: 'GradeSkin' },
         water: { label: '水面类型', module: 'GradeWater' },
     }
 
     let gradeMode = ''
+    let styleId = 'none'
+    let styleOpen = false           // 第一行「风格」按钮展开的风格按钮行；收起后风格效果保留
+    let styleBtns = []
+    let styleBtn = null
+    let styleRow = null
+    let styleSwitching = false
     // 特殊模式检测结果（start / 应用后重新统计）和用户选的类型（auto = 按检测结果）。
     // regionCanvas 是可手动编辑的蒙版，regionAutoCanvas 是自动结果，用来「重置选区」。
     let regionInfo = null
@@ -139,6 +214,19 @@
     let regionBrushSize = 300
     let regionBrushFeather = 70
     let regionBrushStrength = 30
+    let regionSelStrength = 100      // 特殊模式选区整体强度 0..100：乘在选区权重上，不破坏手动强弱分布
+    let regionBodyActive = false     // 当前特殊模式选区是否叠加了「人体识别」调整
+    let regionBodyCanvas = null      // 特殊模式：当前人体选区边界（灰度权重，alpha 255）
+    let regionBodyCtx = null
+    let regionBodyAutoCanvas = null  // 特殊模式：自动识别人体边界（用于恢复自动）
+    let regionBodyAutoCtx = null
+    let regionBodyBaseCanvas = null  // 特殊模式：人体调整前的最终选区快照
+    let regionBodyBaseCtx = null
+    let regionBodyBaseValid = false
+    let regionManualAfterBody = false // 人体选区完成后是否又手动修过特殊模式选区
+    let regionPersonBtn = null
+    let regionSelStrengthEl = null
+    let regionSelStrengthVal = null
     let specialLeaving = false
     let modeSwitching = false
 
@@ -149,6 +237,26 @@
         ['R', '红'], ['G', '绿'], ['B', '蓝'],
         ['C', '青'], ['M', '品'], ['Y', '黄'],
     ]
+
+    // 特殊操作：按颜色口诀做针对特定色相 / 色调的改色（参数名 -> shader 分支号）。
+    const FX_OPS = {
+        seaBlue: {
+            id: 1, name: '海变蓝', brief: '减黄 · 加青',
+            desc: '海变蓝：减黄，加青色更显蓝——只挑蓝色 / 青色相，压掉黄色干扰、提纯并往青偏一点，海天更干净通透',
+        },
+        waterGreen: {
+            id: 2, name: '水变绿', brief: '减红 · 加绿',
+            desc: '水变绿：先减红，再加绿——只挑蓝绿 / 青蓝水色相，压红补绿，让水色偏青绿',
+        },
+        grassGreen: {
+            id: 3, name: '枯草返青', brief: '减洋红 · 加青黄',
+            desc: '草枯黄更简单：减洋红，加青黄——只挑枯黄 / 黄绿色相，去洋红脏色、补青黄往青绿拉',
+        },
+        warm: {
+            id: 4, name: '暖调', brief: '改红黄',
+            desc: '要暖调改红黄——整体加红黄、收一点蓝，画面里的红橙黄再补一点饱和度与气色',
+        },
+    }
 
     let hook = null
     let active = false
@@ -235,6 +343,18 @@
     let castRemoveEls = {}
     let castRemoveVals = {}
 
+    // 特殊操作：fxId 为当前选中的口诀方案，fxAmount 0..100 统一控制强度。
+    let fxId = ''
+    let fxAmount = 65
+    let fxOpen = false
+    let fxBtn = null
+    let fxRow = null
+    let fxHint = null
+    let fxAmountEl = null
+    let fxAmountVal = null
+    let fxClearBtn = null
+    let fxBtns = []
+
     let params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0, blacks: 100, whites: 100, curve: 0 }
     let ranges = {}
     let vals = {}
@@ -244,7 +364,6 @@
     let lights = []
     let lightMode = false
     let lightDrag = null           // 拖动已有光源：{ index, mode: 'move'|'resize', ... }
-    let pendingLight = null        // 正在拖出的新光源
     let selectedLight = -1
     let lightKind = 0              // 0 柔光 1 均匀 2 聚光 3 丁达尔
     let lightShape = 0             // 0 圆形 1 伞形 2 条形 3 扇形
@@ -264,13 +383,66 @@
     let lightAngleVal = null
     let lightBtn = null
     let lightRow = null
+    let lightAddBtn = null
 
     // 减弱蒙版：mask 用左上角原点的画布坐标（长边最多 MASK_MAX），shader 里按 alpha 混回原图
     let maskCanvas = null
     let maskCtx = null
     let maskW = 0
     let maskH = 0
-    let maskAlpha = null           // 蒙版透明度（= 减弱量 0..255），和画布同尺寸
+    let maskAlpha = null           // 最终蒙版透明度（= 减弱量 0..255），和画布同尺寸
+    let maskAuto = null            // 蒙版底稿：人体识别直接调整这里，再由此叠上手动画笔笔迹
+    let maskAutoTouched = null     // 底稿里用过的范围（0/1），显示蒙版时用
+    let maskBasePainted = false    // 底稿是否已有内容（人体选区或折叠进来的手动笔迹）
+    let maskAutoKind = ''          // '' | 'person'：当前底稿是否含人体选区调整
+    let personBtn = null
+    // 人体选区：全局最终蒙版只有一份（普通 / 风格是 maskAuto→maskAlpha，特殊模式是 regionCanvas）。
+    // 每次人体识别只相当于自动选中人体区域（边界画布），再把这个区域内的蒙版数值调整到「选区强度」；
+    // 两条路径共用同一套编辑交互与操作行。
+    let bodyEditing = false
+    let bodyTarget = ''            // 'mask' | 'region'
+    let bodyEditMode = 'add'       // 'add' | 'erase'
+    let bodyBusy = false           // 正在识别人体
+    let bodyToken = 0              // 识别人体任务令牌：退出 / 切换模式后忽略旧结果
+    let bodyStroke = null
+    let bodyCursorNorm = null
+    let bodyUndo = []              // 人体边界修改的撤销快照（ImageData，最多 12 步）
+    let bodyBrushSize = 300
+    let bodyBrushFeather = 70
+    let bodyView = false           // 人体选区编辑时是否叠加红色显示（对应「显示」按钮）
+    let bodyMaskCanvas = null      // 普通 / 风格模式：可编辑人体选区边界（RGB 写权重、alpha 255）
+    let bodyMaskCtx = null
+    let bodyMaskAutoCanvas = null  // 自动识别人体边界（用于恢复自动）
+    let bodyMaskAutoCtx = null
+    let bodyMaskW = 0
+    let bodyMaskH = 0
+    let bodyMaskExists = false     // 是否已建立过人体选区（点击「人体识别」时优先继续编辑）
+    let bodyMaskAny = false        // 当前人体选区边界是否非空
+    let bodyMaskStrength = 100     // 人体选区强度（全局共用）：100 = 人体完全应用效果，0 = 人体保持原样、不应用效果
+    let bodyBaseMask = null        // 普通 / 风格模式：人体调整前的最终蒙版底稿快照（保护量）
+    let bodyBaseTouched = null     // 人体调整前的已使用范围快照
+    let bodyMaskBaseReady = false
+    let bodySyncCanvas = null
+    let bodySyncCtx = null
+    let bodyOverlayCanvas = null
+    let bodyOverlayCtx = null
+    let bodyOverlayImg = null
+    let personRow = null
+    let personHint = null
+    let personAddBtn = null
+    let personEraseBtn = null
+    let personStrengthEl = null
+    let personStrengthVal = null
+    let personSizeEl = null
+    let personSizeVal = null
+    let personFeatherEl = null
+    let personFeatherVal = null
+    let personUndoBtn = null
+    let personRedetectBtn = null
+    let personResetBtn = null
+    let personClearBtn = null
+    let personFinishBtn = null
+    let personViewBtn = null
     let maskImg = null             // 写回画布用的 ImageData（只改 alpha 通道）
     let maskBase = null            // 这一笔开始时的蒙版快照：新的一笔从它往上累加
     let maskAcc = null             // 这一笔累计的笔刷覆盖：同一处反复涂过按次数累加
@@ -403,10 +575,14 @@
         return REGION_EFFECT_KEYS.some((k) => Math.abs(r[k] || 0) > 0.0001)
     }
 
+    function fxHasEffect() {
+        return !!(fxId && FX_OPS[fxId] && fxAmount > 0)
+    }
+
     function hasEffect() {
-        return !!(clarityHasEffect() || regionEffectsHasEffect() ||
+        return !!(clarityHasEffect() || regionEffectsHasEffect() || styleHasEffect() ||
             (lights.length && lightStrength > 0) ||
-            castHasEffect() || castRemoveHasEffect() || toneHasAny)
+            castHasEffect() || castRemoveHasEffect() || toneHasAny || fxHasEffect())
     }
 
     // 用近中性像素的均值描述偏色方向，只用于状态提示（不参与渲染）
@@ -507,7 +683,7 @@
         overlay.style.pointerEvents = (!hidden && enabled) ? 'auto' : 'none'
         if (hidden) overlay.style.cursor = ''
         else if (spaceDown) overlay.style.cursor = 'grab'
-        else if (maskMode || toneMode || (regionToolOpen && regionEditMode)) overlay.style.cursor = 'none'
+        else if (bodyEditing || maskMode || toneMode || (regionToolOpen && regionEditMode)) overlay.style.cursor = 'none'
         else if (lightMode || castPick) overlay.style.cursor = 'crosshair'
         else overlay.style.cursor = ''
     }
@@ -540,6 +716,28 @@
         return MODES[gradeMode] || MODES.auto
     }
 
+    function gradeStyle() {
+        return STYLES[styleId] || STYLES.none
+    }
+
+    // 原图是否光照偏少（0..1）：用底图亮度 90% 分位判断，p90 ≤ 0.70 算暗图 / 光照少，
+    // p90 ≥ 0.80 算亮度足够，中间 smoothstep 过渡。只给浮光跃金的自适应高光用。
+    function styleDimFactor() {
+        const p90 = (levels && typeof levels.p90 === 'number') ? levels.p90 : 1
+        const t = clamp((0.80 - p90) / (0.80 - 0.70), 0, 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    function styleHasEffect() {
+        return !!(styleId && styleId !== 'none' && STYLES[styleId])
+    }
+
+    // 通透模块是否正在使用（选了模式或滑块已有变化）。风格和通透是同级二选一：
+    // 两者不会同时生效，想叠加时先点「应用」把一边压进底稿，再选另一边。
+    function clarityActive() {
+        return !!(gradeMode || clarityHasEffect() || regionEffectsHasEffect())
+    }
+
     // ===== 特殊模式（天空 / 皮肤 / 水面）=====
     function specialCfg() {
         return SPECIAL_MODES[gradeMode] || null
@@ -568,7 +766,9 @@
 
     function regionCoverageNow() {
         if (!regionCanvas || !root.GradeRegion) return regionInfo ? regionInfo.coverage : 0
-        if (!regionEdited && regionInfo) return regionInfo.coverage
+        // 人体调整会改写 regionCanvas 里人体区域的数值，此时 regionInfo.coverage 还是
+        // 自动检测时的旧覆盖率，必须直接统计最终选区画布
+        if (!regionEdited && regionInfo && !regionBodyActive) return regionInfo.coverage
         return root.GradeRegion.coverageOf(regionCanvas)
     }
 
@@ -681,7 +881,9 @@
     // 上传 / 显示用哪张：正在涂抹时用清晰的蒙版（拖动实时跟手），
     // 松手后再换成羽化副本，只柔化外轮廓。
     function regionUploadCanvas() {
-        return (regionStroke || !regionTexCanvas) ? regionCanvas : regionTexCanvas
+        // 人体边界笔刷拖动时直接显示最终选区 regionCanvas（拖动中不反复做外轮廓羽化，松手后再刷新）
+        return (regionStroke || (bodyEditing && bodyTarget === 'region' && bodyStroke) || !regionTexCanvas)
+            ? regionCanvas : regionTexCanvas
     }
 
     // 可编辑选区固定长边 512：比自动检测的 256px 细一些，手动补选 / 去除的边缘更自然，
@@ -716,6 +918,17 @@
 
     function resetRegionState() {
         regionToken++
+        if (bodyEditing && bodyTarget === 'region') {
+            bodyEditing = false
+            bodyTarget = ''
+            bodyStroke = null
+            bodyCursorNorm = null
+            bodyUndo = []
+            bodyView = false
+            cancelBodyDetection()
+        }
+        resetRegionBodyLayer()
+        regionSelStrength = 100
         regionInfo = null
         regionCanvas = null
         regionAutoCanvas = null
@@ -739,6 +952,11 @@
 
     // 重新检测：底图变化（进入 / 应用）后调用；失败时留一张空选区，仍可用手动笔刷补。
     function detectRegion() {
+        if (bodyEditing && bodyTarget === 'region') finishBodyEditing(true)
+        resetRegionBodyLayer()
+        regionSelStrength = 100
+        if (regionSelStrengthEl) regionSelStrengthEl.value = '100'
+        if (regionSelStrengthVal) regionSelStrengthVal.textContent = '100'
         const mod = regionModule()
         regionToken++
         const token = regionToken
@@ -766,7 +984,8 @@
                 Promise.resolve(mod.refine(source, base, (msg) => {
                     if (active && regionToken === token && gradeMode) setStatus(msg)
                 })).then((info) => {
-                    if (!active || regionToken !== token || regionEdited) return
+                    if (!active || regionToken !== token || regionEdited || regionBodyActive ||
+                        (bodyEditing && bodyTarget === 'region')) return
                     // 模型失败 / 没检到：把状态从「正在识别…」恢复成普通选区提示
                     if (!info || !info.canvas) { updateRegionStatus(); return }
                     const oldType = base && base.type
@@ -788,6 +1007,7 @@
                     // 模型精修可能在保存之后才回来：画面已经和刚保存的文件不同，
                     // 重新算作有改动，切换模式时仍会正常确认。
                     setTouched(hasEffect())
+                    updateSpecialUi()
                     updateRegionUi()
                     updateRegionStatus()
                     scheduleFrame()
@@ -802,7 +1022,6 @@
         // 打光位置：界面用左上角原点，纹理 uv 的 y 向上，这里顺手翻转
         const list = []
         for (const L of lights) list.push(lightUniform(L))
-        if (pendingLight && pendingLight.r > 0.001) list.push(lightUniform(pendingLight))
         // 去偏色：自动强度控制白平衡校正幅度；总强度再统一缩放自动中和与手动去色
         const ca = castAmountMix()
         const ga = clarityAmountMix()
@@ -851,6 +1070,7 @@
             skin: special ? 0 : mode().skin,
             // 特殊模式：选区蒙版 + 各方案自己的 HSL / 高光 / 纹理 / 降噪 / 渐变曝光
             skyOn,
+            skyStrength: specialCfg() ? clamp(regionSelStrength, 0, 100) / 100 : 1,
             skyView: regionView ? 1 : 0,
             skyCanvas: regionUploadCanvas(),
             // 皮肤模式的面部立体光 / 眼睛辅助图（其他模式为 null，shader 不采样）
@@ -882,18 +1102,45 @@
             regGrad: specialOn ? (special.grad || 0) / 100 * sa : 0,
             skyExposure: specialOn ? (special.exposure || 0) / 100 * sa : 0,
             skyHighComp: specialOn ? (special.highComp || 0) * sa : 0,
+            // 调色风格层（在 shader 里按 gw 作用，普通模式全图、特殊模式只作用在选区内）
+            styleOn: styleHasEffect(),
+            styleGold: styleHasEffect() && gradeStyle().gold ? 1 : 0,
+            // 浮光跃金：按原图亮度 p90 判断光照是否偏少——p90 ≤ 0.70 全量补高光，
+            // ≥ 0.80（原图本身够亮）不额外补，中间平滑过渡，避免亮图高光过曝
+            styleDim: (styleHasEffect() && gradeStyle().gold) ? styleDimFactor() : 0,
+            styleValue: styleHasEffect() ? (gradeStyle().value || 0) : 0,
+            styleBright: styleHasEffect() ? (gradeStyle().bright || 0) : 0,
+            styleTemp: styleHasEffect() ? (gradeStyle().temp || 0) : 0,
+            styleTint: styleHasEffect() ? (gradeStyle().tint || 0) : 0,
+            styleSat: styleHasEffect() ? (gradeStyle().sat || 0) : 0,
+            styleContrast: styleHasEffect() ? (gradeStyle().contrast || 0) : 0,
+            styleFade: styleHasEffect() ? (gradeStyle().fade || 0) : 0,
+            styleShadow: styleHasEffect() ? (gradeStyle().shadow || [0, 0, 0]) : [0, 0, 0],
+            styleHigh: styleHasEffect() ? (gradeStyle().high || [0, 0, 0]) : [0, 0, 0],
+            styleGreen: styleHasEffect() ? (gradeStyle().green || 0) : 0,
+            styleBlueHue: styleHasEffect() ? (gradeStyle().blueHue || 0) : 0,
+            styleBlueSat: styleHasEffect() ? (gradeStyle().blueSat || 0) : 0,
+            styleCyan: styleHasEffect() ? (gradeStyle().cyan || 0) : 0,
+            styleWarm: styleHasEffect() ? (gradeStyle().warm || 0) : 0,
+            styleClarity: styleHasEffect() ? (gradeStyle().clarity || 0) : 0,
+            styleHighlight: styleHasEffect() ? (gradeStyle().highlight || 0) : 0,
+            styleSharpen: styleHasEffect() ? (gradeStyle().sharpen || 0) : 0,
+            stylePostBright: styleHasEffect() ? (gradeStyle().postBright || 0) : 0,
             compare: (comparing || spaceDown || cmpDown) ? 1 : 0,
             wbOn: castHasEffect(),
             wb,
             remOn: castRemoveHasEffect(),
             remA,
             remB,
+            fxType: fxHasEffect() ? (FX_OPS[fxId].id | 0) : 0,
+            fxAmt: fxHasEffect() ? clamp(fxAmount, 0, 100) / 100 : 0,
             lights: list,
             lightStrength: clamp(lightStrength, 0, 100) / 100,
             lightTemp: clamp(lightTemp, -100, 100) / 100,
             lightEdge: clamp(lightEdge, 0, 100) / 100,
             maskOn: !!maskPainted,
-            maskView: !!maskView,
+            // 普通 / 风格模式的人体选区编辑在覆盖层上用 2D 实时叠加绘制，避免拖动时频繁重传整张蒙版
+            maskView: !!maskView && !(bodyEditing && bodyTarget === 'mask'),
             toneOn: !!toneHasAny,
         }
     }
@@ -1003,13 +1250,14 @@
         ctx.setTransform(bw / w, 0, 0, bh / h, 0, 0)
         ctx.clearRect(0, 0, w, h)
         const geom = overlayImageGeom()
+        // 普通 / 风格模式下的人体选区编辑：在覆盖层上实时叠加红色选区，
+        // 不需要每落一个笔刷点就重算并重传整张效果蒙版
+        if (bodyEditing && bodyTarget === 'mask' && bodyView) drawBodyOverlay(ctx, geom)
+        if (bodyEditing && bodyTarget === 'region' && regionView) drawRegionBodyBoundary(ctx, geom)
         if (lightMode && geom.iw > 0 && geom.ih > 0) {
             for (let i = 0; i < lights.length; i++) {
                 drawLight(ctx, lights[i], geom.ox, geom.oy, geom.iw, geom.ih,
                     i === selectedLight ? 'selected' : 'idle')
-            }
-            if (pendingLight && pendingLight.r > 0.001) {
-                drawLight(ctx, pendingLight, geom.ox, geom.oy, geom.iw, geom.ih, 'pending')
             }
         }
 
@@ -1143,6 +1391,40 @@
             ctx.fillStyle = color
             ctx.fill()
         }
+
+        // 人体选区边界笔刷圈：补选绿、去除红，Shift 临时反向
+        if (bodyEditing && bodyCursorNorm && !spaceDown && !overlayPan) {
+            const x = geom.ox + bodyCursorNorm.nu * geom.iw
+            const y = geom.oy + bodyCursorNorm.nv * geom.ih
+            const scale = W > 0 ? geom.iw / W : 1
+            const r = Math.max(3, bodyBrushSize * 0.5 * scale)
+            const inner = Math.max(1, featherInner(r, bodyBrushFeather))
+            const mode = effectiveBodyMode()
+            const color = mode === 'erase' ? 'rgba(255, 120, 110, 0.98)' : 'rgba(110, 240, 140, 0.98)'
+            ctx.beginPath()
+            ctx.arc(x, y, r, 0, Math.PI * 2)
+            ctx.lineWidth = 3
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)'
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(x, y, r, 0, Math.PI * 2)
+            ctx.lineWidth = 1.4
+            ctx.strokeStyle = color
+            ctx.stroke()
+            if (inner > 1 && inner < r - 0.5) {
+                ctx.beginPath()
+                ctx.arc(x, y, inner, 0, Math.PI * 2)
+                ctx.lineWidth = 1
+                ctx.setLineDash([3, 3])
+                ctx.strokeStyle = color.replace('0.98', '0.55')
+                ctx.stroke()
+                ctx.setLineDash([])
+            }
+            ctx.beginPath()
+            ctx.arc(x, y, 2, 0, Math.PI * 2)
+            ctx.fillStyle = color
+            ctx.fill()
+        }
     }
 
     function syncLightControls() {
@@ -1162,6 +1444,12 @@
         }
         syncLightControls()
         if (lightRow) lightRow.classList.toggle('hidden', !lightMode)
+        if (lightAddBtn) {
+            lightAddBtn.disabled = lights.length >= LIGHT_MAX
+            lightAddBtn.title = lights.length >= LIGHT_MAX
+                ? ('最多 ' + LIGHT_MAX + ' 个光源，先撤销或清除一个')
+                : '添加一个光源（默认在画面中央），添加后拖动光源可移动位置、拖外圈调范围；也可按住 Ctrl 点击画面在该处新增光源'
+        }
     }
 
     function selectLight(i) {
@@ -1217,6 +1505,7 @@
     function setLightMode(on) {
         if (!active) return
         const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
         if (next && (maskMode || maskView)) {
             if (maskStroke) endMaskStroke()
             maskMode = null
@@ -1228,13 +1517,13 @@
         if (next && toneMode) setToneMode(null)
         if (next) setClarityOpen(false)
         if (next) closeCastRow()
+        if (next) closeFxRow()
         if (next) {
             if (regionToolOpen) setRegionTool(false)
             if (regionView) setRegionView(false)
         }
         lightMode = next
         lightDrag = null
-        pendingLight = null
         updateOverlayState()
         syncOverlayGeometry()
         updateLightUi()
@@ -1242,13 +1531,12 @@
         ensureBarFits()
         scheduleFrame()
         setStatus(lightMode
-            ? '打光：拖动放置光源，中心可放到画面外；B 关闭'
+            ? '打光：点「添加光源」或按住 Ctrl 点击画面添加；拖动光源移动，拖外圈调范围；B 关闭'
             : '已关闭打光；光源效果保留，点「打光」可继续添加或调整')
     }
 
     function clearLights() {
         lights = []
-        pendingLight = null
         lightDrag = null
         selectedLight = -1
         setTouched(hasEffect())
@@ -1263,7 +1551,6 @@
         if (!lights.length) return
         lights.pop()
         selectedLight = Math.min(selectedLight, lights.length - 1)
-        pendingLight = null
         lightDrag = null
         setTouched(hasEffect())
         updateLightUi()
@@ -1271,6 +1558,55 @@
         updateBarMetrics()
         scheduleFrame()
         setStatus(lights.length ? ('已撤销一个光源，还剩 ' + lights.length + ' 个') : '已撤销最后一个光源')
+    }
+
+    // 在指定归一化位置新增一个光源并选中（默认半径 LIGHT_DEFAULT_R）
+    function addLightAt(x, y) {
+        if (lights.length >= LIGHT_MAX) {
+            info('最多 ' + LIGHT_MAX + ' 个光源，先点「清除光」或撤销一个')
+            return null
+        }
+        const L = {
+            x: clamp(x, -LIGHT_MARGIN, 1 + LIGHT_MARGIN),
+            y: clamp(y, -LIGHT_MARGIN, 1 + LIGHT_MARGIN),
+            r: LIGHT_DEFAULT_R,
+            shape: lightShape,
+            kind: lightKind,
+            angle: lightAngle,
+        }
+        lights.push(L)
+        selectedLight = lights.length - 1
+        setTouched(true)
+        selectLight(selectedLight)
+        setStatus('已加光源 ' + lights.length + ' / ' + LIGHT_MAX + '：拖动移动，拖外圈调范围；Ctrl+点击再加，Delete 删除选中')
+        return L
+    }
+
+    // 点「添加光源」：默认放在画面中央；中央附近已有光源时错开一点，避免完全重叠
+    function addLightCentered() {
+        if (!active || !lightMode) return
+        const spots = [[0.5, 0.5], [0.62, 0.58], [0.38, 0.58], [0.5, 0.38]]
+        let x = 0.5, y = 0.5
+        for (let i = 0; i < spots.length; i++) {
+            const sx = spots[i][0], sy = spots[i][1]
+            if (!lights.some((L) => Math.abs(L.x - sx) < 0.06 && Math.abs(L.y - sy) < 0.06)) {
+                x = sx; y = sy
+                break
+            }
+        }
+        addLightAt(x, y)
+    }
+
+    // 删除当前选中的光源（Delete / Backspace）；删完自动选中相邻的一个，方便连续调整
+    function deleteSelectedLight() {
+        if (!lights.length || selectedLight < 0 || selectedLight >= lights.length) return false
+        const i = selectedLight
+        lights.splice(i, 1)
+        lightDrag = null
+        setTouched(hasEffect())
+        selectLight(lights.length ? Math.min(i, lights.length - 1) : -1)
+        setStatus(lights.length ? ('已删除选中光源，还剩 ' + lights.length + ' 个') : '已删除最后一个光源')
+        return true
     }
 
     function normFromClient(e) {
@@ -1300,15 +1636,59 @@
         return { dist, radius: Math.sqrt(rx * rx + ry * ry), w: size.w, h: size.h }
     }
 
+    // 命中测试按光源实际形状（圆形 / 椭圆伞形 / 条形 / 扇形）和角度判断：
+    // 中心附近可直接拖动，形状内部可拖动移动，靠近轮廓 10px 内拖动改范围。
+    function lightHitInfo(p, L) {
+        const size = imageCssSize()
+        const dx = (p.nu - L.x) * size.w
+        const dy = (p.nv - L.y) * size.h
+        const dist = Math.sqrt(dx * dx + dy * dy)
+        const rpx = L.r * size.w
+        if (dist <= Math.max(10, rpx * 0.14)) return { center: true, body: true, edge: 0 }
+        const ang = (L.angle | 0) * Math.PI / 180
+        const ca = Math.cos(ang), sa = Math.sin(ang)
+        const lx = dx * ca + dy * sa
+        const ly = -dx * sa + dy * ca
+        const shape = L.shape | 0
+        if (shape === 3) {
+            const half = 0.62
+            const ad = Math.abs(Math.atan2(ly, lx))
+            const inside = dist <= rpx && ad <= half
+            const side = inside ? dist * Math.sin(Math.max(0, half - ad)) : dist * Math.min(1, Math.abs(ad - half))
+            const edgePx = Math.min(Math.abs(dist - rpx), side)
+            return { center: false, body: inside, edge: edgePx }
+        }
+        const rx = Math.max(1, rpx)
+        const ry = Math.max(1, shape === 1 ? rpx / 1.38 : (shape === 2 ? rpx / 2.9 : rpx))
+        const m = Math.sqrt((lx / rx) * (lx / rx) + (ly / ry) * (ly / ry))
+        const edgePx = Math.abs(m - 1) * Math.min(rx, ry)
+        return { center: false, body: m <= 1, edge: edgePx }
+    }
+
     function hitLight(p) {
+        let ring = null
+        let body = null
+        const sizeW = imageCssSize().w
         for (let i = lights.length - 1; i >= 0; i--) {
             const L = lights[i]
-            const m = lightMetrics(p, L)
-            const rad = L.r * m.w
-            if (m.dist <= Math.max(10, rad * 0.14)) return { index: i, mode: 'move' }
-            if (rad > 12 && Math.abs(m.dist - rad) <= 10) return { index: i, mode: 'resize' }
+            const h = lightHitInfo(p, L)
+            if (h.center) return { index: i, mode: 'move' }
+            if (!ring && L.r * sizeW > 12 && h.edge <= 10) ring = { index: i, mode: 'resize' }
+            if (!body && h.body) body = { index: i, mode: 'move' }
         }
-        return null
+        return ring || body
+    }
+
+    function updateLightHoverCursor(e) {
+        if (!overlay || !lightMode) return
+        if (overlayPan || lightDrag) return
+        if (e && (e.ctrlKey || e.metaKey)) {
+            overlay.style.cursor = 'copy'
+            return
+        }
+        const p = e ? normFreeFromClient(e) : null
+        const hit = p ? hitLight(p) : null
+        overlay.style.cursor = hit ? (hit.mode === 'resize' ? 'ew-resize' : 'move') : 'crosshair'
     }
 
     function onLightDown(e) {
@@ -1316,6 +1696,25 @@
         const p = normFreeFromClient(e)
         if (!p) return
         e.preventDefault()
+        // 按住 Ctrl / Cmd + 点击：在点击处再新增一个光源；按住拖动可顺手移位置
+        if (e.ctrlKey || e.metaKey) {
+            const L = addLightAt(p.nu, p.nv)
+            if (L) {
+                lightDrag = {
+                    index: lights.length - 1,
+                    mode: 'move',
+                    grabNu: 0,
+                    grabNv: 0,
+                    moved: false,
+                    fresh: true,
+                    orig: { x: L.x, y: L.y, r: L.r },
+                }
+                try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+                overlay.style.cursor = 'grabbing'
+            }
+            scheduleFrame()
+            return
+        }
         const hit = hitLight(p)
         if (hit) {
             const L = lights[hit.index]
@@ -1328,86 +1727,63 @@
                 moved: false,
                 orig: { x: L.x, y: L.y, r: L.r },
             }
-            pendingLight = null
             try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
-            setStatus(hit.mode === 'move' ? '拖动光源中心：可以拖到画面外' : '拖动外圈调整光照范围')
+            overlay.style.cursor = hit.mode === 'move' ? 'grabbing' : 'ew-resize'
+            setStatus(hit.mode === 'move' ? '拖动光源移动位置（可拖到画面外）；按 Delete 删除选中光源' : '拖动外圈调整光照范围；按 Delete 删除选中光源')
             scheduleFrame()
             return
         }
-        // 点空白处：拖出一个新光源（起点是中心，拖多远就是半径）
-        selectedLight = -1
-        lightDrag = null
-        pendingLight = {
-            x: p.nu, y: p.nv, r: 0,
-            shape: lightShape, kind: lightKind, angle: lightAngle,
-        }
-        try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
-        updateLightUi()
-        setStatus('拖出光照范围：起点是光源中心，松手放下')
+        // 点空白处只取消选中；新增光源走「添加光源」按钮或 Ctrl+点击画面
+        if (selectedLight !== -1) selectLight(-1)
+        setStatus('拖动光源移动，拖外圈调范围；点「添加光源」或按住 Ctrl 点击画面新增光源')
+        updateLightHoverCursor(e)
         scheduleFrame()
     }
 
     function onLightMove(e) {
+        if (!lightDrag) return
         const p = normFreeFromClient(e)
         if (!p) return
-        if (lightDrag) {
-            const L = lights[lightDrag.index]
-            if (!L) return
-            if (lightDrag.mode === 'move') {
-                L.x = p.nu - lightDrag.grabNu
-                L.y = p.nv - lightDrag.grabNv
-            } else {
-                L.r = clamp(lightMetrics(p, L).radius, 0.008, 4.0)
-            }
-            lightDrag.moved = true
-            setTouched(true)
-            scheduleFrame()
-            return
+        const L = lights[lightDrag.index]
+        if (!L) return
+        if (lightDrag.mode === 'move') {
+            L.x = p.nu - lightDrag.grabNu
+            L.y = p.nv - lightDrag.grabNv
+        } else {
+            L.r = clamp(lightMetrics(p, L).radius, 0.008, 4.0)
         }
-        if (!pendingLight) return
-        pendingLight.r = clamp(lightMetrics(p, pendingLight).radius, 0.008, 4.0)
+        lightDrag.moved = true
+        setTouched(true)
         scheduleFrame()
     }
 
     function onLightUp(e) {
-        if (lightDrag) {
-            try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
-            const moved = !!lightDrag.moved
-            if (moved) setTouched(true)
-            lightDrag = null
-            updateLightUi()
-            scheduleFrame()
-            if (moved) setStatus('已调整光源位置 / 范围')
-            return
-        }
-        if (!pendingLight) return
+        if (!lightDrag) return
+        const d = lightDrag
+        lightDrag = null
         try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
-        const L = pendingLight
-        pendingLight = null
-        if (L && L.r >= 0.02) {
-            if (lights.length >= LIGHT_MAX) {
-                info('最多 ' + LIGHT_MAX + ' 个光源，先点「清除光」或撤销一个')
-            } else {
-                lights.push({ x: L.x, y: L.y, r: L.r, shape: L.shape, kind: L.kind, angle: L.angle })
-                selectedLight = lights.length - 1
-                setTouched(true)
-                selectLight(selectedLight)
-                setStatus('已加光源 ' + lights.length + ' / ' + LIGHT_MAX + ' · 拖中心可移出画面')
-            }
-        }
+        if (d.moved) setTouched(true)
         updateLightUi()
+        updateLightHoverCursor(e)
         scheduleFrame()
+        if (d.fresh) setStatus('已加光源 ' + lights.length + ' / ' + LIGHT_MAX + '：拖动移动，拖外圈调范围；Ctrl+点击再加，Delete 删除选中')
+        else if (d.moved) setStatus('已调整光源位置 / 范围')
     }
 
     function cancelLightDrag() {
-        if (lightDrag && lights[lightDrag.index] && lightDrag.orig) {
+        if (lightDrag) {
             const L = lights[lightDrag.index]
-            L.x = lightDrag.orig.x
-            L.y = lightDrag.orig.y
-            L.r = lightDrag.orig.r
+            if (lightDrag.fresh && L && lightDrag.index === lights.length - 1) {
+                // Ctrl+点击刚加的光源还在拖动中：Esc 取消时把这次新增也撤掉
+                lights.pop()
+                selectLight(lights.length - 1)
+            } else if (L && lightDrag.orig) {
+                L.x = lightDrag.orig.x
+                L.y = lightDrag.orig.y
+                L.r = lightDrag.orig.r
+            }
         }
         lightDrag = null
-        pendingLight = null
         setTouched(hasEffect() || maskPainted)
         updateLightUi()
         scheduleFrame()
@@ -1470,6 +1846,11 @@
         }
         maskCtx.clearRect(0, 0, w, h)
         maskAlpha = new Uint8ClampedArray(w * h)
+        maskAuto = new Uint8ClampedArray(w * h)
+        maskAutoTouched = new Uint8Array(w * h)
+        maskBasePainted = false
+        maskAutoKind = ''
+        cancelBodyDetection()
         maskBase = new Uint8ClampedArray(w * h)
         maskAcc = new Float32Array(w * h)
         maskPrev = new Uint8Array(w * h)
@@ -1788,7 +2169,13 @@
         maskLastPoint = null
         maskPainted = false
         maskPending = null
+        maskAutoKind = ''
+        maskBasePainted = false
+        cancelBodyDetection()
+        resetBodyMaskLayer()
         if (maskAlpha) maskAlpha.fill(0)
+        if (maskAuto) maskAuto.fill(0)
+        if (maskAutoTouched) maskAutoTouched.fill(0)
         if (maskAcc) maskAcc.fill(0)
         if (maskPrev) maskPrev.fill(0)
         if (maskTouched) maskTouched.fill(0)
@@ -1799,20 +2186,1112 @@
 
     function clearMask() {
         if (!active) return
+        if (bodyEditing && bodyTarget === 'mask') finishBodyEditing(true)
         if (maskStroke) endMaskStroke()
         clearMaskPixels()
         setTouched(hasEffect())
         updateMaskUi()
+        updateOverlayState()
         updateBarMetrics()
         scheduleFrame()
-        setStatus('已清空减弱蒙版；调色与光源保持不变')
+        setStatus('已清空效果蒙版（含人体选区与手动笔迹）；调色、风格与光源保持不变')
+    }
+
+    // ===== 人体识别 / 人体选区 =====
+    // 全局始终只维护一份最终蒙版：
+    //   - 普通 / 风格模式（效果蒙版）：最终保护量在 maskAuto → maskAlpha；人体识别只把
+    //     人体边界内的保护量调整为「选区强度」对应值，边界外和此前的手动笔迹保持底稿值。
+    //   - 特殊模式（天空 / 皮肤 / 水面）：最终选区是 regionCanvas；人体识别只把人体边界内
+    //     的选区权重调整为「选区强度」对应值，边界外原有的自动 / 手动选区值保持不变。
+    // 人体边界画布只记录这次自动 / 手动选中的区域，用来重算区域内数值；
+    // 两条路径共用同一行操作项与同一套「补选 / 去除」边界笔刷；完成后保留选区与强度，
+    // 只退出编辑并收起红色叠加，避免用户不知道如何结束人体区域选择。
+    function resetBodyMaskLayer() {
+        bodyMaskCanvas = null
+        bodyMaskCtx = null
+        bodyMaskAutoCanvas = null
+        bodyMaskAutoCtx = null
+        bodyMaskW = 0
+        bodyMaskH = 0
+        bodyMaskExists = false
+        bodyMaskAny = false
+        bodyMaskStrength = 100
+        bodyBaseMask = null
+        bodyBaseTouched = null
+        bodyMaskBaseReady = false
+        bodyView = false
+        bodyUndo = []
+        bodyOverlayCanvas = null
+        bodyOverlayCtx = null
+        bodyOverlayImg = null
+    }
+
+    function resetRegionBodyLayer() {
+        regionBodyActive = false
+        regionBodyCanvas = null
+        regionBodyCtx = null
+        regionBodyAutoCanvas = null
+        regionBodyAutoCtx = null
+        regionBodyBaseCanvas = null
+        regionBodyBaseCtx = null
+        regionBodyBaseValid = false
+        regionManualAfterBody = false
+    }
+
+    function cancelBodyDetection() {
+        bodyToken++
+        bodyBusy = false
+        if (bodyStroke) {
+            bodyStroke = null
+            bodyCursorNorm = null
+        }
+    }
+
+    function bodyTargetNow() {
+        return specialCfg() ? 'region' : 'mask'
+    }
+
+    function activeBodyStrength() {
+        return bodyMaskStrength
+    }
+
+    function activeBodyCanvas() {
+        return bodyTarget === 'region' ? regionBodyCanvas : bodyMaskCanvas
+    }
+
+    function activeBodyCtx() {
+        return bodyTarget === 'region' ? regionBodyCtx : bodyMaskCtx
+    }
+
+    function activeBodyW() {
+        return bodyTarget === 'region' ? regionW : bodyMaskW
+    }
+
+    function activeBodyH() {
+        return bodyTarget === 'region' ? regionH : bodyMaskH
+    }
+
+    function activeBodyAutoCanvas() {
+        return bodyTarget === 'region' ? regionBodyAutoCanvas : bodyMaskAutoCanvas
+    }
+
+    function fillCanvasBlack(ctx, w, h) {
+        if (!ctx || !(w > 0 && h > 0)) return
+        ctx.save()
+        ctx.globalCompositeOperation = 'source-over'
+        ctx.fillStyle = '#000'
+        ctx.fillRect(0, 0, w, h)
+        ctx.restore()
+    }
+
+    // 把 src 画成 dst 的整张内容（黑底 + source-over，保持不透明，R 通道即权重）
+    function copyMaskCanvas(dst, w, h, src) {
+        if (!dst || !src || !(w > 0 && h > 0)) return false
+        const dctx = dst.getContext('2d')
+        if (!dctx) return false
+        try {
+            fillCanvasBlack(dctx, w, h)
+            dctx.imageSmoothingEnabled = true
+            dctx.imageSmoothingQuality = 'high'
+            dctx.drawImage(src, 0, 0, src.width || w, src.height || h, 0, 0, w, h)
+            return true
+        } catch (e) { return false }
+    }
+
+    function ensureBodyMaskCanvases() {
+        if (!(W > 0 && H > 0)) return false
+        const sc = Math.min(1, BODY_MAX / Math.max(1, W, H))
+        const w = Math.max(1, Math.round(W * sc))
+        const h = Math.max(1, Math.round(H * sc))
+        if (bodyMaskCanvas && bodyMaskCtx && bodyMaskAutoCanvas && bodyMaskAutoCtx &&
+            bodyMaskW === w && bodyMaskH === h) return true
+        bodyMaskW = w
+        bodyMaskH = h
+        bodyMaskCanvas = document.createElement('canvas')
+        bodyMaskCanvas.width = w
+        bodyMaskCanvas.height = h
+        bodyMaskCtx = bodyMaskCanvas.getContext('2d', { willReadFrequently: true })
+        bodyMaskAutoCanvas = document.createElement('canvas')
+        bodyMaskAutoCanvas.width = w
+        bodyMaskAutoCanvas.height = h
+        bodyMaskAutoCtx = bodyMaskAutoCanvas.getContext('2d', { willReadFrequently: true })
+        if (!bodyMaskCtx || !bodyMaskAutoCtx) {
+            resetBodyMaskLayer()
+            return false
+        }
+        fillCanvasBlack(bodyMaskCtx, w, h)
+        fillCanvasBlack(bodyMaskAutoCtx, w, h)
+        bodyUndo = []
+        bodyOverlayCanvas = null
+        bodyOverlayCtx = null
+        bodyOverlayImg = null
+        return true
+    }
+
+    function ensureRegionBodyCanvases() {
+        if (!(regionW > 0 && regionH > 0)) return false
+        const w = regionW
+        const h = regionH
+        if (regionBodyCanvas && regionBodyCtx && regionBodyAutoCanvas && regionBodyAutoCtx &&
+            regionBodyBaseCanvas && regionBodyBaseCtx &&
+            regionBodyCanvas.width === w && regionBodyCanvas.height === h) return true
+        regionBodyCanvas = document.createElement('canvas')
+        regionBodyCanvas.width = w
+        regionBodyCanvas.height = h
+        regionBodyCtx = regionBodyCanvas.getContext('2d', { willReadFrequently: true })
+        regionBodyAutoCanvas = document.createElement('canvas')
+        regionBodyAutoCanvas.width = w
+        regionBodyAutoCanvas.height = h
+        regionBodyAutoCtx = regionBodyAutoCanvas.getContext('2d', { willReadFrequently: true })
+        regionBodyBaseCanvas = document.createElement('canvas')
+        regionBodyBaseCanvas.width = w
+        regionBodyBaseCanvas.height = h
+        regionBodyBaseCtx = regionBodyBaseCanvas.getContext('2d', { willReadFrequently: true })
+        if (!regionBodyCtx || !regionBodyAutoCtx || !regionBodyBaseCtx) {
+            resetRegionBodyLayer()
+            return false
+        }
+        fillCanvasBlack(regionBodyCtx, w, h)
+        fillCanvasBlack(regionBodyAutoCtx, w, h)
+        fillCanvasBlack(regionBodyBaseCtx, w, h)
+        regionBodyBaseValid = false
+        regionManualAfterBody = false
+        bodyUndo = []
+        return true
+    }
+
+    // 开始一轮人体调整前，把当前最终效果蒙版（含已手动涂抹的笔迹）折叠成底稿快照。
+    // 之后人体选区的强度 / 边界变化都先从这个底稿出发，再把区域内数值改成目标值，
+    // 所以不会把此前的手动笔迹弄丢，也不会让旧的人体调整越叠越深。
+    function initBodyMaskBase() {
+        if (!ensureMaskCanvas() || !maskAlpha) return false
+        const n = maskW * maskH
+        if (!bodyBaseMask || bodyBaseMask.length !== n) bodyBaseMask = new Uint8ClampedArray(n)
+        if (!bodyBaseTouched || bodyBaseTouched.length !== n) bodyBaseTouched = new Uint8Array(n)
+        bodyBaseMask.set(maskAlpha)
+        if (maskTouched) bodyBaseTouched.set(maskTouched)
+        else bodyBaseTouched.fill(0)
+        bodyMaskBaseReady = true
+        maskStrokes = []
+        maskStroke = null
+        maskLastPoint = null
+        maskPending = null
+        if (maskAuto) maskAuto.set(bodyBaseMask)
+        if (maskAutoTouched) maskAutoTouched.set(bodyBaseTouched)
+        let any = false
+        for (let p = 0; p < n; p++) {
+            if (bodyBaseTouched[p] || bodyBaseMask[p] > 0) { any = true; break }
+        }
+        maskBasePainted = any
+        maskAutoKind = bodyMaskExists ? 'person' : ''
+        rebuildMask()
+        return true
+    }
+
+    // 把当前人体选区边界 + 选区强度写进全局底稿：边界内数值向目标保护量混合，边界外保持底稿。
+    // 普通 / 风格模式：目标保护量 = (1 - 强度/100) * 255（强度 100 完全应用效果，0 保持原样）。
+    function applyBodyAdjustToMask() {
+        if (!ensureMaskCanvas() || !maskAuto) return false
+        const n = maskW * maskH
+        if (!bodyMaskBaseReady || !bodyBaseMask || bodyBaseMask.length !== n ||
+            !bodyBaseTouched || bodyBaseTouched.length !== n) {
+            if (!initBodyMaskBase()) return false
+        }
+        if (!bodySyncCanvas) {
+            bodySyncCanvas = document.createElement('canvas')
+            bodySyncCtx = bodySyncCanvas.getContext('2d', { willReadFrequently: true })
+        }
+        if (!bodySyncCanvas || !bodySyncCtx) return false
+        if (bodySyncCanvas.width !== maskW) bodySyncCanvas.width = maskW
+        if (bodySyncCanvas.height !== maskH) bodySyncCanvas.height = maskH
+        const target = Math.round((1 - clamp(bodyMaskStrength, 0, 100) / 100) * 255)
+        let anyBoundary = false
+        let anyPainted = false
+        try {
+            fillCanvasBlack(bodySyncCtx, maskW, maskH)
+            bodySyncCtx.imageSmoothingEnabled = true
+            bodySyncCtx.imageSmoothingQuality = 'high'
+            if (bodyMaskCanvas && bodyMaskCtx && bodyMaskW > 0 && bodyMaskH > 0) {
+                bodySyncCtx.drawImage(bodyMaskCanvas, 0, 0, bodyMaskW, bodyMaskH, 0, 0, maskW, maskH)
+            }
+            const d = bodySyncCtx.getImageData(0, 0, maskW, maskH).data
+            for (let p = 0, i = 0; p < n; p++, i += 4) {
+                const base = bodyBaseMask[p]
+                const baseT = bodyBaseTouched[p]
+                let wv = d[i] / 255
+                if (wv < 0.008) wv = 0
+                let a = base
+                let t = baseT
+                if (wv > 0) {
+                    anyBoundary = true
+                    a = Math.round(base + (target - base) * wv)
+                    t = 1
+                }
+                maskAuto[p] = a
+                if (maskAutoTouched) maskAutoTouched[p] = t
+                if (t || a > 0) anyPainted = true
+            }
+        } catch (e) {
+            maskAuto.set(bodyBaseMask)
+            if (maskAutoTouched) maskAutoTouched.set(bodyBaseTouched)
+            anyBoundary = false
+            anyPainted = false
+            for (let p = 0; p < n; p++) {
+                if (bodyBaseTouched[p] || bodyBaseMask[p] > 0) { anyPainted = true; break }
+            }
+        }
+        bodyMaskAny = anyBoundary
+        maskBasePainted = anyPainted
+        maskAutoKind = bodyMaskExists ? 'person' : ''
+        rebuildMask()
+        return true
+    }
+
+    // 开始一轮特殊模式人体调整前，把当前最终选区（天空 / 皮肤 / 水面自动或手动结果）复制为底稿。
+    function initRegionBodyBase() {
+        if (!regionCanvas || !regionCtx || !(regionW > 0 && regionH > 0)) return false
+        if (!ensureRegionBodyCanvases()) return false
+        if (!regionBodyBaseValid) {
+            fillCanvasBlack(regionBodyCtx, regionW, regionH)
+            fillCanvasBlack(regionBodyAutoCtx, regionW, regionH)
+            copyMaskCanvas(regionBodyBaseCanvas, regionW, regionH, regionCanvas)
+            regionBodyBaseValid = true
+            regionManualAfterBody = false
+            regionUndo = []
+            regionStroke = null
+            return true
+        }
+        if (regionManualAfterBody) {
+            // 保留人体选区完成后又在边界外手动修过的选区值；边界内仍回到人体调整前底稿
+            try {
+                const cur = regionCtx.getImageData(0, 0, regionW, regionH).data
+                const bnd = regionBodyCtx.getImageData(0, 0, regionW, regionH).data
+                const bimg = regionBodyBaseCtx.getImageData(0, 0, regionW, regionH)
+                const od = bimg.data
+                for (let i = 0; i < cur.length; i += 4) {
+                    if (bnd[i] < 4) {
+                        od[i] = cur[i]
+                        od[i + 1] = cur[i + 1]
+                        od[i + 2] = cur[i + 2]
+                        od[i + 3] = 255
+                    }
+                }
+                regionBodyBaseCtx.putImageData(bimg, 0, 0)
+            } catch (e) { /* 忽略 */ }
+            regionManualAfterBody = false
+        }
+        return true
+    }
+
+    // 把人体选区边界 + 选区强度写进特殊模式的最终选区：只调整边界内的蒙版数值，
+    // 边界外原有天空 / 皮肤 / 水面选区值保持不变。
+    function applyBodyAdjustToRegion(live) {
+        if (!regionCanvas || !regionCtx || !(regionW > 0 && regionH > 0)) return false
+        if (!regionBodyBaseValid) initRegionBodyBase()
+        if (!regionBodyBaseCanvas || !regionBodyCanvas || !regionBodyCtx) return false
+        const w = regionW
+        const h = regionH
+        let baseData = null
+        let bndData = null
+        let img = null
+        try {
+            baseData = regionBodyBaseCtx.getImageData(0, 0, w, h).data
+            bndData = regionBodyCtx.getImageData(0, 0, w, h).data
+            img = regionCtx.getImageData(0, 0, w, h)
+        } catch (e) { return false }
+        const target = Math.round(clamp(bodyMaskStrength, 0, 100) / 100 * 255)
+        const od = img.data
+        let anyBoundary = false
+        for (let i = 0; i < baseData.length; i += 4) {
+            let wv = bndData[i] / 255
+            if (wv < 0.008) wv = 0
+            const b = baseData[i]
+            let v = b
+            if (wv > 0) {
+                anyBoundary = true
+                v = Math.round(b + (target - b) * wv)
+            }
+            od[i] = v
+            od[i + 1] = v
+            od[i + 2] = v
+            od[i + 3] = 255
+        }
+        try { regionCtx.putImageData(img, 0, 0) } catch (e) { return false }
+        bodyMaskAny = anyBoundary
+        regionBodyActive = true
+        regionEdited = true
+        regionUndo = []
+        regionStroke = null
+        if (live) {
+            invalidateRegionTexture()
+        } else {
+            refreshRegionFeather()
+            invalidateRegionTexture()
+        }
+        return true
+    }
+
+    function applyDetectedBodyToMask(res) {
+        if (!ensureBodyMaskCanvases()) return false
+        fillCanvasBlack(bodyMaskCtx, bodyMaskW, bodyMaskH)
+        if (res && res.canvas && res.canvas.width && res.canvas.height) {
+            try {
+                bodyMaskCtx.imageSmoothingEnabled = true
+                bodyMaskCtx.imageSmoothingQuality = 'high'
+                bodyMaskCtx.drawImage(res.canvas, 0, 0, res.canvas.width, res.canvas.height, 0, 0, bodyMaskW, bodyMaskH)
+            } catch (e) { /* 保持空选区，仍可手动补选 */ }
+        }
+        copyMaskCanvas(bodyMaskAutoCanvas, bodyMaskW, bodyMaskH, bodyMaskCanvas)
+        bodyMaskExists = true
+        bodyUndo = []
+        applyBodyAdjustToMask()
+        return true
+    }
+
+    function applyDetectedBodyToRegion(res) {
+        if (!regionCanvas || !regionCtx || !(regionW > 0 && regionH > 0)) return false
+        if (!ensureRegionBodyCanvases()) return false
+        fillCanvasBlack(regionBodyCtx, regionW, regionH)
+        if (res && res.canvas && res.canvas.width && res.canvas.height) {
+            try {
+                regionBodyCtx.imageSmoothingEnabled = true
+                regionBodyCtx.imageSmoothingQuality = 'high'
+                regionBodyCtx.drawImage(res.canvas, 0, 0, res.canvas.width, res.canvas.height, 0, 0, regionW, regionH)
+            } catch (e) { /* 保持空选区，仍可手动补选 */ }
+        }
+        copyMaskCanvas(regionBodyAutoCanvas, regionW, regionH, regionBodyCanvas)
+        bodyUndo = []
+        regionToken++
+        applyBodyAdjustToRegion(false)
+        regionEdited = false
+        try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        return true
+    }
+
+    function bodyCoverageNow() {
+        const c = activeBodyCanvas()
+        if (!c || !root.GradeRegion || !root.GradeRegion.coverageOf) return 0
+        try { return root.GradeRegion.coverageOf(c) } catch (e) { return 0 }
+    }
+
+    function bodyCanvasHasMask(canvas) {
+        if (!canvas || !canvas.width || !canvas.height ||
+            !root.GradeRegion || !root.GradeRegion.coverageOf) return false
+        try { return root.GradeRegion.coverageOf(canvas) > 0.002 } catch (e) { return false }
+    }
+
+    function effectiveBodyMode() {
+        if (!bodyEditMode) return 'add'
+        if (!shiftDown) return bodyEditMode
+        return bodyEditMode === 'add' ? 'erase' : 'add'
+    }
+
+    // 补选 / 去除：和特殊模式选区笔刷同一套径向渐变，直接写进当前人体选区画布
+    function applyBodyDab(mx, my, stroke) {
+        const ctx = activeBodyCtx()
+        if (!ctx || !stroke) return
+        const r = stroke.rad
+        const inner = stroke.inner
+        const v = stroke.mode === 'erase' ? 0 : 255
+        ctx.save()
+        ctx.beginPath()
+        ctx.arc(mx, my, r, 0, Math.PI * 2)
+        if (!(r > inner + 0.01)) {
+            ctx.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')'
+            ctx.fill()
+            ctx.restore()
+            return
+        }
+        const g = ctx.createRadialGradient(mx, my, inner, mx, my, r)
+        const stops = 8
+        for (let i = 0; i <= stops; i++) {
+            const t = i / stops
+            const cov = brushFalloff(t)
+            g.addColorStop(t, 'rgba(' + v + ',' + v + ',' + v + ',' + cov + ')')
+        }
+        ctx.fillStyle = g
+        ctx.fill()
+        ctx.restore()
+    }
+
+    function beginBodyStroke(e) {
+        if (!active || !bodyEditing || bodyBusy || bodyStroke) return false
+        const ctx = activeBodyCtx()
+        const w = activeBodyW()
+        const h = activeBodyH()
+        if (!ctx || !(w > 0 && h > 0)) return false
+        const p = normFromClient(e)
+        if (!p) return false
+        e.preventDefault()
+        let snap = null
+        try { snap = ctx.getImageData(0, 0, w, h) } catch (err) { snap = null }
+        if (snap) {
+            bodyUndo.push(snap)
+            if (bodyUndo.length > 12) bodyUndo.shift()
+        }
+        const mode = effectiveBodyMode()
+        const scale = W > 0 ? w / W : 1
+        const raw = bodyBrushSize * 0.5 * scale
+        const rad = Math.max(2, raw)
+        const inner = Math.max(1, featherInner(rad, bodyBrushFeather))
+        bodyStroke = {
+            mode,
+            rad,
+            inner,
+            spacing: Math.max(1, raw * 0.12),
+            last: null,
+            pointerId: e.pointerId,
+        }
+        try { overlay.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+        const mx = p.nu * w
+        const my = p.nv * h
+        bodyStroke.last = { x: mx, y: my }
+        applyBodyDab(mx, my, bodyStroke)
+        if (bodyTarget === 'region') {
+            applyBodyAdjustToRegion(true)
+            scheduleFrame()
+        }
+        updatePersonUi()
+        scheduleOverlay()
+        return true
+    }
+
+    function moveBodyStroke(e) {
+        if (!bodyStroke) return false
+        const p = normFromClient(e)
+        if (!p) {
+            bodyStroke.last = null
+            scheduleOverlay()
+            return false
+        }
+        const w = activeBodyW()
+        const h = activeBodyH()
+        const mx = p.nu * w
+        const my = p.nv * h
+        if (!bodyStroke.last) {
+            bodyStroke.last = { x: mx, y: my }
+            applyBodyDab(mx, my, bodyStroke)
+        } else {
+            const dx = mx - bodyStroke.last.x
+            const dy = my - bodyStroke.last.y
+            const dist = Math.sqrt(dx * dx + dy * dy)
+            const spacing = bodyStroke.spacing || 1
+            if (dist < spacing) return true
+            const steps = Math.floor(dist / spacing)
+            const ux = dx / dist
+            const uy = dy / dist
+            let cx = bodyStroke.last.x
+            let cy = bodyStroke.last.y
+            for (let k = 0; k < steps; k++) {
+                cx += ux * spacing
+                cy += uy * spacing
+                applyBodyDab(cx, cy, bodyStroke)
+            }
+            bodyStroke.last = { x: cx, y: cy }
+        }
+        if (bodyTarget === 'region') {
+            applyBodyAdjustToRegion(true)
+            scheduleFrame()
+        }
+        scheduleOverlay()
+        return true
+    }
+
+    function endBodyStroke() {
+        if (!bodyStroke) return
+        const pid = bodyStroke.pointerId
+        bodyStroke = null
+        if (pid != null) {
+            try { overlay.releasePointerCapture(pid) } catch (err) { /* 忽略 */ }
+        }
+        if (bodyTarget === 'region') {
+            regionEdited = true
+            applyBodyAdjustToRegion(false)
+            try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        } else {
+            applyBodyAdjustToMask()
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        scheduleOverlay()
+    }
+
+    function undoBodyEdit() {
+        if (bodyStroke) endBodyStroke()
+        if (!bodyUndo.length) {
+            info('没有可撤销的人体选区修改')
+            return
+        }
+        const img = bodyUndo.pop()
+        const ctx = activeBodyCtx()
+        if (!ctx || !img) return
+        try { ctx.putImageData(img, 0, 0) } catch (e) { /* 忽略 */ }
+        if (bodyTarget === 'region') {
+            regionEdited = true
+            applyBodyAdjustToRegion(false)
+            try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        } else {
+            applyBodyAdjustToMask()
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus(bodyUndo.length ? ('已撤销一次人体边界修改，还剩 ' + bodyUndo.length + ' 步') : '已撤销最后一次人体边界修改')
+    }
+
+    function resetBodyAuto() {
+        if (bodyStroke) endBodyStroke()
+        if (bodyBusy) return
+        const ctx = activeBodyCtx()
+        const w = activeBodyW()
+        const h = activeBodyH()
+        const auto = activeBodyAutoCanvas()
+        if (!ctx || !auto) return
+        copyMaskCanvas(activeBodyCanvas(), w, h, auto)
+        bodyUndo = []
+        if (bodyTarget === 'region') {
+            regionEdited = false
+            regionStroke = null
+            applyBodyAdjustToRegion(false)
+            regionEdited = false
+            try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        } else {
+            applyBodyAdjustToMask()
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus('已恢复自动识别人体选区；仍可用补选 / 去除修边')
+    }
+
+    function clearBodySelection() {
+        if (bodyStroke) endBodyStroke()
+        if (bodyBusy) return
+        const ctx = activeBodyCtx()
+        const w = activeBodyW()
+        const h = activeBodyH()
+        if (!ctx || !(w > 0 && h > 0)) return
+        let snap = null
+        try { snap = ctx.getImageData(0, 0, w, h) } catch (e) { snap = null }
+        if (snap) {
+            bodyUndo.push(snap)
+            if (bodyUndo.length > 12) bodyUndo.shift()
+        }
+        fillCanvasBlack(ctx, w, h)
+        if (bodyTarget === 'region') {
+            regionEdited = true
+            applyBodyAdjustToRegion(false)
+            regionBodyActive = false
+            try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        } else {
+            applyBodyAdjustToMask()
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus('已清空人体选区（其他选区与手动笔迹保留）；可继续「补选」「恢复自动」或「重新识别」')
+    }
+
+    function setBodyEditMode(mode) {
+        if (!bodyEditing) return
+        const next = mode === 'erase' ? 'erase' : 'add'
+        bodyEditMode = next
+        updatePersonUi()
+        updateOverlayState()
+        scheduleOverlay()
+        setStatus(next === 'add'
+            ? '人体选区补选：涂抹处加入人体选区（Shift 临时变成去除）'
+            : '人体选区去除：涂抹处移出人体选区（Shift 临时变成补选）')
+    }
+
+    function setBodyBrushSize(v) {
+        const next = clamp(Math.round(v), MASK_BRUSH_MIN, MASK_BRUSH_MAX)
+        if (next === bodyBrushSize) return
+        bodyBrushSize = next
+        if (personSizeEl) personSizeEl.value = String(next)
+        if (personSizeVal) personSizeVal.textContent = String(next)
+        scheduleOverlay()
+        setStatus('人体选区笔刷 ' + next + ' px')
+    }
+
+    function setBodyBrushFeather(v) {
+        const next = clamp(Math.round(v), 0, 100)
+        if (next === bodyBrushFeather) return
+        bodyBrushFeather = next
+        if (personFeatherEl) personFeatherEl.value = String(next)
+        if (personFeatherVal) personFeatherVal.textContent = String(next)
+        scheduleOverlay()
+        setStatus('人体选区笔刷羽化 ' + next)
+    }
+
+    function bodyViewOn() {
+        return bodyTarget === 'region' ? regionView : bodyView
+    }
+
+    function setBodyView(on) {
+        if (!active || !bodyEditing) return
+        const next = !!on
+        if (bodyTarget === 'region') {
+            if (regionView === next) { updatePersonUi(); return }
+            regionView = next
+            updateRegionUi()
+            scheduleFrame()
+        } else {
+            if (bodyView === next) { updatePersonUi(); return }
+            bodyView = next
+            scheduleOverlay()
+        }
+        updatePersonUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleOverlay()
+        scheduleFrame()
+        const pct = Math.round(bodyCoverageNow() * 100)
+        setStatus(next
+            ? ('显示人体选区：覆盖约 ' + pct + '%，红色越深 = 该处效果越强')
+            : '已关闭人体选区显示；补选 / 去除仍可用')
+    }
+
+    function setActiveBodyStrength(v) {
+        if (!active) return
+        const next = clamp(Math.round(v), 0, 100)
+        if (next === bodyMaskStrength) {
+            updateMaskUi()
+            updateRegionUi()
+            updatePersonUi()
+            return
+        }
+        bodyMaskStrength = next
+        if (bodyTarget === 'region') {
+            applyBodyAdjustToRegion(false)
+            try { if (gl && gl.dropSky) gl.dropSky() } catch (e) { /* 忽略 */ }
+        } else {
+            applyBodyAdjustToMask()
+        }
+        setTouched(hasEffect() || regionEdited || regionBodyActive || maskPainted)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        scheduleOverlay()
+        setStatus(next <= 0
+            ? '选区强度 0%：人体区域不应用当前效果（人物保持原样）'
+            : (next >= 100
+                ? '选区强度 100%：人体区域完全套用当前效果'
+                : ('选区强度 ' + next + '%：人体区域按比例混合原图与效果')))
+    }
+
+    function setRegionSelStrength(v) {
+        if (!active) return
+        const next = clamp(Math.round(v), 0, 100)
+        if (next === regionSelStrength) {
+            updateRegionUi()
+            updatePersonUi()
+            return
+        }
+        regionSelStrength = next
+        if (regionSelStrengthEl && parseFloat(regionSelStrengthEl.value) !== next) regionSelStrengthEl.value = String(next)
+        if (regionSelStrengthVal) regionSelStrengthVal.textContent = String(next)
+        setTouched(hasEffect() || regionEdited || regionBodyActive || maskPainted)
+        updateRegionUi()
+        updatePersonUi()
+        scheduleFrame()
+        setStatus(next <= 0
+            ? '选区强度 0%：当前选区不应用效果'
+            : (next >= 100
+                ? '选区强度 100%：当前选区完全套用效果'
+                : ('选区强度 ' + next + '%：当前选区按比例应用效果')))
+    }
+
+    function updatePersonUi() {
+        const activeEdit = bodyEditing
+        if (personRow) personRow.classList.toggle('hidden', !activeEdit)
+        if (personAddBtn) {
+            const on = bodyEditMode === 'add'
+            personAddBtn.classList.toggle('on', on)
+            personAddBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
+            personAddBtn.disabled = bodyBusy
+        }
+        if (personEraseBtn) {
+            const on = bodyEditMode === 'erase'
+            personEraseBtn.classList.toggle('on', on)
+            personEraseBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
+            personEraseBtn.disabled = bodyBusy
+        }
+        const strength = activeBodyStrength()
+        if (personStrengthEl) {
+            if (parseFloat(personStrengthEl.value) !== strength) personStrengthEl.value = String(strength)
+            personStrengthEl.disabled = bodyBusy
+        }
+        if (personStrengthVal) personStrengthVal.textContent = String(strength)
+        if (personSizeEl) {
+            if (parseFloat(personSizeEl.value) !== bodyBrushSize) personSizeEl.value = String(bodyBrushSize)
+            personSizeEl.disabled = bodyBusy
+        }
+        if (personSizeVal) personSizeVal.textContent = String(bodyBrushSize)
+        if (personFeatherEl) {
+            if (parseFloat(personFeatherEl.value) !== bodyBrushFeather) personFeatherEl.value = String(bodyBrushFeather)
+            personFeatherEl.disabled = bodyBusy
+        }
+        if (personFeatherVal) personFeatherVal.textContent = String(bodyBrushFeather)
+        if (personUndoBtn) personUndoBtn.disabled = bodyBusy || !bodyUndo.length
+        if (personRedetectBtn) personRedetectBtn.disabled = bodyBusy
+        if (personResetBtn) personResetBtn.disabled = bodyBusy
+        if (personClearBtn) personClearBtn.disabled = bodyBusy
+        if (personViewBtn) {
+            const viewOn = bodyTarget === 'region' ? regionView : bodyView
+            personViewBtn.classList.toggle('on', viewOn)
+            personViewBtn.setAttribute('aria-pressed', viewOn ? 'true' : 'false')
+            personViewBtn.disabled = bodyBusy
+        }
+        if (personHint) {
+            if (!activeEdit) {
+                personHint.textContent = '人体选区'
+            } else {
+                const pct = Math.round(bodyCoverageNow() * 100)
+                const targetName = bodyTarget === 'region' ? (mode().name + '选区') : '效果选区'
+                personHint.textContent = bodyBusy
+                    ? '人体选区 · 识别中…'
+                    : ('人体选区 ' + pct + '%')
+                const st = strength <= 0 ? '不应用效果（人物保持原样）'
+                    : (strength >= 100 ? '完全应用当前效果' : ('按 ' + strength + '% 应用当前效果'))
+                personHint.title = (bodyTarget === 'region'
+                    ? ('人体选区（作为' + mode().name + '模式的' + targetName + '）：')
+                    : '人体选区：') +
+                    '覆盖约 ' + pct + '% · 选区强度 ' + strength + '%（' + st + '）· ' +
+                    '红色越深 = 该处效果越强 · 补选 / 去除修改边界（Shift 临时反向）· ' +
+                    '「显示」切换红色叠加 · 完成后点「完成」或按 Esc，保留选区和强度并收起选区显示'
+            }
+        }
+    }
+
+    async function runBodyDetection(force) {
+        if (!active || !bodyEditing || bodyBusy) return
+        const token = ++bodyToken
+        if (!root.GradeStyle || !root.GradeStyle.detectPersons) {
+            bodyBusy = false
+            updateMaskUi()
+            updateRegionUi()
+            updatePersonUi()
+            setStatus('人体识别：本地识别模块不可用，可用「补选」手动画出人体选区（完成后点「完成」或按 Esc）')
+            return
+        }
+        bodyBusy = true
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        setStatus('正在识别人体…')
+        let res = null
+        try {
+            res = await root.GradeStyle.detectPersons(source, (msg) => {
+                if (active && token === bodyToken && bodyEditing) setStatus(msg)
+            })
+        } catch (e) { res = null }
+        if (!active || token !== bodyToken || !bodyEditing) {
+            if (token === bodyToken) {
+                bodyBusy = false
+                updatePersonUi()
+            }
+            return
+        }
+        bodyBusy = false
+        const target = bodyTarget
+        const hasBody = !!(res && res.canvas && res.coverage > 0.002)
+        if (target === 'mask') {
+            applyDetectedBodyToMask(hasBody ? res : null)
+        } else if (target === 'region') {
+            if (!regionCanvas || !regionCtx) prepareRegionCanvas(null)
+            applyDetectedBodyToRegion(hasBody ? res : null)
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        updateOverlayState()
+        scheduleFrame()
+        scheduleOverlay()
+        if (!hasBody) {
+            setStatus(res
+                ? '没有识别人体：可用「补选」手动画出人体选区，完成后点「完成」或按 Esc'
+                : '人体识别不可用或失败：可用「补选」手动画出人体选区，完成后点「完成」或按 Esc')
+            return
+        }
+        setStatus('已识别人体：约占画面 ' + Math.round((res.coverage || 0) * 100) +
+            '%，选区强度 ' + activeBodyStrength() + '%；可调强度或用「补选 / 去除」修改边界，完成后点「完成」或按 Esc')
+    }
+
+    function enterBodyEditing() {
+        if (!active) return
+        if (bodyEditing) {
+            finishBodyEditing()
+            return
+        }
+        bodyTarget = bodyTargetNow()
+        if (bodyTarget === 'mask') {
+            if (!ensureMaskCanvas() || !ensureBodyMaskCanvases()) {
+                setStatus('人体识别：蒙版尚未准备好，请稍后再试')
+                return
+            }
+        } else {
+            if (!regionCanvas || !regionCtx) prepareRegionCanvas(null)
+            if (!regionCanvas || !regionCtx) {
+                setStatus('人体识别：选区尚未准备好，请稍后再试')
+                return
+            }
+        }
+        // 进入人体选区编辑前收起其它会抢指针的工具与常规选区笔刷
+        if (lightMode) setLightMode(false)
+        if (toneMode) setToneMode(null)
+        if (castOpen || castPick) closeCastRow()
+        if (clarityOpen) setClarityOpen(false)
+        if (maskStroke) endMaskStroke()
+        if (regionStroke) endRegionStroke()
+        maskMode = null
+        maskCursorNorm = null
+        regionToolOpen = false
+        regionEditMode = null
+        regionStroke = null
+        regionCursorNorm = null
+        bodyEditing = true
+        bodyEditMode = 'add'
+        bodyStroke = null
+        bodyCursorNorm = null
+        bodyUndo = []
+        bodyBusy = false
+        bodyView = true
+        let needDetect = false
+        if (bodyTarget === 'mask') {
+            // 人体调整必须作用在全局最终蒙版上：先把当前蒙版（含已有手动画笔）固化成底稿，
+            // 再把人体选区内的数值调整到「选区强度」；之后强度 / 边界变化都重算这一区域
+            if (!bodyMaskBaseReady) {
+                fillCanvasBlack(bodyMaskCtx, bodyMaskW, bodyMaskH)
+                fillCanvasBlack(bodyMaskAutoCtx, bodyMaskW, bodyMaskH)
+                bodyMaskExists = true
+                bodyMaskStrength = 100
+                initBodyMaskBase()
+                needDetect = true
+            } else {
+                bodyMaskExists = true
+            }
+            maskView = true
+        } else {
+            regionStroke = null
+            regionCursorNorm = null
+            if (!regionBodyBaseValid) {
+                initRegionBodyBase()
+                regionBodyActive = true
+                regionEdited = false
+                bodyMaskStrength = 100
+                bodyUndo = []
+                needDetect = true
+            } else {
+                // 之前完成过人体选区：继续在同一个全局最终选区上调整，保留外面手动修过的值
+                initRegionBodyBase()
+                regionBodyActive = true
+                bodyUndo = []
+            }
+            regionView = true
+        }
+        setTouched(hasEffect() || maskPainted || regionBodyActive || regionEdited || maskStrokes.length > 0)
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        if (needDetect) {
+            runBodyDetection(false)
+        } else {
+            setStatus(bodyTarget === 'region'
+                ? '人体选区：红色越深 = 效果越强；可调选区强度或用补选 / 去除修改边界，完成后点「完成」或按 Esc'
+                : '人体选区：红色越深 = 效果越强；可调选区强度或用补选 / 去除修改边界，完成后点「完成」或按 Esc')
+        }
+    }
+
+    function finishBodyEditing(silent) {
+        if (!bodyEditing) return
+        if (bodyStroke) endBodyStroke()
+        const target = bodyTarget
+        bodyEditing = false
+        cancelBodyDetection()
+        bodyStroke = null
+        bodyCursorNorm = null
+        bodyEditMode = 'add'
+        bodyUndo = []
+        if (target === 'mask') {
+            maskMode = null
+            maskView = false
+            maskCursorNorm = null
+        } else {
+            regionToolOpen = false
+            regionEditMode = null
+            regionView = false
+            regionCursorNorm = null
+            regionStroke = null
+        }
+        bodyTarget = ''
+        bodyView = false
+        updateMaskUi()
+        updateRegionUi()
+        updatePersonUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        if (!silent) {
+            if (target === 'mask') {
+                setStatus('已完成人体选区：选区与强度保留，红色叠加已收起；点「选区」→「人体识别」可继续修改')
+            } else {
+                setStatus(regionBodyActive
+                    ? '已完成人体选区：选区与强度保留；可点「选区」继续修边或调整「选区强度」'
+                    : '已结束人体选区编辑')
+            }
+        }
+    }
+
+    // 普通 / 风格模式人体选区编辑时的 2D 红色叠加：显示当前最终蒙版（含人体选区调整与
+    // 手动笔迹），红色越深 = 该处调色效果越强，与 shader 里 maskView 的公式一致
+    // （已使用 × (0.10 + 0.55 × (1 − 保护量))）。拖动人体边界笔刷时先用边界画布即时反馈，
+    // 松手后再回到最终蒙版显示。
+    function drawBodyOverlay(ctx, geom) {
+        if (!bodyMaskW || !bodyMaskH) return
+        const liveBoundary = !!bodyStroke
+        const ow = bodyMaskW
+        const oh = bodyMaskH
+        if (!bodyOverlayCanvas || bodyOverlayCanvas.width !== ow || bodyOverlayCanvas.height !== oh) {
+            bodyOverlayCanvas = document.createElement('canvas')
+            bodyOverlayCanvas.width = ow
+            bodyOverlayCanvas.height = oh
+            bodyOverlayCtx = bodyOverlayCanvas.getContext('2d')
+            bodyOverlayImg = null
+        }
+        if (!bodyOverlayCtx) return
+        if (!bodyOverlayImg || bodyOverlayImg.width !== ow || bodyOverlayImg.height !== oh) {
+            bodyOverlayImg = bodyOverlayCtx.createImageData(ow, oh)
+        }
+        const out = bodyOverlayImg.data
+        if (liveBoundary) {
+            if (!bodyMaskCanvas || !bodyMaskCtx) return
+            let src = null
+            try { src = bodyMaskCtx.getImageData(0, 0, ow, oh) } catch (e) { return }
+            const d = src.data
+            const keep = 1 - clamp(bodyMaskStrength, 0, 100) / 100
+            for (let i = 0; i < d.length; i += 4) {
+                const wgt = d[i] / 255
+                if (!(wgt > 0.002)) {
+                    out[i + 3] = 0
+                    continue
+                }
+                const a = 0.10 + 0.55 * (1 - wgt * keep)
+                out[i] = 255
+                out[i + 1] = 77
+                out[i + 2] = 46
+                out[i + 3] = Math.round(clamp(a, 0, 1) * 255)
+            }
+        } else {
+            if (!maskTouched || !maskAlpha || !maskW || !maskH) return
+            for (let oy = 0; oy < oh; oy++) {
+                const my = Math.min(maskH - 1, Math.floor((oy + 0.5) * maskH / oh))
+                const row = my * maskW
+                let o = oy * ow * 4
+                for (let ox = 0; ox < ow; ox++, o += 4) {
+                    const mx = Math.min(maskW - 1, Math.floor((ox + 0.5) * maskW / ow))
+                    const p = row + mx
+                    if (!maskTouched[p]) {
+                        out[o + 3] = 0
+                        continue
+                    }
+                    const a = 0.10 + 0.55 * (1 - maskAlpha[p] / 255)
+                    out[o] = 255
+                    out[o + 1] = 77
+                    out[o + 2] = 46
+                    out[o + 3] = Math.round(clamp(a, 0, 1) * 255)
+                }
+            }
+        }
+        try {
+            bodyOverlayCtx.putImageData(bodyOverlayImg, 0, 0)
+            ctx.save()
+            ctx.imageSmoothingEnabled = true
+            ctx.imageSmoothingQuality = 'high'
+            ctx.drawImage(bodyOverlayCanvas, geom.ox, geom.oy, geom.iw, geom.ih)
+            ctx.restore()
+        } catch (e) { /* 忽略 */ }
+    }
+
+    // 特殊模式人体选区编辑时，人体边界本身用淡红标出（尤其选区强度为 0 / 中间值时仍能看清
+    // 正在补选 / 去除的范围）；最终蒙版的强弱仍由 WebGL 的选区显示叠加。
+    function drawRegionBodyBoundary(ctx, geom) {
+        if (!regionBodyCanvas || !regionBodyCtx || !(regionW > 0 && regionH > 0) || !regionBodyCanvas.width) return
+        const ow = regionBodyCanvas.width
+        const oh = regionBodyCanvas.height
+        let src = null
+        try { src = regionBodyCtx.getImageData(0, 0, ow, oh) } catch (e) { return }
+        if (!bodyOverlayCanvas || bodyOverlayCanvas.width !== ow || bodyOverlayCanvas.height !== oh) {
+            bodyOverlayCanvas = document.createElement('canvas')
+            bodyOverlayCanvas.width = ow
+            bodyOverlayCanvas.height = oh
+            bodyOverlayCtx = bodyOverlayCanvas.getContext('2d')
+            bodyOverlayImg = null
+        }
+        if (!bodyOverlayCtx) return
+        if (!bodyOverlayImg || bodyOverlayImg.width !== ow || bodyOverlayImg.height !== oh) {
+            bodyOverlayImg = bodyOverlayCtx.createImageData(ow, oh)
+        }
+        const d = src.data
+        const out = bodyOverlayImg.data
+        const keep = 1 - clamp(bodyMaskStrength, 0, 100) / 100
+        const baseAlpha = 0.07 + 0.22 * keep
+        for (let i = 0; i < d.length; i += 4) {
+            const w = d[i] / 255
+            if (!(w > 0.004)) {
+                out[i + 3] = 0
+                continue
+            }
+            out[i] = 255
+            out[i + 1] = 77
+            out[i + 2] = 46
+            out[i + 3] = Math.round(clamp(w * baseAlpha, 0, 0.4) * 255)
+        }
+        try {
+            bodyOverlayCtx.putImageData(bodyOverlayImg, 0, 0)
+            ctx.save()
+            ctx.imageSmoothingEnabled = true
+            ctx.imageSmoothingQuality = 'high'
+            ctx.drawImage(bodyOverlayCanvas, geom.ox, geom.oy, geom.iw, geom.ih)
+            ctx.restore()
+        } catch (e) { /* 忽略 */ }
     }
 
     function rebuildMask() {
         if (!maskAlpha) return
-        maskAlpha.fill(0)
+        const n = maskW * maskH
+        if (maskAuto) maskAlpha.set(maskAuto)
+        else maskAlpha.fill(0)
         maskAcc.fill(0)
-        if (maskTouched) maskTouched.fill(0)
+        if (maskTouched) {
+            if (maskAutoTouched) {
+                for (let p = 0; p < n; p++) maskTouched[p] = maskAutoTouched[p] ? 1 : 0
+            } else {
+                maskTouched.fill(0)
+            }
+        }
         for (const s of maskStrokes) {
             // 每一笔都从「落笔之前」的蒙版往上累加，重现当时的叠加顺序
             maskBase.set(maskAlpha)
@@ -1824,7 +3303,8 @@
         maskPending = null
         if (maskCtx && maskCanvas) maskCtx.clearRect(0, 0, maskW, maskH)
         syncMaskRect({ x0: 0, y0: 0, x1: maskW - 1, y1: maskH - 1 })
-        maskPainted = maskStrokes.length > 0
+        maskPainted = !!maskBasePainted || maskStrokes.length > 0 ||
+            (maskAutoKind === 'person' && bodyMaskAny)
         maskDirty = null
         maskNeedsFullUpload = true
     }
@@ -1832,7 +3312,9 @@
     function undoMask() {
         if (maskStroke) endMaskStroke()
         if (!maskStrokes.length) {
-            info('没有可撤销的减弱蒙版涂抹')
+            info(maskAutoKind === 'person'
+                ? '没有可撤销的手动笔迹；人体选区的边界修改请点「选区」→「人体识别」后用「撤销」'
+                : '没有可撤销的减弱蒙版涂抹')
             return
         }
         maskStrokes.pop()
@@ -1878,7 +3360,7 @@
     function updateMaskUi() {
         // 第一行的「选区」按钮在普通模式下代表减弱 / 加强 / 均匀，特殊模式下代表选区
         if (regionBtn && !specialCfg()) {
-            const on = !!maskMode
+            const on = !!(maskMode || (bodyEditing && bodyTarget === 'mask'))
             regionBtn.classList.toggle('on', on)
             regionBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
         }
@@ -1899,32 +3381,64 @@
             maskViewBtn.setAttribute('aria-pressed', maskView ? 'true' : 'false')
         }
         if (maskUndoBtn) maskUndoBtn.disabled = !maskStrokes.length
-        if (maskRow) maskRow.classList.toggle('hidden', !(maskMode || maskView))
-        if (maskHint) {
-            if (maskMode === 'weaken') {
-                maskHint.textContent = '减弱：涂抹处效果变弱（边缘已羽化）'
-            } else if (maskMode === 'strengthen') {
-                maskHint.textContent = '加强：涂回被减弱的区域'
-            } else if (maskMode === 'even') {
-                maskHint.textContent = '均匀：把涂抹处的高低差抹成平滑过渡'
-            } else if (maskPainted) {
-                maskHint.textContent = '已涂抹 ' + maskStrokes.length + ' 笔减弱蒙版'
-            } else {
-                maskHint.textContent = '减弱蒙版：涂抹处效果变弱，边缘自动羽化'
-            }
-            // 显示时把颜色含义直接写在行首，和特殊模式选区保持一致
-            if (maskView) maskHint.textContent += ' · 红色越深 = 效果越强'
+        if (maskRow) {
+            // 人体选区编辑时由独立的 #grade-person-row 接管操作项
+            maskRow.classList.toggle('hidden', (bodyEditing && bodyTarget === 'mask') || !(maskMode || maskView))
         }
+        if (personBtn) {
+            const bodyHere = (bodyEditing && bodyTarget === 'mask') || maskAutoKind === 'person'
+            const busyHere = !!(bodyEditing && bodyBusy && bodyTarget === 'mask')
+            personBtn.classList.remove('hidden')
+            personBtn.classList.toggle('on', bodyHere)
+            personBtn.setAttribute('aria-pressed', bodyHere ? 'true' : 'false')
+            personBtn.disabled = busyHere
+            personBtn.textContent = busyHere ? '识别中…' : '人体识别'
+            personBtn.title = bodyMaskExists
+                ? '人体识别：继续编辑当前人体选区（统一调整「选区强度」、用补选 / 去除修改边界）；完成后点「完成」或按 Esc'
+                : '人体识别：用本地语义分割模型自动识别人体并建立人体选区，统一用「选区强度」控制效果强弱（100 = 人体完全应用当前效果，0 = 人体保持原样、不应用当前效果），并可手动修改边界；完成后点「完成」或按 Esc。首次识别才会加载模型，不联网'
+        }
+        if (maskHint) {
+            const hasBody = maskAutoKind === 'person' && bodyMaskAny
+            let desc = ''
+            if (maskMode === 'weaken') {
+                desc = '减弱：涂抹处效果变弱（边缘已羽化）'
+            } else if (maskMode === 'strengthen') {
+                desc = '加强：涂回被减弱的区域'
+            } else if (maskMode === 'even') {
+                desc = '均匀：把涂抹处的高低差抹成平滑过渡'
+            } else if (hasBody) {
+                desc = bodyMaskStrength <= 0
+                    ? '人体选区已建立：选区强度 0%（人体不应用当前效果）'
+                    : (bodyMaskStrength >= 100
+                        ? '人体选区已建立：选区强度 100%（人体完全应用当前效果）'
+                        : ('人体选区已建立：选区强度 ' + bodyMaskStrength + '%（人体按比例应用效果）'))
+            } else if (maskPainted) {
+                desc = '已涂抹 ' + maskStrokes.length + ' 笔减弱蒙版'
+            } else if (styleHasEffect()) {
+                desc = '风格效果蒙版：可用减弱 / 加强 / 均匀修边，点「人体识别」可建立人体选区'
+            } else {
+                desc = '减弱蒙版：涂抹处效果变弱，边缘自动羽化；点「人体识别」可自动建立人体选区'
+            }
+            if (hasBody && maskMode) desc += ' · 人体选区强度 ' + bodyMaskStrength + '%'
+            if (maskView) desc += ' · 红色越深 = 效果越强'
+            // 行内只留短标题，长描述和当前状态都放进悬停提示，避免把操作条撑宽
+            maskHint.textContent = '效果蒙版'
+            maskHint.title = '效果蒙版：' + desc +
+                ' · 涂抹减弱 / Shift 反向加强 / M 开关 / E 均匀 / V 显示 / Ctrl+滚轮或 [ ] 调笔刷 / 滚轮缩放'
+        }
+        updatePersonUi()
     }
 
     function setMaskMode(mode) {
         if (!active) return
         const next = (mode === 'weaken' || mode === 'strengthen' || mode === 'even') ? mode : null
+        if (next && bodyEditing) finishBodyEditing(true)
         if (maskStroke) endMaskStroke()
         if (next && lightMode) setLightMode(false)
         if (next && toneMode) setToneMode(null)
         if (next) setClarityOpen(false)
         if (next) closeCastRow()
+        if (next) closeFxRow()
         if (next) {
             if (regionToolOpen) setRegionTool(false)
             if (regionView) setRegionView(false)
@@ -1953,10 +3467,12 @@
     function setMaskView(on) {
         if (!active) return
         const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
         if (next) {
             if (lightMode) setLightMode(false)
             if (toneMode) setToneMode(null)
             closeCastRow()
+            closeFxRow()
             setClarityOpen(false)
             if (regionToolOpen) setRegionTool(false)
             if (regionView) setRegionView(false)
@@ -2357,12 +3873,14 @@
     function setToneMode(mode) {
         if (!active) return
         const next = (mode === 'lighten' || mode === 'darken') ? mode : null
+        if (next && bodyEditing) finishBodyEditing(true)
         if (toneStroke) endToneStroke()
         if (next) {
             if (lightMode) setLightMode(false)
             if (maskMode) setMaskMode(null)
             if (maskView) setMaskView(false)
             if (castOpen || castPick) closeCastRow()
+            closeFxRow()
             setClarityOpen(false)
             if (regionToolOpen) setRegionTool(false)
             if (regionView) setRegionView(false)
@@ -2432,6 +3950,10 @@
             sampleNeutral(e)
             return
         }
+        if (bodyEditing) {
+            beginBodyStroke(e)
+            return
+        }
         if (regionToolOpen && regionEditMode) {
             beginRegionStroke(e)
             return
@@ -2459,6 +3981,11 @@
             toneCursorNorm = p ? { nu: p.nu, nv: p.nv } : null
             if (e.shiftKey !== shiftDown) shiftDown = e.shiftKey
         }
+        if (bodyEditing) {
+            const p = normFromClient(e)
+            bodyCursorNorm = p ? { nu: p.nu, nv: p.nv } : null
+            if (e.shiftKey !== shiftDown) shiftDown = e.shiftKey
+        }
         if (regionToolOpen && regionEditMode) {
             const p = normFromClient(e)
             regionCursorNorm = p ? { nu: p.nu, nv: p.nv } : null
@@ -2473,17 +4000,20 @@
                 try { hook.panBy(dx, dy) } catch (err) { /* 忽略 */ }
             }
             scheduleFrame()
+        } else if (bodyStroke) {
+            moveBodyStroke(e)
         } else if (toneStroke) {
             moveToneStroke(e)
         } else if (maskStroke) {
             moveMaskStroke(e)
         } else if (regionStroke) {
             moveRegionStroke(e)
-        } else if (lightDrag || pendingLight) {
+        } else if (lightDrag) {
             onLightMove(e)
-        } else if (maskMode || toneMode || regionEditMode) {
+        } else if (bodyEditing || maskMode || toneMode || regionEditMode) {
             scheduleOverlay()
         }
+        if (lightMode && !lightDrag && !overlayPan) updateLightHoverCursor(e)
     }
 
     function onOverlayUp(e) {
@@ -2492,6 +4022,10 @@
             try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
             updateOverlayState()
             scheduleOverlay()
+            return
+        }
+        if (bodyStroke) {
+            endBodyStroke()
             return
         }
         if (toneStroke) {
@@ -2509,12 +4043,16 @@
             try { overlay.releasePointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
             return
         }
-        if (lightDrag || pendingLight) onLightUp(e)
+        if (lightDrag) onLightUp(e)
     }
 
     function onOverlayLeave() {
-        if (toneStroke || maskStroke || regionStroke || overlayPan || lightDrag || pendingLight) return
+        if (bodyStroke || toneStroke || maskStroke || regionStroke || overlayPan || lightDrag) return
         let dirty = false
+        if (bodyEditing && bodyCursorNorm) {
+            bodyCursorNorm = null
+            dirty = true
+        }
         if (maskMode && maskCursorNorm) {
             maskCursorNorm = null
             dirty = true
@@ -2539,10 +4077,11 @@
         if (e.deltaMode === 1) dy *= 16
         else if (e.deltaMode === 2) dy *= 400
         // Ctrl+滚轮调笔刷大小，和液化 / 磨皮保持一致；没有蒙版笔刷时仍用于缩放。
-        if ((e.ctrlKey || e.metaKey) && (maskMode || toneMode || regionEditMode)) {
+        if ((e.ctrlKey || e.metaKey) && (bodyEditing || maskMode || toneMode || regionEditMode)) {
             const k = Math.max(-2, Math.min(2, -dy / 100))
             if (k) {
-                if (maskMode) setBrushSize(brushSize * Math.pow(1.1, k))
+                if (bodyEditing) setBodyBrushSize(bodyBrushSize * Math.pow(1.1, k))
+                else if (maskMode) setBrushSize(brushSize * Math.pow(1.1, k))
                 else if (toneMode) setToneSize(toneSize * Math.pow(1.1, k))
                 else setRegionSize(regionBrushSize * Math.pow(1.1, k))
             }
@@ -2557,6 +4096,13 @@
     // ===== 参数 / 界面 =====
     function setParam(key, v) {
         const lim = (key === 'clarity' || key === 'blacks' || key === 'whites' || key === 'curve') ? [0, 100] : [-100, 100]
+        if (styleHasEffect()) {
+            // 风格模式下通透参数行是收起的；防止残留输入 / 快捷键误改，保持两套状态分开
+            const node0 = ranges[key]
+            if (node0) node0.value = String(params[key])
+            setStatus('当前是风格模式；先点「应用」保留风格，或点「默认」取消风格后再调通透')
+            return
+        }
         params[key] = clamp(Math.round(v), lim[0], lim[1])
         // 用户在特殊模式里手动动过配方滑块：模型精修回来时不再用新类型覆盖
         if (specialCfg() && RECIPE_PARAM_KEYS.indexOf(key) >= 0) regionParamsDirty = true
@@ -2573,6 +4119,12 @@
     // 通透总强度：只缩放通透模块的输出，不改各个滑块的值，方便在模式预设上整体加减力度
     function setClarityAmount(v) {
         if (!active) return
+        if (styleHasEffect()) {
+            if (clarityAmountEl) clarityAmountEl.value = String(clarityAmount)
+            if (clarityAmountVal) clarityAmountVal.textContent = String(clarityAmount)
+            setStatus('当前是风格模式；先点「应用」保留风格，或点「默认」取消风格后再调通透总强度')
+            return
+        }
         clarityAmount = clamp(Math.round(v), 0, 100)
         if (clarityAmountEl && parseFloat(clarityAmountEl.value) !== clarityAmount) {
             clarityAmountEl.value = String(clarityAmount)
@@ -2608,6 +4160,7 @@
         updateLightUi()
         updateCastUi()
         updateClarityUi()
+        updateFxUi()
     }
 
     function setStatus(msg) {
@@ -2615,6 +4168,98 @@
             statusEl.textContent = msg
             statusEl.title = msg
         }
+    }
+
+    // ===== 特殊操作（按口诀的特化改色） =====
+    function fxStatusText() {
+        const op = FX_OPS[fxId]
+        if (!op) return '特殊操作：选一个操作'
+        if (fxAmount <= 0) return '特殊操作：' + op.name + '（强度 0，已关闭）'
+        return '特殊操作：' + op.name + '（' + op.brief + '）· 强度 ' + Math.round(fxAmount) + '%'
+    }
+
+    function updateFxUi() {
+        if (fxBtn) {
+            fxBtn.classList.toggle('on', fxOpen)
+            fxBtn.setAttribute('aria-pressed', fxOpen ? 'true' : 'false')
+        }
+        if (fxRow) fxRow.classList.toggle('hidden', !fxOpen)
+        if (fxHint) {
+            fxHint.textContent = fxId && FX_OPS[fxId] ? (FX_OPS[fxId].name + ' · ' + FX_OPS[fxId].brief) : '特殊操作'
+            fxHint.title = fxStatusText() + ' · 只对匹配的颜色 / 色调生效，按选区权重作用；选操作后拖「强度」统一控制，点「清除」取消'
+        }
+        for (const b of fxBtns) {
+            const on = b.dataset.fx === fxId
+            b.classList.toggle('on', on)
+            b.setAttribute('aria-pressed', on ? 'true' : 'false')
+        }
+        if (fxAmountEl && parseFloat(fxAmountEl.value) !== fxAmount) fxAmountEl.value = String(Math.round(fxAmount))
+        if (fxAmountVal) fxAmountVal.textContent = String(Math.round(fxAmount))
+        if (fxClearBtn) fxClearBtn.disabled = !fxId
+    }
+
+    function closeFxRow() {
+        if (!fxOpen) return
+        fxOpen = false
+        updateFxUi()
+        updateBarMetrics()
+        ensureBarFits()
+    }
+
+    function setFxOpen(on) {
+        if (!active) return
+        const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
+        if (next) {
+            if (lightMode) setLightMode(false)
+            if (toneMode) setToneMode(null)
+            if (maskMode) setMaskMode(null)
+            if (maskView) setMaskView(false)
+            if (regionToolOpen) setRegionTool(false)
+            if (regionView) setRegionView(false)
+            if (castOpen || castPick) closeCastRow()
+            if (clarityOpen) setClarityOpen(false)
+            if (styleOpen) setStyleOpen(false)
+        }
+        fxOpen = next
+        updateFxUi()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        if (next) setStatus(fxStatusText())
+        else setStatus(fxHasEffect()
+            ? '已收起特殊操作参数；效果保留，再点「特殊操作」继续调整'
+            : '已收起特殊操作')
+    }
+
+    function setFx(id) {
+        if (!active || !FX_OPS[id]) return
+        fxId = id
+        if (!fxOpen) fxOpen = true
+        setTouched(true)
+        updateFxUi()
+        scheduleFrame()
+        const op = FX_OPS[id]
+        info('特殊操作：' + op.name + '（' + op.brief + '）')
+        setStatus(fxStatusText())
+    }
+
+    function setFxAmount(v) {
+        if (!active) return
+        fxAmount = clamp(Math.round(v), 0, 100)
+        if (fxId) setTouched(hasEffect())
+        updateFxUi()
+        scheduleFrame()
+        setStatus(fxStatusText())
+    }
+
+    function clearFx() {
+        if (!active) return
+        fxId = ''
+        setTouched(hasEffect())
+        updateFxUi()
+        scheduleFrame()
+        setStatus('已清除特殊操作')
     }
 
     // ===== 去偏色 =====
@@ -2852,6 +4497,7 @@
 
     function toggleCastRow() {
         if (!active) return
+        if (!castOpen && bodyEditing) finishBodyEditing(true)
         if (castOpen) {
             closeCastRow()
             setStatus((castHasEffect() || castRemoveHasEffect())
@@ -2866,6 +4512,7 @@
         if (maskView) setMaskView(false)
         if (regionToolOpen) setRegionTool(false)
         if (regionView) setRegionView(false)
+        closeFxRow()
         setClarityOpen(false)
         // 打开面板只是展开参数，不自动应用效果：要校正请点下面的「自动」或「吸管」。
         // 已经有效果（之前用过或手动去色）时保持原样，不会因为展开面板又叠一次。
@@ -2889,6 +4536,7 @@
     function setCastPick(on) {
         if (!active) return
         const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
         if (next) {
             if (lightMode) setLightMode(false)
             if (maskMode) setMaskMode(null)
@@ -3009,7 +4657,227 @@
             btn.classList.toggle('on', on)
             btn.setAttribute('aria-checked', on ? 'true' : 'false')
         }
+        updateStyleUi()
         updateSpecialUi()
+    }
+
+    // 第一行「风格」按钮展开 / 收起的风格按钮行：单选一套风格，默认「默认」不启用风格层。
+    // 风格行默认收起，和通透参数行一样同一时间只展开一个工具；收起参数行不会取消风格效果。
+    // 人体识别是通用选区功能，不再依赖风格模式；这里只随机刷新一下效果蒙版行。
+    function updateStyleUi() {
+        if (styleBtn) {
+            styleBtn.classList.toggle('on', styleOpen)
+            styleBtn.setAttribute('aria-pressed', styleOpen ? 'true' : 'false')
+        }
+        if (styleRow) styleRow.classList.toggle('hidden', !styleOpen)
+        for (const btn of styleBtns) {
+            const on = btn.dataset.style === styleId
+            btn.classList.toggle('on', on)
+            btn.setAttribute('aria-checked', on ? 'true' : 'false')
+        }
+        updateMaskUi()
+    }
+
+    function setStyleOpen(on) {
+        if (!active) return
+        const next = !!on
+        if (bodyEditing) finishBodyEditing(true)
+        if (next) {
+            // 和其它工具参数行互斥：打开风格行时收起通透 / 打光 / 明暗 / 蒙版 / 去偏色
+            if (lightMode) setLightMode(false)
+            if (toneMode) setToneMode(null)
+            if (maskMode) setMaskMode(null)
+            if (maskView) setMaskView(false)
+            if (regionToolOpen && !specialCfg()) setRegionTool(false)
+            if (regionView && !specialCfg()) setRegionView(false)
+            closeCastRow()
+            closeFxRow()
+            if (clarityOpen) setClarityOpen(false)
+        }
+        styleOpen = next
+        updateClarityUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleOverlay()
+        if (next) {
+            if (styleHasEffect()) {
+                setStatus('风格：' + gradeStyle().name + '（点「应用」后可继续叠加通透；选区可人体识别）')
+            } else if (clarityActive()) {
+                setStatus('风格：当前通透效果保留；选一套风格会询问是否先应用通透再切换')
+            } else {
+                setStatus('风格：选一套整体色彩风格；风格和通透同级，点「应用」后可继续叠加')
+            }
+        } else {
+            setStatus(styleHasEffect()
+                ? '已收起风格参数；当前风格效果保留，再点「风格」继续调整'
+                : '已收起风格参数')
+        }
+    }
+
+    // 风格和通透是同级二选一：切换前如果当前效果还没应用，询问取消 / 丢弃并切换 / 应用并继续。
+    // 选「应用并继续」会走和「应用」按钮相同的 applyToBase：把当前效果压进底稿，再切到另一边叠加。
+    function confirmGradeKindSwitch(from, to) {
+        if (!hook || !hook.invoke) return Promise.resolve('cancel')
+        try {
+            const r = hook.invoke({
+                type: 'confirm-grade-kind-switch',
+                from: from,
+                to: to,
+                name: from === 'style' ? gradeStyle().name : '',
+            })
+            return Promise.resolve(r).then((res) => {
+                const c = res && res.choice
+                return (c === 'apply' || c === 'discard') ? c : 'cancel'
+            }, () => 'cancel')
+        } catch (e) {
+            return Promise.resolve('cancel')
+        }
+    }
+
+    // 只清「通透」这一组的状态（风格接管或丢弃通透时用），不影响去偏色 / 光源 / 明暗 / 蒙版。
+    function resetClarityState() {
+        params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0, blacks: 100, whites: 100, curve: 0 }
+        gradeMode = ''
+        clarityAmount = 100
+        regionChoice = 'auto'
+        resetRegionState()
+        regionToolOpen = false
+        regionEditMode = null
+        regionView = false
+        regionStroke = null
+        regionCursorNorm = null
+        regionParamsDirty = false
+    }
+
+    // 只清「风格」这一组的状态（通透接管或取消风格时用）：人体选区是通用效果蒙版的一部分，
+    // 和手动涂抹的蒙版笔迹一起保留，继续作用到通透等后续效果上。
+    function resetStyleState() {
+        styleId = 'none'
+        if (!maskStrokes.length && !maskPainted) {
+            maskMode = null
+            maskView = false
+            maskCursorNorm = null
+        }
+    }
+
+    function applyStyleSelection(next) {
+        const prev = styleId
+        styleId = next
+        if (next === 'none') {
+            if (!maskStrokes.length && !maskPainted) {
+                maskMode = null
+                maskView = false
+                maskCursorNorm = null
+            }
+            // 在风格面板里点「默认」只取消风格，面板留在风格行；要调通透再点第一行「通透」
+        } else {
+            if (clarityActive()) resetClarityState()
+            clarityOpen = false
+            styleOpen = true
+        }
+        updateClarityUi()
+        updateMaskUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        scheduleFrame()
+        scheduleOverlay()
+        setTouched(hasEffect() || maskPainted)
+        if (next === 'none') {
+            setStatus(prev !== 'none'
+                ? '已取消风格（默认）；可继续选风格，或点第一行「通透」回到通透参数'
+                : '当前已是默认（未使用风格）')
+        } else {
+            setStatus('风格：' + gradeStyle().name + '（和通透同级，点「应用」后可继续叠加；选区可人体识别）')
+        }
+    }
+
+    function setStyle(value) {
+        if (!active || styleSwitching) return
+        if (bodyEditing) finishBodyEditing(true)
+        const next = STYLES[value] && value !== 'none' ? value : 'none'
+        if (next === styleId) {
+            updateStyleUi()
+            return
+        }
+        if (next !== 'none' && clarityActive()) {
+            styleSwitching = true
+            confirmGradeKindSwitch('clarity', 'style').then(async (choice) => {
+                if (!active) { styleSwitching = false; return }
+                if (choice === 'cancel') {
+                    styleSwitching = false
+                    updateClarityUi()
+                    updateStyleUi()
+                    setStatus('已取消切换；当前通透保留，可先点「应用」再选风格叠加')
+                    return
+                }
+                if (choice === 'apply') {
+                    if (hasEffect()) {
+                        const ok = await applyToBase()
+                        styleSwitching = false
+                        if (!active) return
+                        if (!ok) { updateClarityUi(); updateStyleUi(); return }
+                    } else {
+                        resetClarityState()
+                        styleSwitching = false
+                    }
+                } else {
+                    resetClarityState()
+                    styleSwitching = false
+                }
+                if (!active) return
+                applyStyleSelection(next)
+            })
+            return
+        }
+        applyStyleSelection(next)
+    }
+
+    // 从风格切回通透（点「通透」或选模式）：同样询问取消 / 丢弃并切换 / 应用并继续。
+    // 返回 true 表示已经离开风格，可以继续操作通透。
+    async function leaveStyleForClarity() {
+        if (!styleHasEffect()) return true
+        if (styleSwitching) return false
+        styleSwitching = true
+        const choice = await confirmGradeKindSwitch('style', 'clarity')
+        if (!active) { styleSwitching = false; return false }
+        if (choice === 'cancel') {
+            styleSwitching = false
+            updateClarityUi()
+            updateStyleUi()
+            setStatus('已取消切换；当前风格保留，可先点「应用」再选通透叠加')
+            return false
+        }
+        if (choice === 'apply' && hasEffect()) {
+            const ok = await applyToBase()
+            styleSwitching = false
+            if (!active) return false
+            return ok
+        }
+        styleOpen = false
+        if (choice === 'apply') {
+            resetStyleState()
+            styleSwitching = false
+            updateClarityUi()
+            updateMaskUi()
+            updateOverlayState()
+            updateBarMetrics()
+            ensureBarFits()
+            setTouched(hasEffect() || maskPainted)
+            scheduleFrame()
+            return true
+        }
+        resetStyleState()
+        styleSwitching = false
+        updateClarityUi()
+        updateMaskUi()
+        updateOverlayState()
+        updateBarMetrics()
+        ensureBarFits()
+        setTouched(hasEffect() || maskPainted)
+        scheduleFrame()
+        return true
     }
 
     // 特殊模式的类型按钮按当前方案动态生成（天空 / 皮肤 / 水面各自一套），
@@ -3040,7 +4908,21 @@
                 specialBtns.push(b)
             }
         }
+        // 自动按钮的提示带上当前照片实际识别出的情况，让按钮读起来是在判断
+        // 「这张照片属于哪种情况」，而不是单纯列几个风格选项。
+        const autoDetected = (regionInfo && regionInfo.type && mod.recipes && mod.recipes[regionInfo.type])
+            ? (mod.recipes[regionInfo.type].name || regionInfo.type)
+            : ''
+        const typeList = mod.types || []
         for (const btn of specialBtns) {
+            if (btn.dataset.type === 'auto' && autoDetected) {
+                const label = (mode() && mode().name) || ''
+                btn.title = '自动判断：当前照片' + label + '识别为「' + autoDetected +
+                    '」，已按这种情况处理；也可以点右边按钮手动指定当前照片属于哪种情况'
+            } else {
+                const type = typeList.find((t) => t.key === btn.dataset.type)
+                if (type && type.title) btn.title = type.title
+            }
             const on = regionChoice !== 'auto'
                 ? btn.dataset.type === regionChoice
                 : btn.dataset.type === 'auto'
@@ -3052,6 +4934,11 @@
     function setClarityOpen(on) {
         if (!active) return
         const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
+        if (next && styleHasEffect()) {
+            setStatus('当前是风格模式；先点「应用」保留风格，或点「默认」取消风格后再用通透')
+            return
+        }
         if (next) {
             if (lightMode) setLightMode(false)
             if (toneMode) setToneMode(null)
@@ -3060,7 +4947,10 @@
             if (regionToolOpen && !specialCfg()) setRegionTool(false)
             if (regionView && !specialCfg()) setRegionView(false)
             closeCastRow()
+            closeFxRow()
         }
+        // 通透参数行和风格行互斥显示：展开 / 收起通透都会把风格行收起（风格效果保留）
+        if (styleOpen) styleOpen = false
         clarityOpen = next
         updateClarityUi()
         updateOverlayState()
@@ -3088,6 +4978,7 @@
             return false
         }
         if (!source) return false
+        if (bodyEditing) finishBodyEditing(true)
         if (!hasEffect()) {
             setStatus(baseDirty
                 ? '当前没有新的效果；之前「应用」的结果已经在底稿里'
@@ -3124,12 +5015,19 @@
     // 「通透」「去偏色」这两块参数面板保持展开：应用后滑块归零，但面板不收起，
     // 用户可以接着在同一行重新选模式 / 调参数，不用再点一次工具按钮。
     function resetAfterApply() {
+        if (bodyEditing) finishBodyEditing(true)
+        // 风格模式下应用后恢复默认的通透面板，方便接着选通透模式叠加；其它情况下保持面板原样
+        const hadStyle = styleHasEffect()
+        const hadStylePanel = styleOpen || hadStyle
         params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0, blacks: 100, whites: 100, curve: 0 }
         gradeMode = ''
+        styleId = 'none'
+        styleOpen = false
+        styleSwitching = false
+        if (hadStylePanel) clarityOpen = true
         clarityAmount = 100
         castAmount = 100
         lights = []
-        pendingLight = null
         lightDrag = null
         lightMode = false
         selectedLight = -1
@@ -3164,6 +5062,9 @@
         castGainEdited = false
         castAutoOn = false
         castMean = levels.mean || null
+        fxId = ''
+        fxAmount = 65
+        fxOpen = false
         // 底图已经变了：清掉旧选区，下次进入特殊模式时重新检测
         resetRegionState()
         regionToolOpen = false
@@ -3180,6 +5081,7 @@
         updateToneUi()
         updateMaskUi()
         updateCastUi()
+        updateFxUi()
         updateRegionUi()
         updateOverlayState()
         syncOverlayGeometry()
@@ -3194,6 +5096,12 @@
     // 只有真正选中模式才应用参数：默认的「选择模式…」不会产生效果。
     async function setMode(value) {
         if (!active || specialLeaving || modeSwitching) return
+        if (bodyEditing) finishBodyEditing(true)
+        // 风格和通透同级二选一：选通透模式前先确认是否离开风格（可先应用风格再叠加）
+        if (styleHasEffect()) {
+            const left = await leaveStyleForClarity()
+            if (!left || !active) return
+        }
         // 单选：再点当前模式不重复套预设，避免把已经微调过的滑块又压回去
         if (value === gradeMode) {
             updateClarityUi()
@@ -3344,7 +5252,9 @@
     function updateRegionUi() {
         if (regionBtn) {
             // 普通模式下这个按钮打开的是减弱 / 加强 / 均匀蒙版，特殊模式下才是选区
-            const on = specialCfg() ? regionToolOpen : !!maskMode
+            const on = specialCfg()
+                ? !!(regionToolOpen || (bodyEditing && bodyTarget === 'region'))
+                : !!(maskMode || (bodyEditing && bodyTarget === 'mask'))
             regionBtn.classList.toggle('on', on)
             regionBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
         }
@@ -3378,29 +5288,54 @@
             regionViewBtn.setAttribute('aria-pressed', regionView ? 'true' : 'false')
         }
         if (regionUndoBtn) regionUndoBtn.disabled = !regionUndo.length
-        if (regionRow) regionRow.classList.toggle('hidden', !(regionToolOpen || regionView))
+        if (regionRow) {
+            regionRow.classList.toggle('hidden',
+                (bodyEditing && bodyTarget === 'region') || !(regionToolOpen || regionView))
+        }
+        if (regionPersonBtn) {
+            const bodyHere = (bodyEditing && bodyTarget === 'region') || regionBodyActive
+            const busyHere = !!(bodyEditing && bodyBusy && bodyTarget === 'region')
+            regionPersonBtn.classList.toggle('on', bodyHere)
+            regionPersonBtn.setAttribute('aria-pressed', bodyHere ? 'true' : 'false')
+            regionPersonBtn.disabled = busyHere
+            regionPersonBtn.textContent = busyHere ? '识别中…' : '人体识别'
+            regionPersonBtn.title = regionBodyActive
+                ? '人体识别：继续编辑当前人体选区（调整人体区域内的蒙版数值、用补选 / 去除修改边界）；完成后点「完成」或按 Esc'
+                : '人体识别：用本地语义分割模型自动识别人体，只调整人体区域内的蒙版数值（按「选区强度」：100 = 完全应用，0 = 不应用），人体外选区保持不变；可手动补选 / 去除修改边界，完成后点「完成」或按 Esc。首次识别才会加载模型，不联网'
+        }
+        if (regionSelStrengthEl) {
+            if (parseFloat(regionSelStrengthEl.value) !== regionSelStrength) {
+                regionSelStrengthEl.value = String(regionSelStrength)
+            }
+            regionSelStrengthEl.disabled = !!(bodyEditing && bodyBusy && bodyTarget === 'region')
+        }
+        if (regionSelStrengthVal) regionSelStrengthVal.textContent = String(regionSelStrength)
         if (regionHint) {
             const name = specialCfg() ? mode().name : '特殊模式'
             if (!specialCfg()) {
-                regionHint.textContent = '选区：先选天空 / 皮肤 / 水面模式'
+                regionHint.textContent = '选区'
                 regionHint.title = '选区：先在模式里选「天空 / 皮肤 / 水面」，再调整选区'
             } else {
-                // 提示里常驻选区信息：覆盖率 + 手动 / 自动 + 当前笔刷，显示时再标出状态
+                // 行内只留覆盖率 + 手动 / 自动 + 非满强度提示，笔刷操作说明都放到悬停提示
                 const pct = Math.round(regionCoverageNow() * 100)
-                const info = name + '选区 ' + pct + '% · ' + (regionEdited ? '手动' : '自动')
-                let action = ' · 补选 / 去除修边'
-                if (regionView && !regionEditMode) action = ' · 显示中'
-                else if (regionEditMode === 'add') action = ' · 补选'
-                else if (regionEditMode === 'erase') action = ' · 去除'
-                else if (regionEditMode === 'strengthen') action = ' · 加强'
-                else if (regionEditMode === 'weaken') action = ' · 减弱'
-                else if (regionEditMode === 'even') action = ' · 均匀'
-                if (regionView) action += ' · 显示中'
-                regionHint.textContent = info + action
-                regionHint.title = name + '选区：覆盖约 ' + pct + '%（' + (regionEdited ? '手动修过边' : '自动识别') +
-                    '）· 红色越深 = 该处效果越强（选区权重越高），减弱 / 羽化过的边缘偏淡 · 显示时仍可直接涂抹'
+                const kind = regionBodyActive ? '人体选区' : (name + '选区')
+                const info = kind + ' ' + pct + '%' + (regionSelStrength < 100 ? ' · 强度 ' + regionSelStrength + '%' : '') +
+                    ' · ' + (regionEdited ? '手动' : '自动')
+                let action = '补选 / 去除修边'
+                if (regionEditMode === 'add') action = '补选'
+                else if (regionEditMode === 'erase') action = '去除'
+                else if (regionEditMode === 'strengthen') action = '加强'
+                else if (regionEditMode === 'weaken') action = '减弱'
+                else if (regionEditMode === 'even') action = '均匀'
+                regionHint.textContent = info
+                regionHint.title = kind + '：覆盖约 ' + pct + '%（' + (regionEdited ? '手动修过边' : '自动识别') +
+                    '）· 选区强度 ' + regionSelStrength + '%（统一缩放整体强度，0 = 不应用效果，100 = 完全应用）' +
+                    ' · 当前笔刷：' + action +
+                    ' · 补选 / 去除修边，加强 / 减弱调整边缘强度，均匀抹平过渡 · 红色越深 = 该处效果越强（选区权重越高），减弱 / 羽化过的边缘偏淡 · 显示时仍可直接涂抹' +
+                    ' · 点「人体识别」只调整人体区域内的选区数值，其他区域保持不变'
             }
         }
+        updatePersonUi()
     }
 
     function setRegionTool(on) {
@@ -3410,6 +5345,7 @@
             setStatus('选区：先在模式里选「天空 / 皮肤 / 水面」，再调整选区')
             return
         }
+        if (next && bodyEditing) finishBodyEditing(true)
         if (!next && regionStroke) endRegionStroke()
         if (next) {
             if (lightMode) setLightMode(false)
@@ -3417,8 +5353,12 @@
             if (maskMode) setMaskMode(null)
             if (maskView) setMaskView(false)
             if (castOpen || castPick) closeCastRow()
+            closeFxRow()
             // 特殊模式下参数行要留着：用户刚选完模式，就能在第二行直接看到类型按钮
-            if (!specialCfg() && clarityOpen) setClarityOpen(false)
+            if (!specialCfg()) {
+                if (clarityOpen) setClarityOpen(false)
+                else if (styleOpen) styleOpen = false
+            }
             if (!regionCanvas) detectRegion()
             if (!regionEditMode) regionEditMode = 'add'
         } else {
@@ -3488,6 +5428,12 @@
 
     function toggleEffectBrush() {
         if (!active) return
+        // 人体选区编辑中再点第一行「选区」= 完成并退出选择（保留选区与强度），
+        // 而不是把编辑留在后台、让人不知道该从哪里结束
+        if (bodyEditing) {
+            finishBodyEditing()
+            return
+        }
         if (specialCfg()) {
             setRegionTool(!regionToolOpen)
             return
@@ -3507,6 +5453,7 @@
     function setRegionView(on) {
         if (!active) return
         const next = !!on
+        if (next && bodyEditing) finishBodyEditing(true)
         if (next && !specialCfg()) {
             setStatus('选区：先选天空 / 皮肤 / 水面模式')
             return
@@ -3785,6 +5732,7 @@
         if (!regionStroke) return
         regionStroke = null
         regionEdited = true
+        if (regionBodyActive) regionManualAfterBody = true
         // 松手后重建羽化副本：只柔化选区外轮廓，内部笔迹交接保持原样
         refreshRegionFeather()
         invalidateRegionTexture()
@@ -3802,6 +5750,7 @@
         const img = regionUndo.pop()
         try { regionCtx.putImageData(img, 0, 0) } catch (e) { /* 忽略 */ }
         regionEdited = true
+        if (regionBodyActive) regionManualAfterBody = true
         refreshRegionFeather()
         invalidateRegionTexture()
         updateRegionUi()
@@ -3813,19 +5762,25 @@
 
     function resetRegionMask() {
         if (!regionAutoCanvas || !regionCtx) return
+        if (bodyEditing && bodyTarget === 'region') finishBodyEditing(true)
+        regionCtx.save()
+        regionCtx.globalCompositeOperation = 'source-over'
         regionCtx.fillStyle = '#000'
         regionCtx.fillRect(0, 0, regionW, regionH)
         regionCtx.drawImage(regionAutoCanvas, 0, 0)
+        regionCtx.restore()
         regionUndo = []
         regionEdited = false
         regionStroke = null
+        resetRegionBodyLayer()
+        bodyMaskStrength = 100
         refreshRegionFeather()
         invalidateRegionTexture()
         updateRegionUi()
         updateRegionStatus()
         setTouched(hasEffect())
         scheduleFrame()
-        setStatus('已恢复自动识别的选区；仍可用补选 / 去除修边')
+        setStatus('已恢复自动识别的' + mode().name + '选区（人体选区已清除）；仍可用补选 / 去除修边')
     }
 
     function redetectRegion() {
@@ -3842,10 +5797,10 @@
 
     function resetAll() {
         if (!active) return
+        if (bodyEditing) finishBodyEditing(true)
         params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0, blacks: 100, whites: 100, curve: 0 }
         regionChoice = 'auto'
         lights = []
-        pendingLight = null
         lightDrag = null
         lightMode = false
         selectedLight = -1
@@ -3872,12 +5827,18 @@
         castPick = false
         castOpen = false
         for (const [k] of REMOVE_KEYS) castRemove[k] = 0
+        fxId = ''
+        fxAmount = 65
+        fxOpen = false
         castGain = (levels.gain || [1, 1, 1]).slice()
         castGainEdited = false
         castAutoOn = false
         overlayPan = null
         gradeMode = ''
-        clarityOpen = false
+        styleId = 'none'
+        styleOpen = false
+        styleSwitching = false
+        clarityOpen = true
         clarityAmount = 100
         castAmount = 100
         regionToolOpen = false
@@ -3897,8 +5858,8 @@
         updateBarMetrics()
         scheduleFrame()
         setStatus(baseDirty
-            ? '已复位当前滑块、光源与蒙版；之前「应用」到底稿的结果保留'
-            : '已复位：去偏色、调色、光源、蒙版与明暗笔迹全部归零')
+            ? '已复位当前滑块、风格、光源与蒙版；之前「应用」到底稿的结果保留'
+            : '已复位：去偏色、调色、风格、光源、蒙版与明暗笔迹全部归零')
     }
 
     function bindRange(id, key) {
@@ -4000,13 +5961,16 @@
         setTouched(false)
         params = { clarity: 0, brightness: 0, contrast: 0, saturation: 0, temperature: 0, blacks: 100, whites: 100, curve: 0 }
         gradeMode = ''
-        clarityOpen = false
+        styleId = 'none'
+        styleOpen = false
+        styleSwitching = false
+        // 进入调色时默认选中「通透」，展开模式和滑块，省一次点击；风格行收起，点第一行「风格」才展开
+        clarityOpen = true
         clarityAmount = 100
         castAmount = 100
         lights = []
         lightMode = false
         lightDrag = null
-        pendingLight = null
         selectedLight = -1
         lightKind = 0
         lightShape = 0
@@ -4037,6 +6001,9 @@
         castPick = false
         castOpen = false
         for (const [k] of REMOVE_KEYS) castRemove[k] = 0
+        fxId = ''
+        fxAmount = 65
+        fxOpen = false
         toneMode = null
         toneStrokes = []
         toneStroke = null
@@ -4053,6 +6020,14 @@
         regionStroke = null
         regionCursorNorm = null
         specialLeaving = false
+        bodyEditing = false
+        bodyTarget = ''
+        bodyEditMode = 'add'
+        bodyStroke = null
+        bodyCursorNorm = null
+        bodyUndo = []
+        cancelBodyDetection()
+        resetBodyMaskLayer()
         ensureMaskCanvas()
         ensureToneCanvas()
         clearTonePixels()
@@ -4105,7 +6080,7 @@
         scheduleFrame()
         updateBarMetrics()
         ensureBarFits()
-        setStatus('调色：点「通透」展开参数，选模式后出效果')
+        setStatus('调色：已选中通透，选择模式开始调整；点「风格」展开风格按钮行')
         return true
     }
 
@@ -4118,7 +6093,6 @@
         cmpDown = false
         lightMode = false
         lightDrag = null
-        pendingLight = null
         selectedLight = -1
         lights = []
         lightKind = 0
@@ -4142,6 +6116,16 @@
         maskW = 0
         maskH = 0
         maskAlpha = null
+        maskAuto = null
+        maskAutoKind = ''
+        bodyEditing = false
+        bodyTarget = ''
+        bodyEditMode = 'add'
+        bodyStroke = null
+        bodyCursorNorm = null
+        bodyUndo = []
+        cancelBodyDetection()
+        resetBodyMaskLayer()
         maskImg = null
         maskBase = null
         maskAcc = null
@@ -4153,6 +6137,9 @@
         castPick = false
         castOpen = false
         clarityOpen = false
+        styleId = 'none'
+        styleOpen = false
+        styleSwitching = false
         castManual = false
         castAnchor = null
         castStrength = 0
@@ -4163,6 +6150,9 @@
         castGainEdited = false
         castAutoOn = false
         castMean = null
+        fxId = ''
+        fxAmount = 65
+        fxOpen = false
         regionToolOpen = false
         regionEditMode = null
         regionView = false
@@ -4187,9 +6177,10 @@
         toneH = 0
         toneData = null
         toneImg = null
-        updateMaskUi()
+        updateStyleUi()
         updateToneUi()
         updateCastUi()
+        updateFxUi()
         if (raf) { try { cancelAnimationFrame(raf) } catch (e) { /* 忽略 */ } raf = 0 }
         if (overlayRaf) { try { cancelAnimationFrame(overlayRaf) } catch (e) { /* 忽略 */ } overlayRaf = 0 }
         if (gl) {
@@ -4312,6 +6303,7 @@
         if (!active) return true
         if (!hasEffect()) return true
         if (busy) return false
+        if (bodyStroke) endBodyStroke()
         busy = true
         try {
             info('正在应用调色…')
@@ -4388,9 +6380,12 @@
         statusEl = el('grade-status')
         cmpBtn = el('grade-compare')
         clarityBtn = el('grade-auto')
+        styleBtn = el('grade-style')
+        styleRow = el('grade-style-row')
         mainRow = el('grade-main-row')
         paramRow = el('grade-param-row')
         modeBtns = bar ? Array.from(bar.querySelectorAll('.grade-mode-btn')) : []
+        styleBtns = bar ? Array.from(bar.querySelectorAll('.grade-style-btn')) : []
         specialGroup = el('grade-special-group')
         specialLabel = el('grade-special-label')
         specialBtnWrap = el('grade-special-btns')
@@ -4410,8 +6405,12 @@
         regionFeatherVal = el('grade-region-feather-val')
         regionStrengthEl = el('grade-region-strength')
         regionStrengthVal = el('grade-region-strength-val')
+        regionPersonBtn = el('grade-region-person')
+        regionSelStrengthEl = el('grade-region-sel-strength')
+        regionSelStrengthVal = el('grade-region-sel-strength-val')
         lightBtn = el('grade-light')
         lightRow = el('grade-light-row')
+        lightAddBtn = el('grade-light-add')
         lightStrengthEl = el('grade-light-strength')
         lightStrengthVal = el('grade-light-strength-val')
         lightTempEl = el('grade-light-temp')
@@ -4427,6 +6426,23 @@
         evenBtn = el('grade-even')
         maskRow = el('grade-mask-row')
         maskHint = el('grade-mask-hint')
+        personBtn = el('grade-mask-person')
+        personRow = el('grade-person-row')
+        personHint = el('grade-person-hint')
+        personAddBtn = el('grade-person-add')
+        personEraseBtn = el('grade-person-erase')
+        personStrengthEl = el('grade-person-strength')
+        personStrengthVal = el('grade-person-strength-val')
+        personSizeEl = el('grade-person-size')
+        personSizeVal = el('grade-person-size-val')
+        personFeatherEl = el('grade-person-feather')
+        personFeatherVal = el('grade-person-feather-val')
+        personUndoBtn = el('grade-person-undo')
+        personRedetectBtn = el('grade-person-redetect')
+        personResetBtn = el('grade-person-reset')
+        personClearBtn = el('grade-person-clear')
+        personFinishBtn = el('grade-person-finish')
+        personViewBtn = el('grade-person-view')
         maskViewBtn = el('grade-mask-view')
         maskUndoBtn = el('grade-mask-undo')
         maskClearBtn = el('grade-mask-clear')
@@ -4446,6 +6462,13 @@
         castPickBtn = el('grade-cast-pick')
         castAutoBtn = el('grade-cast-auto')
         castStateEl = el('grade-cast-state')
+        fxBtn = el('grade-fx')
+        fxRow = el('grade-fx-row')
+        fxHint = el('grade-fx-hint')
+        fxAmountEl = el('grade-fx-amount')
+        fxAmountVal = el('grade-fx-amount-val')
+        fxClearBtn = el('grade-fx-clear')
+        fxBtns = bar ? Array.from(bar.querySelectorAll('.grade-fx-btn')) : []
         castChannelEls = ['r', 'g', 'b'].map((k) => el('grade-cast-ch-' + k))
         castChannelVals = ['r', 'g', 'b'].map((k) => el('grade-cast-ch-' + k + '-val'))
         for (const [k] of REMOVE_KEYS) {
@@ -4497,11 +6520,30 @@
 
         const autoBtn = el('grade-auto')
         if (autoBtn) {
-            autoBtn.addEventListener('click', () => setClarityOpen(!clarityOpen))
+            autoBtn.addEventListener('click', async () => {
+                if (!active) return
+                if (bodyEditing) finishBodyEditing(true)
+                // 风格模式下点「通透」：先询问取消 / 丢弃并切换 / 应用并继续，再展开通透参数
+                if (styleHasEffect()) {
+                    const left = await leaveStyleForClarity()
+                    if (!left || !active) return
+                    setClarityOpen(true)
+                    return
+                }
+                setClarityOpen(!clarityOpen)
+            })
             autoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (styleBtn) {
+            styleBtn.addEventListener('click', () => setStyleOpen(!styleOpen))
+            styleBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         for (const btn of modeBtns) {
             btn.addEventListener('click', () => setMode(btn.dataset.mode))
+            btn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        for (const btn of styleBtns) {
+            btn.addEventListener('click', () => setStyle(btn.dataset.style))
             btn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (regionBtn) {
@@ -4558,6 +6600,15 @@
             regionStrengthEl.addEventListener('input', () => setRegionStrength(parseFloat(regionStrengthEl.value)))
             regionStrengthEl.addEventListener('change', () => setRegionStrength(parseFloat(regionStrengthEl.value)))
         }
+        if (regionPersonBtn) {
+            regionPersonBtn.addEventListener('click', () => { enterBodyEditing() })
+            regionPersonBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (regionSelStrengthEl) {
+            const sync = () => setRegionSelStrength(parseFloat(regionSelStrengthEl.value) || 0)
+            regionSelStrengthEl.addEventListener('input', sync)
+            regionSelStrengthEl.addEventListener('change', sync)
+        }
         const resetBtn = el('grade-reset')
         if (resetBtn) {
             resetBtn.addEventListener('click', resetAll)
@@ -4572,6 +6623,10 @@
             lightBtn.addEventListener('click', () => setLightMode(!lightMode))
             lightBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
+        if (lightAddBtn) {
+            lightAddBtn.addEventListener('click', addLightCentered)
+            lightAddBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
         const lightClearBtn = el('grade-light-clear')
         if (lightClearBtn) {
             lightClearBtn.addEventListener('click', clearLights)
@@ -4581,6 +6636,61 @@
         if (lightUndoBtn) {
             lightUndoBtn.addEventListener('click', undoLight)
             lightUndoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personBtn) {
+            personBtn.addEventListener('click', () => { enterBodyEditing() })
+            personBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personAddBtn) {
+            personAddBtn.addEventListener('click', () => setBodyEditMode('add'))
+            personAddBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personEraseBtn) {
+            personEraseBtn.addEventListener('click', () => setBodyEditMode('erase'))
+            personEraseBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personStrengthEl) {
+            const sync = () => setActiveBodyStrength(parseFloat(personStrengthEl.value) || 0)
+            personStrengthEl.addEventListener('input', sync)
+            personStrengthEl.addEventListener('change', sync)
+        }
+        if (personSizeEl) {
+            const sync = () => setBodyBrushSize(parseFloat(personSizeEl.value) || bodyBrushSize)
+            personSizeEl.addEventListener('input', sync)
+            personSizeEl.addEventListener('change', sync)
+        }
+        if (personFeatherEl) {
+            const sync = () => setBodyBrushFeather(parseFloat(personFeatherEl.value) || 0)
+            personFeatherEl.addEventListener('input', sync)
+            personFeatherEl.addEventListener('change', sync)
+        }
+        if (personUndoBtn) {
+            personUndoBtn.addEventListener('click', undoBodyEdit)
+            personUndoBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personRedetectBtn) {
+            personRedetectBtn.addEventListener('click', () => {
+                if (!bodyEditing || bodyBusy) return
+                bodyUndo = []
+                runBodyDetection(true)
+            })
+            personRedetectBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personResetBtn) {
+            personResetBtn.addEventListener('click', resetBodyAuto)
+            personResetBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personClearBtn) {
+            personClearBtn.addEventListener('click', clearBodySelection)
+            personClearBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personFinishBtn) {
+            personFinishBtn.addEventListener('click', () => finishBodyEditing())
+            personFinishBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (personViewBtn) {
+            personViewBtn.addEventListener('click', () => setBodyView(!bodyViewOn()))
+            personViewBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (weakenBtn) {
             weakenBtn.addEventListener('click', () => setMaskMode(maskMode === 'weaken' ? null : 'weaken'))
@@ -4646,6 +6756,23 @@
         if (castRemoveClearBtn) {
             castRemoveClearBtn.addEventListener('click', clearCastRemove)
             castRemoveClearBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (fxBtn) {
+            fxBtn.addEventListener('click', () => setFxOpen(!fxOpen))
+            fxBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        for (const b of fxBtns) {
+            b.addEventListener('click', () => setFx(b.dataset.fx))
+            b.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (fxAmountEl) {
+            const sync = () => setFxAmount(parseFloat(fxAmountEl.value) || 0)
+            fxAmountEl.addEventListener('input', sync)
+            fxAmountEl.addEventListener('change', sync)
+        }
+        if (fxClearBtn) {
+            fxClearBtn.addEventListener('click', clearFx)
+            fxClearBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (toneBtn) {
             toneBtn.addEventListener('click', () => setToneMode(toneMode ? null : 'lighten'))
@@ -4755,6 +6882,7 @@
             if (e.key === 'Shift') {
                 if (!shiftDown) {
                     shiftDown = true
+                    if (bodyEditing) scheduleOverlay()
                     if (maskMode) scheduleFrame()
                     if (toneMode) scheduleOverlay()
                     if (regionToolOpen && regionEditMode) scheduleOverlay()
@@ -4763,8 +6891,21 @@
             }
             if (isTextInput()) return
             const cmd = e.ctrlKey || e.metaKey
+            if (lightMode && selectedLight >= 0 && !cmd && !e.altKey &&
+                (e.code === 'Delete' || e.code === 'Backspace')) {
+                e.preventDefault()
+                e.stopPropagation()
+                if (deleteSelectedLight()) return
+            }
             if (cmd && !e.shiftKey && e.code === 'KeyZ') {
-                // 明暗笔刷优先撤销自己的笔迹；否则撤销减弱蒙版
+                // 人体选区编辑时先撤销边界修改；否则明暗笔刷优先撤销自己的笔迹，再到减弱蒙版
+                if (bodyEditing && bodyUndo.length) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    undoBodyEdit()
+                    return
+                }
+                if (bodyEditing) return
                 if ((toneMode && toneStrokes.length) || (!maskStrokes.length && toneStrokes.length)) {
                     e.preventDefault()
                     e.stopPropagation()
@@ -4777,6 +6918,34 @@
                     undoMask()
                     return
                 }
+            }
+            // 人体选区编辑期间只响应：Esc 结束选择、[ / ] 调笔刷、空格对比与 Ctrl+Z 撤销，
+            // 避免误触 M / E / W 等快捷键把正在编辑的选区切走
+            if (bodyEditing) {
+                if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (bodyStroke) {
+                        endBodyStroke()
+                        setStatus('已结束本次边界涂抹')
+                        return
+                    }
+                    finishBodyEditing()
+                    return
+                }
+                if (e.code === 'KeyV' && !cmd && !e.altKey) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setBodyView(!bodyViewOn())
+                    return
+                }
+                if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    const k = e.code === 'BracketLeft' ? 0.9 : 1.1
+                    setBodyBrushSize(bodyBrushSize * k)
+                }
+                return
             }
             if (e.code === 'KeyW' && !cmd && !e.altKey) {
                 e.preventDefault()
@@ -4829,7 +6998,7 @@
                 return
             }
             if (e.key === 'Escape') {
-                if (lightDrag || pendingLight) {
+                if (lightDrag) {
                     e.preventDefault()
                     e.stopPropagation()
                     cancelLightDrag()
@@ -4894,6 +7063,15 @@
                     e.stopPropagation()
                     if (regionView) setRegionView(false)
                     if (regionToolOpen) setRegionTool(false)
+                    return
+                }
+                if (fxOpen) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    closeFxRow()
+                    setStatus(fxHasEffect()
+                        ? '已收起特殊操作参数；效果保留，再点「特殊操作」继续调整'
+                        : '已收起特殊操作')
                 }
             }
         }, true)
@@ -4915,6 +7093,7 @@
         window.addEventListener('keyup', (e) => {
             if (e.key === 'Shift') {
                 shiftDown = false
+                if (active && bodyEditing) scheduleOverlay()
                 if (active && maskMode) scheduleFrame()
                 if (active && toneMode) scheduleOverlay()
                 if (active && regionToolOpen && regionEditMode) scheduleOverlay()
@@ -4926,19 +7105,22 @@
             spaceDown = false
             updateOverlayState()
             refreshCompare()
-            setStatus('可随时点「通透」展开参数，选模式后出效果')
+            setStatus('可随时点「通透」展开参数，选模式或风格后出效果')
         }, true)
         window.addEventListener('blur', () => {
             spaceDown = false
             cmpDown = false
             shiftDown = false
-            if (lightDrag || pendingLight) cancelLightDrag()
+            if (lightDrag) cancelLightDrag()
             overlayPan = null
+            if (bodyStroke) endBodyStroke()
             if (maskStroke) endMaskStroke()
             if (toneStroke) endToneStroke()
             if (regionStroke) endRegionStroke()
+            bodyCursorNorm = null
             maskCursorNorm = null
             toneCursorNorm = null
+            regionCursorNorm = null
             updateOverlayState()
             refreshCompare()
         })
@@ -4958,6 +7140,7 @@
             baseDirty, applying,
             W, H, params: { ...params }, levels: { ...levels },
             mode: gradeMode, modePreset: mode(), clarityOpen,
+            style: styleId, stylePreset: gradeStyle(),
             special: specialCfg() ? { label: specialCfg().label, type: regionTypeKey(), choice: regionChoice } : null,
             regionInfo: regionInfo ? { coverage: regionInfo.coverage, type: regionInfo.type, stats: regionInfo.stats } : null,
             region: {
@@ -4965,15 +7148,31 @@
                 size: [regionW, regionH], tool: regionToolOpen,
                 editMode: regionEditMode, view: regionView,
                 undo: regionUndo.length, strength: regionBrushStrength,
+                selStrength: regionSelStrength, bodyActive: regionBodyActive,
+                bodyBaseValid: regionBodyBaseValid,
+                personBusy: bodyBusy && bodyTarget === 'region',
                 faceFx: !!regionFaceFx,
+            },
+            body: {
+                editing: bodyEditing, target: bodyTarget, mode: bodyEditMode,
+                busy: bodyBusy, strength: activeBodyStrength(), view: bodyEditing ? bodyViewOn() : false,
+                maskExists: bodyMaskExists, maskAny: bodyMaskAny, maskStrength: bodyMaskStrength,
+                maskSize: [bodyMaskW, bodyMaskH],
+                coverage: bodyEditing || bodyTarget === 'region' ? bodyCoverageNow() : 0,
+                undo: bodyUndo.length, brushSize: bodyBrushSize, brushFeather: bodyBrushFeather,
+                hasStroke: !!bodyStroke,
             },
             clarityAmount, castAmount,
             useGL: !!gl, comparing: comparing || spaceDown || cmpDown,
             lightMode, lightStrength, lightTemp,
             lightKind, lightShape, lightAngle, lightEdge, selectedLight,
             lights: lights.map((L) => ({ ...L })),
-            pendingLight: pendingLight ? { ...pendingLight } : null,
             maskMode, maskView, maskPainted, maskStrength,
+            styleOpen,
+            maskAutoKind,
+            // 兼容旧调试字段：人体识别已改成通用选区，personRatio 对应普通 / 风格模式下的选区强度
+            personBusy: bodyBusy,
+            personRatio: bodyMaskStrength,
             maskStrokes: maskStrokes.length,
             maskSize: [maskW, maskH],
             brushSize, brushFeather,
@@ -4982,6 +7181,7 @@
             castGain: (castGain || [1, 1, 1]).slice(),
             castMean: castMean ? castMean.slice() : null,
             castRemove: { ...castRemove },
+            fxId, fxAmount, fxOpen, fxActive: fxHasEffect(),
             toneMode, toneHasAny, toneStrength, toneSize, toneFeather,
             toneStrokes: toneStrokes.length,
             toneSizePx: [toneW, toneH],

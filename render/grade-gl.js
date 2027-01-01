@@ -57,6 +57,7 @@ uniform float uCurve;     // 轻 S 曲线塑型 0..1（暗部压一点、亮部�
 // 各方案再用下面的 HSL / 高光 / 纹理等参数做区域专属处理。
 uniform sampler2D uSky;
 uniform float uSkyOn;        // 1 = 使用特殊模式选区
+uniform float uRegionStrength; // 选区强度 0..1：统一缩放选区蒙版权重（不改变蒙版本身）
 uniform float uRegionView;   // 1 = 用红色标出选区（不参与导出）
 uniform float uSkyBlueSat;   // 蓝 / 青色相饱和度 -1..1
 uniform float uSkyBlueLight; // 蓝 / 青色相明度 -1..1（负数压暗）
@@ -99,11 +100,35 @@ uniform float uBright;    // 亮度 -1..1
 uniform float uContrast;  // 对比度 -1..1
 uniform float uSat;       // 饱和度 -1..1
 uniform float uTemp;      // 色温 -1..1（正 = 暖）
+// 调色风格层（顶部风格按钮）：独立于通透与第三行滑块，按选区权重 gw 作用
+uniform float uStyleOn;       // 1 = 启用风格
+uniform float uStyleGold;     // 1 = 浮光跃金（走专属配方校准分支，其它风格保持原路径）
+uniform float uStyleDim;      // 浮光跃金：原图是否光照偏少 0..1（1 = 暗图补高光，0 = 亮度足够不额外加）
+uniform float uStyleValue;    // 风格明度 -1..1（HSV 明度轴，正数软提亮中间调）
+uniform float uStyleBright;   // 风格曝光 -1..1（正数走高光软肩）
+uniform float uStyleTemp;     // 风格色温 -1..1（正 = 暖）
+uniform float uStyleTint;     // 风格色调 -1..1（正 = 品红，负 = 绿）
+uniform float uStyleSat;      // 风格饱和度 -1..1
+uniform float uStyleContrast; // 风格对比度 -1..1
+uniform float uStyleFade;     // 哑光抬黑 0..1
+uniform vec3 uStyleShadow;    // 阴影染色（叠加量）
+uniform vec3 uStyleHigh;      // 高光染色（叠加量）
+uniform float uStyleGreen;    // 绿色 / 草木微调 -1..1（正 = 往青色、提亮提饱和）
+uniform float uStyleBlueHue;  // 蓝色相偏移（负 = 往青蓝转）
+uniform float uStyleBlueSat;  // 蓝色饱和度微调 -1..1
+uniform float uStyleCyan;     // 顶部明亮低饱和区域补青蓝 0..1（天空 / 雾霾发灰时用）
+uniform float uStyleWarm;     // 暖色（红 / 橙 / 黄）提亮与提饱和 0..1（冷暖色调里让肤色、岩石更突出）
+uniform float uStyleClarity;  // 风格局部对比 / 清晰度 0..1（冷暖色调、清冷更通透）
+uniform float uStyleHighlight; // 风格高光 -1..1（正数提亮高光、负数收高光）
+uniform float uStyleSharpen;  // 风格锐化 0..1（细边缘增强）
+uniform float uStylePostBright; // 风格最后亮度 -1..1（所有风格调整之后再做一次曝光）
 uniform float uWbOn;      // 1 = 应用去偏色增益
 uniform vec3 uWbGain;     // 去偏色增益（线性光，三通道）
 uniform float uRemOn;     // 1 = 有手动去色
 uniform vec3 uRemA;       // 手动去 / 加色：红 / 绿 / 蓝（-1..1，正数去色、负数加色）
 uniform vec3 uRemB;       // 手动去 / 加色：青 / 品 / 黄（-1..1，正数去色、负数加色）
+uniform int   uFxType;    // 特殊操作：0 = 关闭，1 海变蓝，2 水变绿，3 草返青，4 暖调
+uniform float uFxAmt;     // 特殊操作强度 0..1
 uniform float uCompare;   // 1 = 直接显示原图
 uniform vec2 uUvOffset;   // 导出分块时映射到整图的子区域
 uniform vec2 uUvScale;
@@ -132,6 +157,12 @@ uniform float uAspect;                // 画面宽高比
 out vec4 fragColor;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// 软阴影脚：低于黑场的暗部不再一刀 clamp 成 0，而是平滑压进很低的灰阶，
+// 既保住暗部层次（不会成片死黑），也保留原本的明暗渐变。
+float softToe(float x, float e) {
+    return 0.5 * (x + sqrt(x * x + e * e));
+}
 
 // 去偏色：显示空间先转到线性光再乘增益。直接乘显示值会让亮部色相偏移，
 // 线性光里三个通道同比缩放更接近真实的白平衡。
@@ -228,6 +259,90 @@ vec3 removeHues(vec3 c, vec3 a, vec3 b) {
     return clamp(res, 0.0, 1.0);
 }
 
+// 按色相中心做窄带权重：目标色相附近为 1，inner 外开始衰减，outer 外为 0。
+float hueBandSoft(float h, float target, float inner, float outer) {
+    float d = abs(h - target);
+    d = min(d, 1.0 - d);
+    return 1.0 - smoothstep(inner, outer, d);
+}
+
+// 特殊操作：按口诀做针对特定色相 / 色调的提纯与改色，不是给整张图套一层滤镜。
+//   1 海变蓝：减黄，加青色更显蓝（蓝 / 青色相提高纯度、向青偏一点）
+//   2 水变绿：先减红，再加绿（蓝绿水色相压红、补绿并往青绿转）
+//   3 草枯黄：减洋红，加青黄（黄 / 黄绿色相往青绿拉，去枯黄脏色）
+//   4 暖调：要暖调改红黄（整体加红黄、红橙黄再加一点气色）
+vec3 applySpecialOp(vec3 c, int type, float amt) {
+    if (type == 0 || amt <= 0.0001) return c;
+    vec3 hsv = rgb2hsv(c);
+    float satGate = smoothstep(0.04, 0.14, hsv.y);
+    float valGate = smoothstep(0.04, 0.12, hsv.z);
+    if (type == 1) {
+        float w = max(hueBandSoft(hsv.x, 0.58, 0.055, 0.15),
+                0.85 * hueBandSoft(hsv.x, 0.50, 0.045, 0.12));
+        w *= satGate * valGate * amt;
+        if (w < 0.001) return c;
+        // 加青：偏蓝的水往青转一点，已经在青附近的保持住
+        float hShift = clamp(0.525 - hsv.x, -0.045, 0.0);
+        hsv.x = fract(hsv.x + hShift * 0.65 * w);
+        // 减黄：去掉混在蓝色里的黄色互补色，提高纯净度并轻提亮度
+        hsv.y = clamp(hsv.y * (1.0 + 0.24 * w), 0.0, 1.0);
+        hsv.z = clamp(hsv.z * (1.0 + 0.045 * w), 0.0, 1.0);
+        vec3 o = hsv2rgb(hsv);
+        o.r *= 1.0 - 0.035 * w;
+        o.g *= 1.0 - 0.012 * w;
+        o.b = min(1.0, o.b * (1.0 + 0.045 * w));
+        return clamp(o, 0.0, 1.0);
+    }
+    if (type == 2) {
+        float w = max(hueBandSoft(hsv.x, 0.52, 0.065, 0.155),
+                0.85 * hueBandSoft(hsv.x, 0.60, 0.055, 0.13));
+        w *= satGate * valGate * amt;
+        if (w < 0.001) return c;
+        // 先减红：直接压 R 通道
+        vec3 o = c;
+        o.r *= 1.0 - 0.14 * w;
+        // 再加绿：补 G，同时把蓝绿水色相往绿偏一点
+        o.g = min(1.0, o.g * (1.0 + 0.12 * w));
+        vec3 hsv2 = hsv;
+        hsv2.x = fract(hsv2.x + (0.40 - hsv2.x) * 0.55 * w);
+        hsv2.z = clamp(hsv2.z * (1.0 + 0.025 * w), 0.0, 1.0);
+        o = mix(o, hsv2rgb(hsv2), 0.45 * w);
+        return clamp(o, 0.0, 1.0);
+    }
+    if (type == 3) {
+        float w = max(hueBandSoft(hsv.x, 0.155, 0.035, 0.085),
+                0.8 * hueBandSoft(hsv.x, 0.23, 0.04, 0.09));
+        w *= satGate * valGate * amt;
+        if (w < 0.001) return c;
+        // 减洋红、加青黄：把枯黄 / 黄绿往青绿 - 绿色相拉，同时提一点色浓度
+        hsv.x = fract(hsv.x + (0.255 - hsv.x) * 0.55 * w);
+        hsv.y = clamp(hsv.y * (1.0 + 0.16 * w), 0.0, 1.0);
+        hsv.z = clamp(hsv.z * (1.0 + 0.05 * w), 0.0, 1.0);
+        vec3 o = hsv2rgb(hsv);
+        o.g = min(1.0, o.g * (1.0 + 0.07 * w));
+        o.r *= 1.0 - 0.035 * w;
+        o.b *= 1.0 - 0.025 * w;
+        return clamp(o, 0.0, 1.0);
+    }
+    if (type == 4) {
+        float w = amt;
+        vec3 o = c;
+        // 改红黄：整体加红、加黄，收一点蓝
+        o.r *= 1.0 + 0.14 * w;
+        o.g *= 1.0 + 0.055 * w;
+        o.b *= 1.0 - 0.11 * w;
+        // 画面里本来偏红 / 橙 / 黄的地方再补一点饱和与明度，暖而有气色
+        float wWarm = max(max(hueBandSoft(hsv.x, 0.0, 0.075, 0.17),
+                hueBandSoft(hsv.x, 0.09, 0.045, 0.13)),
+                hueBandSoft(hsv.x, 0.16, 0.04, 0.10));
+        hsv.y = clamp(hsv.y * (1.0 + 0.10 * w * wWarm), 0.0, 1.0);
+        hsv.z = clamp(hsv.z * (1.0 + 0.04 * w * wWarm), 0.0, 1.0);
+        o = mix(o, hsv2rgb(hsv), 0.35 * w * wWarm);
+        return clamp(o, 0.0, 1.0);
+    }
+    return c;
+}
+
 // 单个光源的权重（0..1，未乘光强）。
 // dv 以画面宽度为单位，所以半径和覆盖层上画出的圆是同一个尺度。
 float lightProfile(vec2 dv, float rad, float shape, float kind, float angle, float edge, float phase) {
@@ -297,8 +412,12 @@ void main() {
     if (uRemOn > 0.5) c = removeHues(c, uRemA, uRemB);
 
     // 天空蒙版（左上角原点，纹理 y 向上，所以翻转 v）。非天空模式 gw = 1。
+    float skyRaw = 1.0;
     float skyW = 1.0;
-    if (uSkyOn > 0.5) skyW = clamp(texture(uSky, vec2(uv.x, 1.0 - uv.y)).r, 0.0, 1.0);
+    if (uSkyOn > 0.5) {
+        skyRaw = clamp(texture(uSky, vec2(uv.x, 1.0 - uv.y)).r, 0.0, 1.0);
+        skyW = clamp(skyRaw * uRegionStrength, 0.0, 1.0);
+    }
     float gw = uSkyOn > 0.5 ? skyW : 1.0;
 
     // 通透：按「拉黑白场 → 去朦胧 → 轻 S 曲线 → 自然饱和度」四步做，和常规 RAW
@@ -317,7 +436,7 @@ void main() {
         vec3 low = applyWb(textureLod(uSrc, uv, uLod).rgb);
         float L = dot(c, LUMA);
         float Llow = dot(low, LUMA);
-        float Ls = mix(L, clamp((L - blackPt) / range, 0.0, 1.0), st);
+        float Ls = mix(L, clamp(softToe((L - blackPt) / range, 0.06), 0.0, 1.0), st);
 
         // 第二步：去朦胧（+5 ~ +15 的量级，灰雾厚的区域可以再多一些）。低频暗通道越高，
         // 说明这一块被灰雾蒙得越厚（远山、水面、林间薄雾）；减掉一层低频「veil」再
@@ -329,8 +448,14 @@ void main() {
         float hv = smoothstep(0.10, 0.54, dcLow) * (1.0 - smoothstep(0.90, 1.0, Llow));
         // 人像模式：肤色区域的去雾 / 细节 / 饱和按比例收力，背景保持完整力度
         float skin = uSkin > 0.001 ? uSkin * skinWeight(low) : 0.0;
-        float veil = hv * st * (0.08 + 0.26 * hv) * (0.8 + 0.2 * uHaze) * uDehaze * (1.0 - 0.85 * skin);
-        Ls = clamp((Ls - veil) / max(1.0 - veil, 0.30), 0.0, 1.0);
+        // 干净画面（haze 低）少给基础去雾，避免把正常明暗也当成灰雾压掉；
+        // 真正有雾的局部仍由 hv 推动，强度主要随局部暗通道变化。
+        float veil = hv * st * (0.08 + 0.26 * hv) * (0.35 + 0.65 * uHaze) * uDehaze * (1.0 - 0.85 * skin);
+        // 暗部结构保护：像素本身越暗，去雾减法越轻，不能把树梢 / 发丝 / 五官
+        // 这些夹在亮背景里的暗部细节直接减成死黑。
+        float veilDark = smoothstep(0.03, 0.30, Ls);
+        float dv = veil * veilDark;
+        Ls = clamp((Ls - dv) / max(1.0 - dv, 0.30), 0.0, 1.0);
 
         // 第三步：在定好的黑白点之间补一点局部对比和一条极轻的 S 曲线。局部对比只放大
         // 真正的结构（先过 1~2 个色阶的噪声门限）并做软限幅，强边缘不会出光晕；
@@ -343,22 +468,28 @@ void main() {
         d = d / (1.0 + max(abs(d) - 0.03, 0.0) * 8.0);
         // 高光附近降低细节增益，天空、水面不会因为细节层被推成一块块色斑
         float hi = smoothstep(0.78, 1.0, Ls);
-        float Lt = clamp(Ls + d * (uClarity * dGain) * (1.0 - 0.55 * hi), 0.0, 1.0);
+        // 暗部本来就接近黑，局部对比的负向部分先收力，避免越描越黑
+        float dLo = d < 0.0 ? mix(0.25, 1.0, smoothstep(0.02, 0.20, Ls)) : 1.0;
+        float Lt = clamp(Ls + d * dLo * (uClarity * dGain) * (1.0 - 0.55 * hi), 0.0, 1.0);
         // 更细的一层（约画面 0.9%）只补一点点清晰度，同样先过噪声门限
         float Lf = dot(applyWb(textureLod(uSrc, uv, uLod + 2.0).rgb), LUMA);
         float df = L - Lf;
         float af = max(abs(df) - 0.005, 0.0);
         df = df < 0.0 ? -af : af;
         df = df / (1.0 + max(abs(df) - 0.02, 0.0) * 12.0);
-        Lt = clamp(Lt + df * (0.10 * uClarity * uLocal * gw * (1.0 - 0.80 * skin)) * (1.0 - 0.6 * hi), 0.0, 1.0);
+        float dfLo = df < 0.0 ? mix(0.35, 1.0, smoothstep(0.02, 0.18, Ls)) : 1.0;
+        Lt = clamp(Lt + df * dfLo * (0.10 * uClarity * uLocal * gw * (1.0 - 0.80 * skin)) * (1.0 - 0.6 * hi), 0.0, 1.0);
         // 轻 S 曲线塑型：暗部压一点、亮部提一点，中间调不动。曲线滑块默认 35 时
         // 四分之一调约 ±2 个色阶（符合「不超过 3 格」），推到 100 约 ±6 个色阶。
         float sAmt = 0.50 * uCurve * gw;
         Lt = clamp(Lt + sAmt * Lt * (1.0 - Lt) * (Lt - 0.5), 0.0, 1.0);
         // 高光软肩：接近纯白时收力，保留层次，不会成片死白
         Lt -= 0.03 * uClarity * gw * smoothstep(0.85, 1.0, Lt);
-        // 只把亮度的变化按差值加回 RGB：色相和颜色差都不动，暗部不会被放大成色斑
-        vec3 outc = c + vec3(Lt - L);
+        // 压暗时按比例缩放 RGB：色相 / 饱和度不变，暗部不会因为加减法把通道压成
+        // 负数再裁成纯黑或偏色；提亮时按差值加回，肤色和高光过渡更平稳。
+        vec3 outc = Lt < L
+            ? c * (Lt / max(L, 1e-4))
+            : c + vec3(Lt - L);
         // 超出白场的部分压回并补白，相当于高光去饱和：不会一刀切成纯色块
         float maxc = max(outc.r, max(outc.g, outc.b));
         if (maxc > 1.0) {
@@ -400,10 +531,14 @@ void main() {
         c = mix(c, tc, gw);
     }
 
-    // 对比度（以中灰为轴）
+    // 对比度（以中灰为轴）；压暗暗部时按原亮度收力，避免正对比度把阴影进一步切黑
     if (abs(uContrast) > 0.0001) {
         vec3 cc = (c - 0.5) * (1.0 + uContrast * 0.9) + 0.5;
-        c = mix(c, cc, gw);
+        float Lold = dot(c, LUMA);
+        float Lnew = dot(cc, LUMA);
+        float cw = 1.0;
+        if (Lnew < Lold) cw = mix(0.25, 1.0, smoothstep(0.015, 0.14, Lold));
+        c = mix(c, cc, gw * cw);
     }
 
     // 饱和度
@@ -411,6 +546,200 @@ void main() {
         float l2 = dot(c, LUMA);
         vec3 sc = mix(vec3(l2), c, 1.0 + uSat);
         c = mix(c, sc, gw);
+    }
+
+    // 调色风格：顶部风格按钮对应的整体色彩风格，叠在通透和滑块之后。
+    // 普通模式 gw = 1 作用于全图；天空 / 皮肤 / 水面模式下 gw 是选区权重，只作用于选区内，
+    // 选区外保持原样。顺序：曝光软肩 → 色温 / 色调 → 哑光抬黑 → 对比 → 饱和 →
+    // 绿 / 蓝色相微调 → 冷暖分离色调。
+    //
+    // 浮光跃金专属分支：按配方顺序（明度 → 亮度 → 对比度 → 色彩清晰度 → 高光 → 锐化 →
+    // 色温 → 最后亮度）校准到参考图观感（浓郁暖金、高饱和、S 形明暗对比、亮部泛金不死白、
+    // 暗部更深沉）。各系数与预设值配套校准，且只在 uStyleGold = 1 时生效，其它风格仍走
+    // 下方原有风格层，互不影响。
+    if (uStyleOn > 0.5 && uStyleGold > 0.5 && gw > 0.001) {
+        vec3 g = clamp(c, 0.0, 1.0);
+        // 明度 +50 / 亮度 +100：合成一次高光软肩提亮（系数按本 shader 校准，避免把中间调冲灰）
+        float gGamma = pow(2.0, uStyleValue * 0.09 + uStyleBright * 0.18);
+        if (abs(gGamma - 1.0) > 0.0001) {
+            g = vec3(1.0) - pow(max(vec3(1.0) - g, vec3(0.0)), vec3(gGamma));
+        }
+        // 对比度 +30：smoothstep 形 S 曲线以亮度为轴压暗部、提亮部，同时保持色相 / 色度比例
+        float gL0 = clamp(dot(g, LUMA), 0.0, 1.0);
+        float gCb = clamp(uStyleContrast * 3.15, 0.0, 0.97);
+        float gTc = mix(gL0, gL0 * gL0 * (3.0 - 2.0 * gL0), gCb);
+        g *= gTc / max(gL0, 1e-4);
+        // 色彩清晰度 +100：围绕亮度放大色度，让颜色更浓、更饱满（色域外由最终 clamp 收住）
+        float gSatK = 1.0 + uStyleClarity * 0.86 + uStyleSat * 0.85 + uStyleWarm * 0.24;
+        float gL1 = dot(g, LUMA);
+        g = vec3(gL1) + (g - vec3(gL1)) * gSatK;
+        float gL2 = clamp(dot(g, LUMA), 0.0, 1.0);
+        float gHiW = smoothstep(0.30, 0.95, gL2);
+        float gShW = 1.0 - smoothstep(0.02, 0.45, gL2);
+        // 高光 +100：只在原图光照偏少（uStyleDim 高）时给最亮的一层额外提一点亮，
+        // 按亮度在 0.86~0.99 渐入，不把中间调一起抬灰；原图本来够亮就不额外加，避免过曝。
+        if (uStyleHighlight > 0.0001 && uStyleDim > 0.001) {
+            float gHlW = smoothstep(0.86, 0.99, clamp(dot(g, LUMA), 0.0, 1.0));
+            g *= 1.0 + uStyleHighlight * uStyleDim * 0.04 * gHlW;
+        }
+        // 锐化 +30：细高频细节增强，暗部与极亮处收力
+        if (uStyleSharpen > 0.0001) {
+            float rawG = dot(texture(uSrc, uv).rgb, LUMA);
+            float blurG = dot(textureLod(uSrc, uv, uLod + 2.0).rgb, LUMA);
+            float fdG = rawG - blurG;
+            float afdG = max(abs(fdG) - 0.006, 0.0);
+            fdG = fdG < 0.0 ? -afdG : afdG;
+            fdG = fdG / (1.0 + max(abs(fdG) - 0.02, 0.0) * 12.0);
+            float gL3 = dot(g, LUMA);
+            float gSLo = fdG < 0.0 ? mix(0.25, 1.0, smoothstep(0.02, 0.16, gL3)) : 1.0;
+            float gSHi = 1.0 - 0.55 * smoothstep(0.86, 1.0, gL3);
+            g += vec3(fdG * uStyleSharpen * 0.30 * gSLo * gSHi);
+        }
+        // 色温 +30：整体轻暖，叠加深沉暖暗部与暖金高光（按参考图校准的分离色调）
+        g.r *= 1.0 + uStyleTemp * 0.024;
+        g.g *= 1.0 - uStyleTemp * 0.007;
+        g.b *= 1.0 - uStyleTemp * 0.007;
+        g *= vec3(1.0) + uStyleHigh * (uStyleHighlight * gHiW) + uStyleShadow * gShW;
+        // 最后亮度 -30：整体轻压收住高光（系数按本 shader 校准）
+        g *= pow(2.0, uStylePostBright * 0.40);
+        // 高光软肩：光照足够的图用更紧的软肩（0.94 起压）保住亮部层次；光照偏少的图
+        // 配合上面补高光放宽到 0.97 起压，让补上去的亮部真正亮起来，同时仍留软过渡。
+        float gCap = mix(0.94, 0.97, clamp(uStyleDim, 0.0, 1.0));
+        float gRoll = mix(20.0, 10.0, clamp(uStyleDim, 0.0, 1.0));
+        vec3 gOver = max(g - vec3(gCap), vec3(0.0));
+        g = min(g, vec3(gCap)) + gOver / (1.0 + gOver * gRoll);
+        c = mix(c, clamp(g, 0.0, 1.0), gw);
+    } else if (uStyleOn > 0.5 && gw > 0.001) {
+        vec3 sc = c;
+        // 明度：在 HSV 明度轴上软提亮 / 压暗，保留色相与饱和度，暗部和中间调提得更明显
+        if (abs(uStyleValue) > 0.0001) {
+            vec3 vhsv = rgb2hsv(clamp(sc, 0.0, 1.0));
+            if (uStyleValue > 0.0) {
+                vhsv.z = 1.0 - pow(max(1.0 - vhsv.z, 0.0), 1.0 + uStyleValue * 0.30);
+            } else {
+                vhsv.z = pow(max(vhsv.z, 0.0), 1.0 - uStyleValue * 0.30);
+            }
+            sc = hsv2rgb(vhsv);
+        }
+        if (abs(uStyleBright) > 0.0001) {
+            if (uStyleBright > 0.0) {
+                float sf = pow(2.0, uStyleBright);
+                sc = vec3(1.0) - pow(max(vec3(1.0) - sc, vec3(0.0)), vec3(sf));
+            } else {
+                sc *= pow(2.0, uStyleBright);
+            }
+        }
+        // 色温 / 色调偏移：暖调抬红压蓝并略压绿，冷调反过来；tint 正数偏品红、负数偏绿
+        sc.r *= 1.0 + uStyleTemp * 0.12 + uStyleTint * 0.06;
+        sc.g *= 1.0 - uStyleTemp * 0.035 - uStyleTint * 0.10;
+        sc.b *= 1.0 - uStyleTemp * 0.12 + uStyleTint * 0.03;
+        // 哑光抬黑：压一点白场并抬起黑位，复古 / 日系会更柔和、有空气感
+        float sfade = clamp(uStyleFade, 0.0, 1.0);
+        if (sfade > 0.001) sc = sc * (1.0 - 0.14 * sfade) + vec3(0.065 * sfade);
+        // 对比度以中灰为轴；正向对比时把超过 0.90 的高光软压回去，避免亮部成片裁成纯白
+        if (abs(uStyleContrast) > 0.0001) {
+            sc = (sc - 0.5) * (1.0 + uStyleContrast * 0.72) + 0.5;
+            if (uStyleContrast > 0.0001) {
+                vec3 over = max(sc - vec3(0.90), vec3(0.0));
+                sc = min(sc, vec3(0.90)) + over / (1.0 + over * 5.0);
+            }
+        }
+        // 饱和度
+        if (abs(uStyleSat) > 0.0001) {
+            float sl = dot(sc, LUMA);
+            sc = mix(vec3(sl), sc, 1.0 + uStyleSat * 0.85);
+        }
+        // 定向色相 / 饱和微调：日系让草木更清透偏青，清冷让蓝天从紫蓝转向青蓝，
+        // 冷暖色调里把红 / 橙 / 黄（肤色、岩石、暖光）单独提亮一点。
+        if (abs(uStyleGreen) > 0.0001 || abs(uStyleBlueHue) > 0.0001 || abs(uStyleBlueSat) > 0.0001 || uStyleWarm > 0.0001) {
+            vec3 shsv = rgb2hsv(clamp(sc, 0.0, 1.0));
+            float schroma = shsv.y * shsv.z;
+            if (schroma > 1e-4) {
+                // 绿色带放宽到黄绿 ~ 绿：草木 / 草地常常偏黄绿，太窄会几乎调不到
+                float swG = smoothstep(0.10, 0.20, shsv.x) * (1.0 - smoothstep(0.40, 0.52, shsv.x));
+                float swB = hueBand(shsv.x, 0.62);
+                float swW = max(max(hueBand(shsv.x, 0.0), hueBand(shsv.x, 0.0833)), hueBand(shsv.x, 0.1667) * 0.7);
+                shsv.x = fract(shsv.x + uStyleGreen * 0.10 * swG + uStyleBlueHue * swB);
+                shsv.y = clamp(shsv.y * (1.0 - uStyleGreen * 0.30 * swG) * (1.0 + uStyleBlueSat * swB)
+                    * (1.0 + uStyleWarm * 0.05 * swW), 0.0, 1.0);
+                shsv.z = clamp(shsv.z * (1.0 + uStyleGreen * 0.09 * swG)
+                    * (1.0 + uStyleWarm * 0.20 * swW), 0.0, 1.0);
+                sc = mix(sc, hsv2rgb(shsv), clamp(schroma * 6.0, 0.0, 1.0));
+            }
+        }
+        // 局部对比：从原图取低频亮度，把过噪声门限、软限幅的细节差值加回风格结果，
+        // 让冷暖色调 / 清冷的山水、云层和建筑轮廓更清晰，强边缘不会出明显光晕。
+        if (uStyleClarity > 0.0001) {
+            float rawL = dot(texture(uSrc, uv).rgb, LUMA);
+            float lowL = dot(textureLod(uSrc, uv, uLod).rgb, LUMA);
+            float det = rawL - lowL;
+            float adet = max(abs(det) - 0.006, 0.0);
+            det = det < 0.0 ? -adet : adet;
+            det = det / (1.0 + max(abs(det) - 0.03, 0.0) * 8.0);
+            float cL = dot(sc, LUMA);
+            float cLo = det < 0.0 ? mix(0.25, 1.0, smoothstep(0.02, 0.18, cL)) : 1.0;
+            float cHi = 1.0 - 0.6 * smoothstep(0.82, 1.0, cL);
+            sc += vec3(det * uStyleClarity * 0.9 * cLo * cHi);
+        }
+        // 高光：按亮度权重只提亮 / 压回亮部；提亮按剩余空间软收力，越接近纯白加得越少，
+        // 高光层次不会被推成一片死白。
+        if (abs(uStyleHighlight) > 0.0001) {
+            float hlL = dot(sc, LUMA);
+            float hlW = smoothstep(0.25, 0.85, hlL);
+            if (uStyleHighlight > 0.0) {
+                sc += max(vec3(1.0) - sc, vec3(0.0)) * (uStyleHighlight * 0.35 * hlW);
+            } else {
+                sc *= mix(1.0, 1.0 + uStyleHighlight * 0.40, hlW);
+            }
+        }
+        // 锐化：从源图取比清晰度更细的一层高频（原始像素 - 0.9% 低频），过噪声门限并软限幅后
+        // 按亮度加回；暗部与接近纯白的高光收力，只让边缘和纹理更利落，不放大噪点 / 色块。
+        if (uStyleSharpen > 0.0001) {
+            float rawS = dot(texture(uSrc, uv).rgb, LUMA);
+            float blurS = dot(textureLod(uSrc, uv, uLod + 2.0).rgb, LUMA);
+            float fd = rawS - blurS;
+            float afd = max(abs(fd) - 0.006, 0.0);
+            fd = fd < 0.0 ? -afd : afd;
+            fd = fd / (1.0 + max(abs(fd) - 0.02, 0.0) * 12.0);
+            float sL = dot(sc, LUMA);
+            float sLo = fd < 0.0 ? mix(0.25, 1.0, smoothstep(0.02, 0.16, sL)) : 1.0;
+            float sHi = 1.0 - 0.55 * smoothstep(0.86, 1.0, sL);
+            sc += vec3(fd * uStyleSharpen * 0.85 * sLo * sHi);
+        }
+        // 冷暖分离色调：阴影乘一层冷色增益、高光乘一层暖色增益（或按风格反向），
+        // 用乘法保留高光层次，避免加色把亮部直接裁成纯白。
+        float sL = dot(sc, LUMA);
+        float shadowW = pow(1.0 - smoothstep(0.0, 0.62, sL), 1.4);
+        float highW = smoothstep(0.40, 1.0, sL);
+        vec3 splitGain = vec3(1.0) + uStyleShadow * shadowW + uStyleHigh * highW;
+        float splitL = max(dot(splitGain, LUMA), 0.05);
+        sc *= splitGain / mix(1.0, splitL, 0.65);
+        // 顶部天空补青蓝：只对画面上方明亮、低饱和的区域补一层同亮度的冷青蓝，
+        // 让发灰 / 发白的天空在风格里也显得干净通透，不染到中间的皮肤和白衣服。
+        if (uStyleCyan > 0.001) {
+            float topW = smoothstep(0.20, 0.80, uv.y);
+            vec3 scC = clamp(sc, 0.0, 1.0);
+            vec3 hsvC = rgb2hsv(scC);
+            float lowSat = 1.0 - smoothstep(0.06, 0.42, hsvC.y);
+            float Lc = dot(scC, LUMA);
+            float brightW = smoothstep(0.28, 0.78, Lc);
+            float cyW = uStyleCyan * topW * lowSat * brightW;
+            if (cyW > 0.001) {
+                vec3 cyanTint = vec3(0.45, 0.75, 1.0);
+                cyanTint *= max(Lc, 0.0) / max(dot(cyanTint, LUMA), 1e-4);
+                sc = mix(scC, cyanTint, cyW * 0.72);
+            }
+        }
+        // 最后亮度：按配方顺序放在所有风格调整之后再做一次曝光，用来收住前面提亮的高光
+        if (abs(uStylePostBright) > 0.0001) {
+            if (uStylePostBright > 0.0) {
+                float pf = pow(2.0, uStylePostBright);
+                sc = vec3(1.0) - pow(max(vec3(1.0) - clamp(sc, 0.0, 1.0), vec3(0.0)), vec3(pf));
+            } else {
+                sc *= pow(2.0, uStylePostBright);
+            }
+        }
+        c = mix(c, clamp(sc, 0.0, 1.0), gw);
     }
 
     // 特殊模式：选区 HSL（蓝 / 青 / 绿 / 黄 / 橙 / 红）、高光 / 阴影、纹理、降噪、
@@ -494,8 +823,11 @@ void main() {
         // 选区显示：红色越深 = 选区权重越高 = 该处效果越强——补选 / 加强过的接近实红，
         // 减弱 / 羽化过的偏淡；用幂函数把低权重提亮一点，弱过渡也能看清。
         if (uRegionView > 0.5) {
-            float vw = pow(clamp(skyW, 0.0, 1.0), 0.7);
-            c = mix(c, vec3(0.95, 0.15, 0.10), vw * 0.68);
+            // 选区强度为 0 时仍保留一层很淡的红色，方便编辑 / 修边时看清选区边界；
+            // 强度越高红得越深，100 时和原来完全一致
+            float vw = pow(clamp(skyRaw, 0.0, 1.0), 0.7);
+            float vScale = 0.18 + 0.82 * clamp(uRegionStrength, 0.0, 1.0);
+            c = mix(c, vec3(0.95, 0.15, 0.10), vw * 0.68 * vScale);
         }
     }
 
@@ -520,20 +852,28 @@ void main() {
         c = clamp(c, 0.0, 1.0);
     }
 
+    // 特殊操作：按色相 / 色调针对性地改色（海变蓝、水变绿、草返青、暖调）。
+    // 和通透 / 风格一样按选区权重 gw 作用：普通模式全图，特殊模式只作用在选区内。
+    if (uFxType != 0 && uFxAmt > 0.0001) {
+        vec3 fxc = applySpecialOp(c, uFxType, uFxAmt);
+        c = mix(c, fxc, gw);
+    }
+
     // 打光：在线性光里做乘法提亮，保留肤色与纹理；高光按阈值收力，叠加多个光源也不发死白
     if (uLightCount > 0 && uLightStrength > 0.0001) {
-        float t = clamp(uLightTemp * 0.5 + 0.5, 0.0, 1.0);
-        vec3 tint = mix(vec3(0.90, 0.97, 1.10), vec3(1.10, 1.02, 0.90), t);
         vec3 acc = vec3(0.0);
+        float lmask = 0.0;
         for (int i = 0; i < MAX_LIGHTS; i++) {
             if (i >= uLightCount) break;
             // dv 以画面宽度为单位（不在画面里的中心同样成立）
             vec2 dv = vec2(uv.x - uLightPos[i].x, (uv.y - uLightPos[i].y) / max(uAspect, 0.0001));
             float phase = uLightPos[i].x * 11.0 + uLightPos[i].y * 17.0;
             float f = lightProfile(dv, uLightRad[i], uLightShape[i], uLightKind[i], uLightAngle[i], uLightEdge, phase);
-            acc += tint * f;
+            acc += vec3(f);
+            lmask += f;
         }
         acc = min(acc, vec3(2.4)) * uLightStrength;
+        lmask = min(lmask, 2.4) * uLightStrength;
         float lum = dot(c, LUMA);
         // 越接近高光越少吃光，保住白衬衫 / 额头高光的层次；但保留一半以上，
         // 避免亮部完全不吃光后又显得「光只落在远处」。0.8 以下的亮皮肤仍然完全吃光。
@@ -553,6 +893,18 @@ void main() {
         vec3 head = max(vec3(capL) - lin, vec3(0.0));
         lin += head * (1.0 - exp(-add / max(head, vec3(1e-4))));
         c = pow(max(lin, 0.0), vec3(1.0 / 2.2));
+        // 光温：高光软肩会把每个通道都压向同一个上限，只把色温混进提亮增益里
+        // 会被软肩吃掉、几乎看不出冷暖。这里在受光区域再叠一层保持亮度的冷 / 暖色调，
+        // 越靠近光源中心越明显：-100 偏冷蓝，+100 偏暖金，0 接近中性。
+        if (abs(uLightTemp) > 0.001) {
+            float t = clamp(uLightTemp * 0.5 + 0.5, 0.0, 1.0);
+            vec3 tempTint = mix(vec3(0.86, 0.96, 1.12), vec3(1.14, 1.03, 0.86), t);
+            float tw = clamp(lmask * 1.8, 0.0, 1.0) * 0.95;
+            vec3 tinted = c * mix(vec3(1.0), tempTint, tw);
+            float l0 = dot(c, LUMA);
+            float l1 = dot(tinted, LUMA);
+            c = clamp(tinted * (l0 / max(l1, 1e-4)), 0.0, 1.0);
+        }
     }
 
     // 提亮 / 压暗：在线性光里按笔迹强度做幂次塑形。
@@ -635,7 +987,7 @@ void main() {
     // haze 是「暗通道 10% 分位」换算的灰雾程度：干净的图暗部仍然很暗，haze ≈ 0；
     // 蒙着一层灰雾的图连最暗处都被抬起来，haze → 1。透视去雾只在 haze 高时启用。
     function computeLevels(srcCanvas) {
-        const out = { black: 0, white: 1, gain: [1, 1, 1], mean: null, neutral: 0, haze: 0 }
+        const out = { black: 0, white: 1, p90: 1, gain: [1, 1, 1], mean: null, neutral: 0, haze: 0 }
         try {
             const sc = Math.min(1, 256 / Math.max(1, srcCanvas.width, srcCanvas.height))
             const w = Math.max(1, Math.round(srcCanvas.width * sc))
@@ -715,13 +1067,17 @@ void main() {
             const hk = Math.min(1, Math.max(0, (p10L - 0.52) / (0.72 - 0.52)))
             const hkS = hk * hk * (3 - 2 * hk)
             out.haze *= 1 - hkS
-            // 黑场太高会把暗部直接切掉，做个上限；灰雾重的画面允许裁得更深，
-            // 才能把整层灰雾去掉，干净的图仍然限制在 0.35；高调图再收一次。
-            const blackCap = (0.35 + 0.12 * out.haze) * (1 - 0.45 * hkS)
+            // 黑场太高会把暗部直接切掉、整张图被压得发闷（尤其是带暗角 / 少量纯黑
+            // 边缘的低调画面）。干净画面把自动黑场上限收到 0.12，灰雾重的画面才允许
+            // 裁到 0.24 去灰；高调图再收一次。
+            const blackCap = (0.12 + 0.12 * out.haze) * (1 - 0.45 * hkS)
             black = Math.max(0, Math.min(blackCap, black))
             white = Math.max(Math.max(0.5, black + 0.3), Math.min(1, white))
             out.black = black
             out.white = white
+            // 画面亮度 90% 分位：用来判断原图整体是否偏暗 / 光照偏少（风格层按它
+            // 自适应决定要不要给高光补亮度，亮图不补以免过曝）
+            out.p90 = pick(0.90)
 
             // 没有足够的近中性像素时不做自动估计：画面里全是鲜艳色（夕阳、草地、红墙、
             // 贴着拍的皮肤）时，「整张图的平均色」本身就是被摄物，而不是光源，硬拉会把这
@@ -791,6 +1147,7 @@ void main() {
             curve: gl.getUniformLocation(program, 'uCurve'),
             sky: gl.getUniformLocation(program, 'uSky'),
             skyOn: gl.getUniformLocation(program, 'uSkyOn'),
+            skyStrength: gl.getUniformLocation(program, 'uRegionStrength'),
             skyView: gl.getUniformLocation(program, 'uRegionView'),
             skyBlueSat: gl.getUniformLocation(program, 'uSkyBlueSat'),
             skyBlueLight: gl.getUniformLocation(program, 'uSkyBlueLight'),
@@ -832,11 +1189,34 @@ void main() {
             contrast: gl.getUniformLocation(program, 'uContrast'),
             sat: gl.getUniformLocation(program, 'uSat'),
             temp: gl.getUniformLocation(program, 'uTemp'),
+            styleOn: gl.getUniformLocation(program, 'uStyleOn'),
+            styleGold: gl.getUniformLocation(program, 'uStyleGold'),
+            styleDim: gl.getUniformLocation(program, 'uStyleDim'),
+            styleValue: gl.getUniformLocation(program, 'uStyleValue'),
+            styleBright: gl.getUniformLocation(program, 'uStyleBright'),
+            styleTemp: gl.getUniformLocation(program, 'uStyleTemp'),
+            styleTint: gl.getUniformLocation(program, 'uStyleTint'),
+            styleSat: gl.getUniformLocation(program, 'uStyleSat'),
+            styleContrast: gl.getUniformLocation(program, 'uStyleContrast'),
+            styleFade: gl.getUniformLocation(program, 'uStyleFade'),
+            styleShadow: gl.getUniformLocation(program, 'uStyleShadow'),
+            styleHigh: gl.getUniformLocation(program, 'uStyleHigh'),
+            styleGreen: gl.getUniformLocation(program, 'uStyleGreen'),
+            styleBlueHue: gl.getUniformLocation(program, 'uStyleBlueHue'),
+            styleBlueSat: gl.getUniformLocation(program, 'uStyleBlueSat'),
+            styleCyan: gl.getUniformLocation(program, 'uStyleCyan'),
+            styleWarm: gl.getUniformLocation(program, 'uStyleWarm'),
+            styleClarity: gl.getUniformLocation(program, 'uStyleClarity'),
+            styleHighlight: gl.getUniformLocation(program, 'uStyleHighlight'),
+            styleSharpen: gl.getUniformLocation(program, 'uStyleSharpen'),
+            stylePostBright: gl.getUniformLocation(program, 'uStylePostBright'),
             wbOn: gl.getUniformLocation(program, 'uWbOn'),
             wbGain: gl.getUniformLocation(program, 'uWbGain'),
             remOn: gl.getUniformLocation(program, 'uRemOn'),
             remA: gl.getUniformLocation(program, 'uRemA'),
             remB: gl.getUniformLocation(program, 'uRemB'),
+            fxType: gl.getUniformLocation(program, 'uFxType'),
+            fxAmt: gl.getUniformLocation(program, 'uFxAmt'),
             compare: gl.getUniformLocation(program, 'uCompare'),
             uvOffset: gl.getUniformLocation(program, 'uUvOffset'),
             uvScale: gl.getUniformLocation(program, 'uUvScale'),
@@ -1209,6 +1589,36 @@ void main() {
             gl.uniform1f(loc.contrast, p.contrast || 0)
             gl.uniform1f(loc.sat, p.sat || 0)
             gl.uniform1f(loc.temp, p.temp || 0)
+            const styleOn = p.styleOn ? 1 : 0
+            const styleShadow = p.styleShadow || null
+            const styleHigh = p.styleHigh || null
+            gl.uniform1f(loc.styleOn, styleOn)
+            gl.uniform1f(loc.styleGold, p.styleGold ? 1 : 0)
+            gl.uniform1f(loc.styleDim, p.styleDim || 0)
+            gl.uniform1f(loc.styleValue, p.styleValue || 0)
+            gl.uniform1f(loc.styleBright, p.styleBright || 0)
+            gl.uniform1f(loc.styleTemp, p.styleTemp || 0)
+            gl.uniform1f(loc.styleTint, p.styleTint || 0)
+            gl.uniform1f(loc.styleSat, p.styleSat || 0)
+            gl.uniform1f(loc.styleContrast, p.styleContrast || 0)
+            gl.uniform1f(loc.styleFade, p.styleFade || 0)
+            gl.uniform3f(loc.styleShadow,
+                styleShadow ? styleShadow[0] : 0,
+                styleShadow ? styleShadow[1] : 0,
+                styleShadow ? styleShadow[2] : 0)
+            gl.uniform3f(loc.styleHigh,
+                styleHigh ? styleHigh[0] : 0,
+                styleHigh ? styleHigh[1] : 0,
+                styleHigh ? styleHigh[2] : 0)
+            gl.uniform1f(loc.styleGreen, p.styleGreen || 0)
+            gl.uniform1f(loc.styleBlueHue, p.styleBlueHue || 0)
+            gl.uniform1f(loc.styleBlueSat, p.styleBlueSat || 0)
+            gl.uniform1f(loc.styleCyan, p.styleCyan || 0)
+            gl.uniform1f(loc.styleWarm, p.styleWarm || 0)
+            gl.uniform1f(loc.styleClarity, p.styleClarity || 0)
+            gl.uniform1f(loc.styleHighlight, p.styleHighlight || 0)
+            gl.uniform1f(loc.styleSharpen, p.styleSharpen || 0)
+            gl.uniform1f(loc.stylePostBright, p.stylePostBright || 0)
             const wb = p.wb || null
             gl.uniform1f(loc.wbOn, (p.wbOn && wb) ? 1 : 0)
             gl.uniform3f(loc.wbGain,
@@ -1226,6 +1636,8 @@ void main() {
                 rb ? rb[0] : 0,
                 rb ? rb[1] : 0,
                 rb ? rb[2] : 0)
+            gl.uniform1i(loc.fxType, (p.fxType | 0) || 0)
+            gl.uniform1f(loc.fxAmt, p.fxAmt || 0)
             gl.uniform1f(loc.compare, p.compare ? 1 : 0)
             const uo = p.uvOffset || [0, 0]
             const us = p.uvScale || [1, 1]
@@ -1237,6 +1649,7 @@ void main() {
             // 特殊模式选区：天空 / 皮肤 / 水面模式下只在这些像素上应用通透 / 对比 / HSL
             bindSky(p.skyCanvas || null)
             gl.uniform1f(loc.skyOn, p.skyOn ? 1 : 0)
+            gl.uniform1f(loc.skyStrength, p.skyStrength == null ? 1 : p.skyStrength)
             gl.uniform1f(loc.skyView, p.skyView ? 1 : 0)
             gl.uniform1f(loc.skyBlueSat, p.skyBlueSat || 0)
             gl.uniform1f(loc.skyBlueLight, p.skyBlueLight || 0)

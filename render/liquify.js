@@ -48,7 +48,9 @@
     let canvas = null       // 预览画布（WebGL2 或 2D 兜底）
     let overlay = null      // 画笔圈 / 冻结蒙版 / 网格
     let bar = null
-    let statusEl = null
+    let hintEl = null
+    let hintTitle = ''
+    let statusText = ''
     let regionBtn = null
     let fitBtn = null
     let cmpBtn = null
@@ -124,9 +126,56 @@
     const faceValues = {}       // 滑块 id -> -100..100
     const faceInputs = {}       // 滑块 id -> input 元素
     const faceVals = {}         // 滑块 id -> 数值文本元素
-    let faceBtn = null, faceResetBtn = null, faceHint = null, faceSlidersEl = null
+    let faceBtn = null, faceResetBtn = null, faceRegionBtn = null, faceHint = null, faceSlidersEl = null
     let faceToggle = null, faceRow = null, faceCloseBtn = null
-    let facePanelOpen = false   // 「人脸优化」展开状态（展开即人脸模式：自动识别并锁住手动工具）
+    let facePanelOpen = false   // 「人脸」展开状态（展开即人脸模式：自动识别并锁住手动工具）
+
+    // 人像局部塑形：瘦腿 / 瘦手臂两个独立面板（瘦脸由人脸的「脸型」滑块负责）
+    const BODY_PARTS = ['leg', 'arm']
+    const BODY_DEFS = {
+        leg: {
+            name: '瘦腿', noun: '腿部', boxKey: 'legs',
+            hint: '收窄大腿和小腿（正值瘦腿，负值加宽）',
+            tip: '主体清晰、四肢完整的照片',
+        },
+        arm: {
+            name: '瘦手臂', noun: '手臂', boxKey: 'arms',
+            hint: '收窄上臂和前臂（正值瘦手臂，负值加宽）',
+            tip: '手臂完整、主体清晰的照片',
+        },
+    }
+    let shape = null            // 识别结果：{ legs: [], arms: [] }
+    let shapeStroke = false     // 一次塑形滑块拖动合并为一步撤销
+    let shapeStrokeDelta = null // 本次塑形滑块笔迹累计的增量（id -> 滑块单位）
+    const bodyBusy = { leg: false, arm: false }
+    let supportShape = false
+    const shapeValues = {}      // 滑块 id -> -100..100
+    const shapeInputs = {}      // 滑块 id -> input 元素
+    const shapeVals = {}        // 滑块 id -> 数值文本元素
+    const bodyUi = {
+        leg: { toggle: null, row: null, hint: null, slidersEl: null, gapInput: null, regionBtn: null, paintBtn: null, paintEraseBtn: null, hideBtn: null, detectBtn: null, resetBtn: null, closeBtn: null, input: null, val: null },
+        arm: { toggle: null, row: null, hint: null, slidersEl: null, gapInput: null, regionBtn: null, paintBtn: null, paintEraseBtn: null, hideBtn: null, detectBtn: null, resetBtn: null, closeBtn: null, input: null, val: null },
+    }
+    let shapeMarksHidden = false   // 暂时隐藏彩色识别区域和涂抹笔迹，只看图片效果
+    let shapeEdgeGap = 4           // 瘦腿 / 瘦手臂：识别区域外保留的缓冲间隔（原图像素），间隔外完全冻结不动
+    let bodyPanel = null        // 'leg' | 'arm' | null，与 facePanelOpen 互斥
+    let regionPickKind = null   // 手动框选识别区域时的部位：'face' | 'leg' | 'arm' | null
+    let smartAutoRegion = null  // 当前 region 是否由智能识别自动框选出来的（'face'|'leg'|'arm'），手动框选后清空
+    // 人工涂抹识别区域：只对当前打开的部位生效，画在部位网格分辨率的画布上
+    let paintMode = null        // 'leg' | 'arm' | null
+    let paintErase = false      // 涂抹模式下的子模式：true = 擦掉多余笔迹（减少），false = 添加笔迹（增加）
+    let paintCanvas = null
+    let paintCtx = null
+    let paintW = 0, paintH = 0
+    let paintStroke = null
+    let paintHasInk = false
+    let paintBBox = null
+    let paintDirty = false      // 识别中又落了新笔迹时，完成后再补一次识别
+    let paintLiveTimer = 0      // 减少涂抹时实时刷新范围的节流定时器
+    let paintLivePending = false
+    let paintLiveLast = 0
+    let paintPart = null        // 当前 paintCanvas 属于哪个部位
+    const paintStore = { leg: null, arm: null } // 各部位的涂抹笔迹：切面板 / 收起面板后回来可继续增加 / 减少
 
     const info = (msg) => { if (hook && hook.info) hook.info(msg) }
     const el = (id) => document.getElementById(id)
@@ -144,6 +193,7 @@
             if (o.density >= 0 && o.density <= 100) density = o.density
             if (o.rate >= 1 && o.rate <= 100) rate = o.rate
             if (['revert', 'rigid', 'smooth'].includes(o.reconMode)) reconMode = o.reconMode
+            if (o.edgeGap >= 0 && o.edgeGap <= 40) shapeEdgeGap = Math.round(o.edgeGap)
             showGrid = !!o.showGrid
         } catch (e) { /* localStorage 不可用时忽略 */ }
     }
@@ -151,7 +201,7 @@
     function saveCfg() {
         try {
             localStorage.setItem(CFG_KEY, JSON.stringify({
-                brushSize, pressure, soft, density, rate, reconMode, showGrid,
+                brushSize, pressure, soft, density, rate, reconMode, showGrid, edgeGap: shapeEdgeGap,
             }))
         } catch (e) { /* localStorage 不可用则忽略 */ }
     }
@@ -179,29 +229,46 @@
         return Math.max(0, br.bottom - canvas.getBoundingClientRect().top)
     }
 
-    // 把图像里的矩形（按当前旋转）完整摆进可用区域，最多放大到 maxZoom
-    function fitRectToStage(r, maxZoom) {
+    // 把图像里的矩形（按当前旋转）完整摆进可用区域，最多放大到 maxZoom。
+    // span < 1 时目标只占可用区域的比例（默认 1 铺满），dropRatio 把目标中心略向下偏。
+    function fitRectToStage(r, maxZoom, span, dropRatio) {
         if (!canvas) return
         const a = stageArea()
         const rw = Math.max(1, r.x1 - r.x0), rh = Math.max(1, r.y1 - r.y0)
         const ang = viewAngle()
         const odd = Math.round(ang / (Math.PI / 2)) % 2 !== 0
         const dw = odd ? rh : rw, dh = odd ? rw : rh
-        let sc = Math.min(a.w / dw, a.h / dh)
+        const k = span > 0 ? span : 1
+        let sc = Math.min(a.w * k / dw, a.h * k / dh)
         sc = Math.min(sc, maxZoom || Infinity)
         if (!(sc > 0) || !isFinite(sc)) sc = 1
         viewC.scale = sc
-        // 区域中心对准可用区域中心
+        // 区域中心对准可用区域中心（可额外向下偏移，给顶部操作条留出视觉空间）
         const rcx = (r.x0 + r.x1) / 2, rcy = (r.y0 + r.y1) / 2
         const dx = (rcx - W / 2) * sc, dy = (rcy - H / 2) * sc
         const ca = Math.cos(ang), sa = Math.sin(ang)
+        const targetY = a.y + a.h / 2 + (dropRatio ? a.h * dropRatio : 0)
         viewC.centerX = a.x + a.w / 2 - (dx * ca - dy * sa)
-        viewC.centerY = a.y + a.h / 2 - (dx * sa + dy * ca)
+        viewC.centerY = targetY - (dx * sa + dy * ca)
+    }
+
+    // 与磨皮一致：自动放大到脸部时只占画面约 2/3，不铺满整屏；整体略向下偏，避开顶部操作条
+    const FACE_FIT_SPAN = 2 / 3
+    const FACE_FIT_DROP = 0.09
+    function fitFaceToStage(box, maxZoom) {
+        if (!canvas || !box) return
+        fitRectToStage(box, maxZoom, FACE_FIT_SPAN, FACE_FIT_DROP)
+    }
+
+    // 人脸模式且当前人脸还在液化区域内：视图按人脸框居中放大
+    function faceViewReady() {
+        return !!(faceMode() && face && face.box && (!region || faceInRegion(face)))
     }
 
     function refitView() {
         if (!active || !W) return
         if (selecting || !region) fitRectToStage({ x0: 0, y0: 0, x1: W, y1: H }, 1)
+        else if (faceViewReady()) fitFaceToStage(face.box, 2)
         else fitRectToStage(region, 8)
     }
 
@@ -457,7 +524,7 @@
         comparing = next
         if (cmpBtn) cmpBtn.classList.toggle('on', next)
         if (next) {
-            statusBeforeCompare = statusEl ? statusEl.textContent : ''
+            statusBeforeCompare = statusText
             setStatus('对比原图：按住时显示液化前的样子（缩放仍可用），松开回到当前效果')
         } else {
             if (statusBeforeCompare) setStatus(statusBeforeCompare)
@@ -496,15 +563,34 @@
         if (showGrid && !stroke && !selecting) drawGrid(ctx)
         // 五官示意只在未调整时显示：一旦滑块动过，画面已经变形，标记位置会误导
         if (face && !faceTouched()) drawFaceMarks(ctx)
+        const hasShapeMark = !!(bodyPanel && shape && shapeHasPart(bodyPanel))
+        // 已有整理好的识别区域时只显示平滑后的标色，原始黄色笔迹只在正在增加笔迹时辅助显示，
+        // 避免未平滑的黄色笔迹在边缘露出来形成像素残留
+        const showPaintMark = !hasShapeMark || (paintStroke && !paintErase)
+        if (paintCanvas && paintHasInk && paintMode && !selecting && !shapeMarksHidden && showPaintMark) drawPaintMarks(ctx)
+        if (hasShapeMark && !selecting && !shapeMarksHidden) {
+            drawShapeMarks(ctx, bodyPanel)
+        }
         if (selecting) {
             drawSelection(ctx)
             const hasSel = selRect && (selRect.x1 - selRect.x0) > 0.5 && (selRect.y1 - selRect.y0) > 0.5
-            if (!hasSel) drawStageHint(ctx, tool === 'hand'
-                ? '抓手：拖动平移画面；再按 H / 点抓手 / 按 W 等工具键取消'
-                : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
-        } else if (region) drawRegionBorder(ctx)
-        // 人脸模式只调滑块、抓手只平移：都不显示笔刷圈，避免误以为还能涂抹
-        if (cursor && !selecting && !faceMode() && tool !== 'hand') drawBrush(ctx, cursor.x, cursor.y)
+            if (!hasSel) {
+                const selHint = regionPickKind
+                    ? '拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别'
+                    : (tool === 'hand'
+                        ? '抓手：拖动平移画面；再按 H / 点抓手 / 按 W 等工具键取消'
+                        : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
+                drawStageHint(ctx, selHint)
+            }
+        } else if (region && !smartMode()) {
+            // 人脸 / 瘦腿 / 瘦手臂模式下不再画选区虚线框：自动框选或手动框选识别区域时
+            // 它会贴在画面边缘像多了一圈虚线，识别范围由模式本身的提示说明
+            drawRegionBorder(ctx)
+        }
+        // 人脸 / 瘦腿 / 瘦手臂模式只调滑块、抓手只平移：都不显示笔刷圈；涂抹识别区域时显示黄色笔刷圈
+        if (cursor && !selecting && (!smartMode() || paintMode) && (tool !== 'hand' || paintMode)) {
+            drawBrush(ctx, cursor.x, cursor.y, !!paintMode)
+        }
     }
 
     // 框选阶段的顶部提示条
@@ -538,6 +624,96 @@
         return false
     }
 
+    function shapePartTouched(id) {
+        return !!shapeValues[id]
+    }
+
+    // 塑形识别区域：半透明彩色轮廓直接盖在对应部位上，方便确认哪些地方会被收窄
+    // （颜色：瘦腿橙色、瘦手臂蓝色；有框选区域时只显示框内会被影响的部分）
+    function drawImageOverlay(ctx, img) {
+        const p0 = imageToScreen(0, 0)
+        const px = imageToScreen(W, 0)
+        const py = imageToScreen(0, H)
+        ctx.save()
+        ctx.transform(
+            (px[0] - p0[0]) / W, (px[1] - p0[1]) / W,
+            (py[0] - p0[0]) / H, (py[1] - p0[1]) / H,
+            p0[0], p0[1]
+        )
+        ctx.imageSmoothingEnabled = true
+        ctx.drawImage(img, 0, 0, W, H)
+        ctx.restore()
+    }
+
+    function clipToRegion(ctx) {
+        if (!region) return false
+        if (region.x0 <= 0 && region.y0 <= 0 && region.x1 >= W && region.y1 >= H) return false
+        const cs = [
+            imageToScreen(region.x0, region.y0), imageToScreen(region.x1, region.y0),
+            imageToScreen(region.x1, region.y1), imageToScreen(region.x0, region.y1),
+        ]
+        ctx.beginPath()
+        ctx.moveTo(cs[0][0], cs[0][1])
+        for (let i = 1; i < 4; i++) ctx.lineTo(cs[i][0], cs[i][1])
+        ctx.closePath()
+        ctx.clip()
+        return true
+    }
+
+    function drawShapeMarks(ctx, part) {
+        if (!shape) return
+        const mask = part === 'leg' ? shape.legMaskCanvas : shape.armMaskCanvas
+        if (mask) {
+            ctx.save()
+            clipToRegion(ctx)
+            drawImageOverlay(ctx, mask)
+            ctx.restore()
+            return
+        }
+        // 极端兜底：没有蒙版时用虚线标出骨轴
+        ctx.save()
+        ctx.strokeStyle = 'rgba(255, 196, 64, 0.85)'
+        ctx.fillStyle = 'rgba(255, 196, 64, 0.9)'
+        ctx.lineWidth = 1
+        ctx.setLineDash([4, 3])
+        const dot = (p) => {
+            const q = imageToScreen(p.x, p.y)
+            ctx.beginPath()
+            ctx.arc(q[0], q[1], 2.5, 0, Math.PI * 2)
+            ctx.fill()
+        }
+        const drawChain = (pts) => {
+            if (!pts.length) return
+            const q = pts.map((p) => imageToScreen(p.x, p.y))
+            ctx.beginPath()
+            ctx.moveTo(q[0][0], q[0][1])
+            for (let i = 1; i < q.length; i++) ctx.lineTo(q[i][0], q[i][1])
+            ctx.stroke()
+            for (let i = 0; i < pts.length; i++) dot(pts[i])
+        }
+        if (part === 'leg') {
+            const legs = shape.legs || []
+            for (let i = 0; i < legs.length; i++) {
+                if (legs[i].hip) drawChain([legs[i].hip, legs[i].knee, legs[i].ankle])
+            }
+        } else if (part === 'arm') {
+            const arms = shape.arms || []
+            for (let i = 0; i < arms.length; i++) {
+                if (arms[i].shoulder) drawChain([arms[i].shoulder, arms[i].elbow, arms[i].wrist])
+            }
+        }
+        ctx.restore()
+    }
+
+    // 人工涂抹的笔迹（黄色半透明），松手识别后会叠加显示实际识别出的彩色部位区域
+    function drawPaintMarks(ctx) {
+        if (!paintCanvas || !paintHasInk) return
+        ctx.save()
+        ctx.globalAlpha = 0.55
+        drawImageOverlay(ctx, paintCanvas)
+        ctx.restore()
+    }
+
     // 人脸关键部位示意：虚线椭圆标出眼睛 / 鼻子 / 嘴，便于确认识别结果
     function drawFaceMarks(ctx) {
         const sc = view.scale
@@ -558,7 +734,7 @@
         ctx.restore()
     }
 
-    function drawBrush(ctx, x, y) {
+    function drawBrush(ctx, x, y, paintStyle) {
         const radius = Math.max(2, (brushSize / 2) * view.scale)
         ctx.save()
         ctx.beginPath()
@@ -568,9 +744,10 @@
         ctx.stroke()
         ctx.beginPath()
         ctx.arc(x, y, radius, 0, Math.PI * 2)
-        ctx.strokeStyle = tool === 'freeze' ? 'rgba(255, 70, 70, 0.95)'
-            : (tool === 'thaw' ? 'rgba(90, 200, 255, 0.95)' : 'rgba(255, 255, 255, 0.95)')
-        ctx.lineWidth = 1
+        ctx.strokeStyle = paintStyle ? (paintErase ? 'rgba(255, 90, 90, 0.95)' : 'rgba(255, 220, 60, 0.95)')
+            : (tool === 'freeze' ? 'rgba(255, 70, 70, 0.95)'
+            : (tool === 'thaw' ? 'rgba(90, 200, 255, 0.95)' : 'rgba(255, 255, 255, 0.95)'))
+        ctx.lineWidth = paintStyle ? 1.6 : 1
         ctx.stroke()
         // 笔刷中心的小十字，便于对准
         ctx.beginPath()
@@ -891,10 +1068,12 @@
         if (panning) { overlay.style.cursor = 'grabbing'; return }
         // 按住空格 / Alt 临时当抓手：左键拖动平移画面（按住空格时同时看原图，松手回到当前工具）
         if (spaceDown || altDown) { overlay.style.cursor = 'grab'; return }
+        if (paintMode) { overlay.style.cursor = 'crosshair'; return }
         // 抓手选中后左键始终平移（框选阶段也一样）；要框选 / 涂抹按 W / S 等工具键切回画笔
         if (tool === 'hand') { overlay.style.cursor = 'grab'; return }
-        if (faceMode()) { overlay.style.cursor = ''; return }
+        // 智能面板里点「框选识别区域」时仍要能拖框，十字光标优先于面板的默认光标
         if (selecting) { overlay.style.cursor = 'crosshair'; return }
+        if (smartMode()) { overlay.style.cursor = ''; return }
         overlay.style.cursor = 'crosshair'
     }
 
@@ -903,7 +1082,7 @@
         // 指针事件自带修饰键状态，比等待 keydown 更可靠（Alt+点击有时先到指针事件）
         altDown = !!e.altKey
         shiftDown = !!e.shiftKey
-        if (e.button === 1 || (e.button === 0 && (altDown || spaceDown || tool === 'hand'))) {
+        if (e.button === 1 || (e.button === 0 && (altDown || spaceDown || (tool === 'hand' && !paintMode)))) {
             e.preventDefault()
             panning = { x: e.clientX, y: e.clientY }
             try { overlay.setPointerCapture(e.pointerId) } catch (er) { /* 忽略 */ }
@@ -913,19 +1092,40 @@
         if (e.button !== 0) return
         e.preventDefault()
         try { overlay.setPointerCapture(e.pointerId) } catch (er) { /* 忽略 */ }
+        if (paintMode) {
+            if (paintErase && !paintHasInk) {
+                const def = BODY_DEFS[paintMode]
+                setStatus('还没有涂抹笔迹：先点「增加涂抹区域」在' + def.noun + '内部涂一笔，再擦除多余部分')
+                return
+            }
+            const p = paintPointFromClient(e.clientX, e.clientY)
+            paintStroke = { last: p }
+            const cr = overlay.getBoundingClientRect()
+            cursor = { x: e.clientX - cr.left, y: e.clientY - cr.top }
+            paintDab(p, null)
+            if (paintErase) queueLiveEraseUpdate()
+            scheduleFrame()
+            return
+        }
         if (selecting) {
             // 框选：拖出矩形，松手后自动进入液化（不用再按 Enter）
             const p = clampToImage(e.clientX, e.clientY)
             selStart = p
             selRect = { x0: p.x, y0: p.y, x1: p.x, y1: p.y }
             cursor = null
-            setStatus('拖出区域后松手即开始液化，Esc 取消')
+            setStatus(regionPickKind
+                ? ('拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别，Esc 取消')
+                : '拖出区域后松手即开始液化，Esc 取消')
             scheduleFrame()
             return
         }
-        if (faceMode()) {
-            // 人脸模式（面板展开）只允许调滑块，画布上不落笔；平移 / 缩放仍然可用
-            setStatus('人脸模式：拖动下方滑块微调五官；点「收起」回到手动液化')
+        if (smartMode()) {
+            // 人脸 / 瘦腿 / 瘦手臂模式（面板展开）只允许调滑块，画布上不落笔；平移 / 缩放仍然可用
+            if (faceMode()) setStatus('人脸模式：拖动下方滑块微调五官；点「收起」回到手动液化')
+            else if (bodyPanel) {
+                const def = BODY_DEFS[bodyPanel]
+                setStatus(def.name + '模式：拖动下方滑块收窄' + def.noun + '；点「收起」回到手动液化')
+            }
             return
         }
         if (comparing) {
@@ -949,12 +1149,20 @@
         // 反向修饰键以指针事件为准：按下 Shift 后才落笔 / 拖动中也实时生效
         shiftDown = !!e.shiftKey
         const cr = overlay.getBoundingClientRect()
-        cursor = (selecting || faceMode()) ? null : { x: e.clientX - cr.left, y: e.clientY - cr.top }
+        cursor = (selecting || (smartMode() && !paintMode)) ? null : { x: e.clientX - cr.left, y: e.clientY - cr.top }
         if (panning) {
             const dx = e.clientX - panning.x, dy = e.clientY - panning.y
             panning.x = e.clientX
             panning.y = e.clientY
             panBy(dx, dy)
+            return
+        }
+        if (paintMode && paintStroke) {
+            const p = paintPointFromClient(e.clientX, e.clientY)
+            paintDab(p, paintStroke.last)
+            paintStroke.last = p
+            if (paintErase) queueLiveEraseUpdate()
+            scheduleFrame()
             return
         }
         if (selecting) {
@@ -989,6 +1197,12 @@
 
     function endStroke(e) {
         if (!active) return
+        if (paintStroke) {
+            paintStroke = null
+            scheduleFrame()
+            if (e && e.type === 'pointerup') finishPaintStroke()
+            return
+        }
         if (panning) {
             panning = null
             syncCursor()
@@ -1006,7 +1220,9 @@
             }
             if (!valid) selRect = null
             if (e && e.type === 'pointerup') {
-                setStatus('拖出要液化的区域，松手即开始（不框选则按 Enter 处理整张图）')
+                setStatus(regionPickKind
+                    ? ('拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别（不框选则按 Enter 处理整张图）')
+                    : '拖出要液化的区域，松手即开始（不框选则按 Enter 处理整张图）')
             }
             scheduleFrame()
             return
@@ -1041,7 +1257,12 @@
         syncParams()
         saveCfg()
         drawOverlay()
-        setStatus('笔刷 ' + Math.round(brushSize) + ' px')
+        if (paintMode) {
+            const def = BODY_DEFS[paintMode]
+            setStatus((paintErase ? '减少' : '增加') + def.noun + '涂抹区域：笔刷 ' + Math.round(brushSize) + ' px（Ctrl+滚轮或 [ ] 调整）；松手后更新范围，Esc 结束')
+        } else {
+            setStatus('笔刷 ' + Math.round(brushSize) + ' px')
+        }
         return true
     }
 
@@ -1116,44 +1337,54 @@
     function undo() {
         if (!active || !field) return
         if (faceStroke) commitFaceStroke()
+        if (shapeStroke) commitShapeStroke()
         const top = field.undoStack[field.undoStack.length - 1]
         const op = top && top.__face
+        const opShape = top && top.__shape
         const roundMark = top && top.__round
         const r = field.undo()
         if (!r) { info('没有可撤销的液化笔迹'); return }
-        if (op || roundMark) {
-            // 这一步是人脸滑块 / 本轮改动：撤销后把标记挪到重做栈刚压入的快照上
+        if (op || opShape || roundMark) {
+            // 这一步是人脸 / 塑形滑块或本轮改动：撤销后把标记挪到重做栈刚压入的快照上
             const moved = field.redoStack[field.redoStack.length - 1]
             if (moved) {
                 if (op) moved.__face = op
+                if (opShape) moved.__shape = opShape
                 if (roundMark) moved.__round = roundMark
             }
             if (op) shiftFaceValues(op, -1)
+            if (opShape) shiftShapeValues(opShape, -1)
         }
         rebaseRoundIfClean()
         afterHistory()
-        info(op ? '已撤销一步人脸调整（滑块数值同步回退）' : '已撤销一步')
+        info(op ? '已撤销一步人脸调整（滑块数值同步回退）'
+            : (opShape ? '已撤销一步瘦腿 / 瘦手臂调整（滑块数值同步回退）' : '已撤销一步'))
     }
 
     function redo() {
         if (!active || !field) return
         if (faceStroke) commitFaceStroke()
+        if (shapeStroke) commitShapeStroke()
         const top = field.redoStack[field.redoStack.length - 1]
         const op = top && top.__face
+        const opShape = top && top.__shape
         const roundMark = top && top.__round
         const r = field.redo()
         if (!r) { info('没有可重做的液化笔迹'); return }
-        if (op || roundMark) {
+        if (op || opShape || roundMark) {
             const moved = field.undoStack[field.undoStack.length - 1]
             if (moved) {
                 if (op) moved.__face = op
+                if (opShape) moved.__shape = opShape
                 if (roundMark) moved.__round = roundMark
             }
             if (op) shiftFaceValues(op, 1)
+            if (opShape) shiftShapeValues(opShape, 1)
         }
         rebaseRoundIfClean()
         afterHistory()
-        info(op ? '已重做一步人脸调整（滑块数值同步恢复）' : '已重做一步')
+        info(op ? '已重做一步人脸调整（滑块数值同步恢复）'
+            : (opShape ? '已重做一步瘦腿 / 瘦手臂调整（滑块数值同步恢复）' : '已重做一步'))
     }
 
     // 撤销 / 重做一步人脸笔迹：滑块值按增量回退，保持显示与实际变形一致。
@@ -1169,6 +1400,19 @@
             if (next !== prev) { faceValues[id] = next; changed = true }
         }
         if (changed) syncFaceInputs()
+    }
+
+    function shiftShapeValues(delta, sign) {
+        if (!delta) return
+        let changed = false
+        for (const id in delta) {
+            const d = delta[id]
+            if (!d) continue
+            const prev = shapeValues[id] || 0
+            const next = Math.round(prev + sign * d)
+            if (next !== prev) { shapeValues[id] = next; changed = true }
+        }
+        if (changed) syncShapeInputs()
     }
 
     function afterHistory() {
@@ -1192,6 +1436,7 @@
             maxDisp: field.maxDisp,
             touched: touched,
             face: Object.assign({}, faceValues),
+            shape: Object.assign({}, shapeValues),
             maskUsed: maskUsed,
             // 本轮确认后的选框：丢弃后仍留在这块区域里，而不是退回上一轮 / 框选阶段
             region: region ? { x0: region.x0, y0: region.y0, x1: region.x1, y1: region.y1 } : null,
@@ -1209,6 +1454,7 @@
         roundBase.touched = touched
         roundBase.maskUsed = maskUsed
         for (const id in faceValues) roundBase.face[id] = faceValues[id] || 0
+        for (const id in shapeValues) roundBase.shape[id] = shapeValues[id] || 0
     }
 
     // 给刚压入撤销栈的这一步打上轮次标记，丢弃本轮时据此弹出本轮产生的撤销步
@@ -1221,7 +1467,7 @@
     // 本轮是否有还没撤销的改动：撤销栈顶是本轮的步（或滑块正在拖动）
     function roundDirty() {
         if (!roundBase || !field) return false
-        if (faceStroke) return true
+        if (faceStroke || shapeStroke) return true
         const top = field.undoStack[field.undoStack.length - 1]
         return !!(top && top.__round === roundId)
     }
@@ -1233,6 +1479,7 @@
         if (!roundDirty()) { info('本轮还没有液化改动，无需丢弃'); return }
         // 拖动 / 滑块拖到一半：直接取消未结束的笔迹，稍后整体回写底片
         if (faceStroke) { faceStroke = false; faceStrokeDelta = null }
+        if (shapeStroke) { shapeStroke = false; shapeStrokeDelta = null }
         if (stroke) {
             stroke = null
             if (tickHandle) { cancelAnimationFrame(tickHandle); tickHandle = 0 }
@@ -1246,9 +1493,13 @@
         // 本轮压入的撤销步作废（之前轮次的撤销历史继续有效）
         while (field.undoStack.length && field.undoStack[field.undoStack.length - 1].__round === roundId) field.undoStack.pop()
         field.redoStack.length = 0
-        // 人脸滑块数值恢复到底片；已识别的人脸保留，可以直接接着调
+        // 人脸 / 塑形滑块数值恢复到底片；已识别的结果保留，可以直接接着调
         for (const id in faceValues) faceValues[id] = roundBase.face[id] || 0
         syncFaceInputs()
+        if (roundBase.shape) {
+            for (const id in shapeValues) shapeValues[id] = roundBase.shape[id] || 0
+            syncShapeInputs()
+        }
         touched = roundBase.touched
         maskDirty = { i0: 0, j0: 0, i1: field.gw - 1, j1: field.gh - 1 }
         maskUsed = roundBase.maskUsed
@@ -1298,6 +1549,8 @@
         // 滑块拖动到一半点「全部还原」：取消这次未结束的笔迹，避免之后松手又压一步空撤销
         faceStroke = false
         faceStrokeDelta = null
+        shapeStroke = false
+        shapeStrokeDelta = null
         field.resetAll()
         if (useGL) gl.uploadField(field, null)
         pendingFieldRect = null
@@ -1307,6 +1560,8 @@
         maskUsed = false
         touched = false
         resetFaceValues(false)
+        resetShapeValues(false)
+        updateShapeUi()
         // 全部还原后本轮底片也失效（之后要丢弃只能重新框选一轮）
         roundBase = null
         roundId++
@@ -1390,10 +1645,17 @@
             faceHint.classList.toggle('hidden', show)
             faceHint.textContent = !supportFace ? '当前设备不支持人脸识别（缺少 WebAssembly SIMD）'
                 : (faceBusy ? '正在识别人脸…'
-                    : (facePanelOpen ? '没有识别到人脸：可点「重新识别」，或点「收起」回到手动液化'
-                        : '展开人脸优化后会自动识别人脸'))
+                    : (facePanelOpen ? '没有识别到人脸：可点「重新识别」或「框选识别区域」手动框选，或点「收起」回到手动液化'
+                        : '展开人脸后会自动识别人脸'))
         }
         if (faceResetBtn) faceResetBtn.classList.toggle('hidden', !show)
+        if (faceRegionBtn) {
+            faceRegionBtn.disabled = faceBusy || !supportFace
+            faceRegionBtn.title = !supportFace
+                ? '当前设备不支持人脸识别（缺少 WebAssembly SIMD）'
+                : '框选人脸识别区域：在画面上拖出范围，松手后只按这个范围重新识别人脸（会同时作为液化区域）'
+            faceRegionBtn.setAttribute('aria-label', '框选人脸识别区域')
+        }
         if (faceBtn) {
             // 按钮只有图标（名称见 title / aria-label）：识别中置灰并让图标轻微呼吸，
             // 文字状态放到提示行与状态栏，按钮宽度不会因为文案变化而跳动
@@ -1405,7 +1667,7 @@
                     ? '正在识别人脸…'
                     : (face
                         ? '重新识别人脸：按当前框选区域再识别一次（已有的人脸调整会先撤销，手绘笔迹不受影响）'
-                        : '识别人脸：按当前框选区域识别（展开「人脸优化」时会自动识别；模型只在第一次时加载）'))
+                        : '识别人脸：按当前框选区域识别（展开「人脸」时会自动识别；模型只在第一次时加载）'))
             faceBtn.setAttribute('aria-label', faceBusy ? '正在识别人脸' : (face ? '重新识别人脸' : '识别人脸'))
         }
         if (faceToggle) {
@@ -1413,9 +1675,9 @@
             faceToggle.classList.toggle('on', facePanelOpen)
             faceToggle.setAttribute('aria-expanded', facePanelOpen ? 'true' : 'false')
             faceToggle.title = !supportFace
-                ? '人脸优化：当前设备不支持人脸识别（缺少 WebAssembly SIMD）'
-                : (facePanelOpen ? '收起人脸优化，回到手动液化（滑块值与已识别人脸都保留）'
-                    : '人脸优化：展开后自动识别人脸；人脸模式下只能调滑块，收起后回到手动工具')
+                ? '人脸：当前设备不支持人脸识别（缺少 WebAssembly SIMD）'
+                : (facePanelOpen ? '收起人脸，回到手动液化（滑块值与已识别人脸都保留）'
+                    : '人脸：展开后自动识别人脸并放大到脸部；人脸模式下只能调滑块，收起后回到手动工具')
         }
         updateFaceLock()
     }
@@ -1427,14 +1689,34 @@
         return !!(facePanelOpen && supportFace)
     }
 
+    // 瘦腿 / 瘦手臂面板打开时同样锁住手动工具；与人脸互斥
+    function bodyShapeMode() {
+        return !!(bodyPanel && supportShape)
+    }
+
+    // 兼容旧命名：任一智能塑形面板（人脸 / 瘦腿 / 瘦手臂）展开时都算
+    function shapeMode() {
+        return bodyShapeMode()
+    }
+
+    function smartMode() {
+        return faceMode() || bodyShapeMode()
+    }
+
+    function activeSmartKind() {
+        if (faceMode()) return 'face'
+        if (bodyShapeMode()) return bodyPanel
+        return null
+    }
+
     function updateFaceLock() {
         if (!bar) return
-        const locked = faceMode()
+        const locked = smartMode()
         bar.querySelectorAll('.liquify-tool').forEach((b) => {
-            // 抓手只平移、不改像素，人脸模式下仍然可用
+            // 抓手只平移、不改像素，人脸 / 瘦腿 / 瘦手臂模式下仍然可用
             b.disabled = locked && b.dataset.tool !== 'hand'
         })
-        // 第 2 行笔刷参数在脸模式下没有意义：整行收起，把位置让给第 3 行的人脸滑块
+        // 第 2 行笔刷参数在滑块模式下没有意义：整行收起，把位置让给滑块行
         const paramsRow = el('liquify-params-row')
         if (paramsRow) paramsRow.classList.toggle('hidden', locked)
         for (const id of ['liquify-size', 'liquify-pressure', 'liquify-soft', 'liquify-density', 'liquify-rate', 'liquify-recon']) {
@@ -1443,7 +1725,7 @@
         }
     }
 
-    // ===== 人脸优化：二级面板 =====
+    // ===== 人脸：二级面板 =====
     // 展开即进入「人脸模式」：自动识别一次（已识别过则直接显示滑块），
     // 期间锁住手动液化操作；收起后回到手动工具。
     // 展开会改变操作条高度：提示条 / toast 要跟着避让（图片本身按整个视口居中，不移动）。
@@ -1451,30 +1733,57 @@
         if (!faceRow || !faceToggle) return
         const next = open == null ? !facePanelOpen : !!open
         if (next === facePanelOpen) return
+        if (next && bodyPanel) {
+            // 人脸与瘦腿 / 瘦手臂互斥：打开一个自动收起另一个
+            if (selecting && regionPickKind === bodyPanel) regionPickKind = null
+            bodyPanel = null
+            paintMode = null
+            paintStroke = null
+            loadPaintForPart(null)
+            updateShapeUi()
+        }
         facePanelOpen = next
-        faceRow.classList.toggle('hidden', !next)
+        if (faceRow) faceRow.classList.toggle('hidden', !next)
         if (faceCloseBtn) faceCloseBtn.blur()
         if (next && supportFace) {
             // 进入人脸模式：清掉笔刷圈，鼠标指针也不再是十字（画布不落笔）
             cursor = null
         }
+        if (!next && selecting && regionPickKind === 'face') regionPickKind = null
         syncCursor()
         updateFaceUi()
+        updateShapeUi()
         if (next) {
             if (!supportFace) {
                 setStatus('当前设备不支持人脸识别（缺少 WebAssembly SIMD）；点「收起」回到手动液化')
             } else if (face) {
                 setStatus('人脸模式：拖动下方滑块微调五官；点「收起」回到手动液化')
+                // 与磨皮一致：展开人脸时把人脸放大到画面约 2/3 并略向下偏
+                if (!selecting && region) {
+                    wholeView = false
+                    refitView()
+                    pendingScreen = { full: true }
+                    scheduleFrame()
+                }
             } else {
                 setStatus('正在识别人脸…')
                 // 进入人脸模式就自动识别，不用再点「识别人脸」
                 detectFace(true)
             }
         } else if (selecting) {
-            setStatus('拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
+            setStatus(regionPickKind
+                ? ('拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别')
+                : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
         } else {
             const d = TOOL_DEFS.find((t) => t.id === tool)
             if (d) setStatus(d.name + '：' + d.hint)
+            // 收起人脸后回到普通的区域视图（保持原区域，不改变已做的调整）
+            if (region) {
+                wholeView = false
+                refitView()
+                pendingScreen = { full: true }
+                scheduleFrame()
+            }
         }
         requestAnimationFrame(() => {
             if (!active) return
@@ -1636,17 +1945,20 @@
         const mySession = session
         // 框选阶段按整图识别（识别到脸会顺手把脸的范围填成框选）；
         // 已确认区域时只在框选区域内识别，多人照片不会改到框外的人。
-        const regAtCall = selecting ? null : faceRegionLimit()
+        // 如果当前区域只是另一个智能面板自动框出来的，切到人脸时仍按整图识别，
+        // 成功后把新范围并进液化区域，避免只在上一个部位的小框里找人脸。
+        const autoOther = !selecting && !!smartAutoRegion && smartAutoRegion !== 'face'
+        const regAtCall = (selecting || autoOther) ? null : faceRegionLimit()
         try {
             const f = await FL.detect(source, regAtCall ? { region: regAtCall } : null,
                 (msg) => setStatus(msg))
             if (!active || mySession !== session) return
             if (!f) {
                 if (regAtCall) {
-                    setStatus('框选区域内没有检测到人脸：请框住人脸后再识别')
+                    setStatus('框选区域内没有检测到人脸：可点「框选识别区域」换个范围再识别')
                     if (!quiet) info('人脸识别：框选区域内没有检测到人脸（不会退回整图识别）')
                 } else {
-                    setStatus('没有检测到人脸：请换一张脸部足够大的正脸照片')
+                    setStatus('没有检测到人脸：请换一张脸部足够大的正脸照片，或点「框选识别区域」手动框选')
                     if (!quiet) info('人脸识别：没有找到可用的人脸')
                 }
                 return
@@ -1663,7 +1975,7 @@
             const panelOpen = facePanelOpen
             if (panelOpen && selecting && selectFaceRegion(f)) {
                 // 框选阶段识别到人脸：直接按脸的范围开始液化，并展开（保持）人脸滑块
-                confirmSelection({ quiet: quiet })
+                confirmSelection({ quiet: quiet, skipRedetect: true, autoKind: 'face' })
                 setStatus('已识别到人脸：拖动滑块微调五官（双击归零）；点「收起」回到手动液化')
                 if (!quiet) info('人脸识别成功：已按人脸框选区域进入液化')
             } else {
@@ -1675,6 +1987,17 @@
                     if (region && !faceInRegion(f)) {
                         info('提示：识别到的人脸有一部分在框选区域外，超出部分不会被调整')
                     }
+                }
+                // 已有人脸区域时重新识别 / 打开面板：与磨皮一致放大到脸部约 2/3 并略向下偏
+                if (panelOpen && !selecting && region) {
+                    if (autoOther) {
+                        region = unionRegion(region, autoFaceBox(f))
+                        smartAutoRegion = 'face'
+                    }
+                    wholeView = false
+                    refitView()
+                    pendingScreen = { full: true }
+                    scheduleFrame()
                 }
             }
             ensureBarFits()
@@ -1691,11 +2014,933 @@
         }
     }
 
+
+    // ===== 瘦腿 / 瘦手臂：两个独立二级面板 =====
+    // 与人脸同一套交互：展开即自动识别并锁住手动工具，滑块增量写进场里，
+    // 每个滑块单独记录增量用于撤销 / 重做回放；识别范围可手动框选。
+    function buildShapeSliders() {
+        const BL = root.BodyLiquify
+        if (!BL) return
+        for (const d of BL.SLIDERS) {
+            const ui = bodyUi[d.id]
+            if (!ui || !ui.slidersEl || ui.slidersEl.dataset.built) continue
+            ui.slidersEl.dataset.built = '1'
+            const label = document.createElement('label')
+            label.className = 'liquify-shape-slider'
+            label.title = d.name + '：' + d.hint + '（范围 −100 ~ +100，双击归零）'
+            label.appendChild(document.createTextNode(d.name))
+            const input = document.createElement('input')
+            input.type = 'range'
+            input.min = '-100'
+            input.max = '100'
+            input.step = '1'
+            input.value = '0'
+            input.title = d.name + '：' + d.hint + '（范围 −100 ~ +100，双击归零）'
+            label.appendChild(input)
+            const val = document.createElement('output')
+            val.className = 'liquify-shape-val'
+            val.textContent = '0'
+            label.appendChild(val)
+            ui.slidersEl.appendChild(label)
+            shapeInputs[d.id] = input
+            shapeVals[d.id] = val
+            shapeValues[d.id] = 0
+            ui.input = input
+            ui.val = val
+            input.addEventListener('input', () => onShapeSlider(d.id, parseFloat(input.value) || 0))
+            input.addEventListener('change', commitShapeStroke)
+            input.addEventListener('pointerup', commitShapeStroke)
+            input.addEventListener('blur', commitShapeStroke)
+            input.addEventListener('dblclick', () => setShapeSlider(d.id, 0))
+            input.addEventListener('pointerdown', (e) => e.stopPropagation())
+        }
+    }
+
+    function setShapeVal(id, v) {
+        const node = shapeVals[id]
+        if (node) node.textContent = faceValText(v)
+    }
+
+    function syncShapeInputs() {
+        const BL = root.BodyLiquify
+        if (!BL) return
+        for (const d of BL.SLIDERS) {
+            const input = shapeInputs[d.id]
+            if (!input) continue
+            const v = shapeValues[d.id] || 0
+            input.value = String(v)
+            setShapeVal(d.id, v)
+            if (input.parentNode) input.parentNode.classList.toggle('changed', !!v)
+        }
+    }
+
+    function shapeHasPart(id) {
+        if (!shape) return false
+        if (id === 'leg') return !!(shape.legs && shape.legs.length)
+        if (id === 'arm') return !!(shape.arms && shape.arms.length)
+        return false
+    }
+
+    function shapePartNames() {
+        const names = []
+        if (shape && shape.legs && shape.legs.length) names.push('腿部')
+        if (shape && shape.arms && shape.arms.length) names.push('手臂')
+        return names
+    }
+
+    // 兼容两种识别结果：部位分割返回的 box，以及姿态兜底的关节坐标
+    function limbBoxOf(limb, part) {
+        if (!limb) return null
+        if (limb.box) return limb.box
+        if (limb.points && limb.points.length) {
+            let box = null
+            for (let i = 0; i < limb.points.length; i++) {
+                const p = limb.points[i]
+                const r = p.r || 0
+                box = unionImageRect(box, { x0: p.x - r, y0: p.y - r, x1: p.x + r, y1: p.y + r })
+            }
+            return box
+        }
+        let pts = []
+        if (part === 'leg') pts = [limb.hip, limb.knee, limb.ankle]
+        else if (part === 'arm') pts = [limb.shoulder, limb.elbow, limb.wrist]
+        let box = null
+        for (let i = 0; i < pts.length; i++) {
+            if (!pts[i]) continue
+            box = unionImageRect(box, { x0: pts[i].x, y0: pts[i].y, x1: pts[i].x, y1: pts[i].y })
+        }
+        return box
+    }
+
+    function bodyPartBox(part) {
+        if (!shape) return null
+        const list = part === 'leg' ? (shape.legs || []) : (shape.arms || [])
+        let box = null
+        for (let i = 0; i < list.length; i++) {
+            const b = limbBoxOf(list[i], part)
+            if (b) box = unionImageRect(box, b)
+        }
+        return box
+    }
+
+    function bodyPartInRegion(part) {
+        const b = bodyPartBox(part)
+        if (!b || !region) return true
+        return b.x0 >= region.x0 && b.x1 <= region.x1 && b.y0 >= region.y0 && b.y1 <= region.y1
+    }
+
+    function clearBodyPartData(part) {
+        if (!shape) return
+        if (part === 'leg') {
+            shape.legs = []
+            shape.legField = null
+            shape.legMaskCanvas = null
+        } else if (part === 'arm') {
+            shape.arms = []
+            shape.armField = null
+            shape.armMaskCanvas = null
+        }
+        resetBodyValues(part, false)
+        updateShapeUi()
+    }
+
+    // ===== 人工涂抹识别区域 =====
+    function clearActivePaint() {
+        paintCanvas = null
+        paintCtx = null
+        paintW = 0
+        paintH = 0
+        paintHasInk = false
+        paintBBox = null
+        paintDirty = false
+    }
+
+    function clearPaintState() {
+        paintMode = null
+        paintErase = false
+        paintStroke = null
+        clearActivePaint()
+        paintPart = null
+        paintStore.leg = null
+        paintStore.arm = null
+    }
+
+    function saveActivePaint() {
+        if (!paintPart) return
+        paintStore[paintPart] = paintCanvas ? {
+            canvas: paintCanvas, ctx: paintCtx, w: paintW, h: paintH,
+            hasInk: paintHasInk,
+            bbox: paintBBox ? { x0: paintBBox.x0, y0: paintBBox.y0, x1: paintBBox.x1, y1: paintBBox.y1 } : null,
+        } : null
+    }
+
+    function loadPaintForPart(part) {
+        const next = part || null
+        if (next === paintPart) return
+        saveActivePaint()
+        paintPart = next
+        const s = next ? paintStore[next] : null
+        if (s) {
+            paintCanvas = s.canvas
+            paintCtx = s.ctx
+            paintW = s.w
+            paintH = s.h
+            paintHasInk = s.hasInk
+            paintBBox = s.bbox ? { x0: s.bbox.x0, y0: s.bbox.y0, x1: s.bbox.x1, y1: s.bbox.y1 } : null
+            paintDirty = false
+        } else {
+            clearActivePaint()
+        }
+    }
+
+    function ensurePaintCanvas() {
+        const BL = root.BodyLiquify
+        const sz = BL && BL.procSize ? BL.procSize(W, H) : { w: W, h: H }
+        const pw = Math.max(1, sz.w), ph = Math.max(1, sz.h)
+        if (paintCanvas && paintW === pw && paintH === ph) return
+        paintCanvas = document.createElement('canvas')
+        paintCanvas.width = pw
+        paintCanvas.height = ph
+        paintCtx = paintCanvas.getContext('2d')
+        paintCtx.lineCap = 'round'
+        paintCtx.lineJoin = 'round'
+        paintCtx.strokeStyle = 'rgba(255, 220, 60, 1)'
+        paintCtx.fillStyle = 'rgba(255, 220, 60, 1)'
+        paintW = pw
+        paintH = ph
+    }
+
+    function exitPaintMode() {
+        if (!paintMode) return
+        cancelLiveEraseUpdate()
+        paintMode = null
+        paintErase = false
+        paintStroke = null
+        cursor = null
+        updateShapeUi()
+        syncCursor()
+        if (bodyPanel) {
+            const def = BODY_DEFS[bodyPanel]
+            const has = shapeHasPart(bodyPanel)
+            setStatus(has
+                ? ('已识别到' + def.noun + '：拖动下方滑块收窄' + def.noun + '（双击归零）；点「增加 / 减少涂抹」可继续调整识别区域')
+                : ('还没有' + def.noun + '识别区域：点「增加涂抹」在' + def.noun + '内部涂一笔，边缘会自动平滑'))
+        }
+        scheduleFrame()
+    }
+
+    function startPaintMode(part, erase) {
+        if (!active || !part) return
+        if (bodyPanel !== part) return
+        if (paintPart !== part) loadPaintForPart(part)
+        if (selecting) {
+            info('请先完成液化区域框选（Enter 或拖框），再涂抹识别区域')
+            return
+        }
+        const nextErase = !!erase
+        if (paintMode === part) {
+            if (paintErase === nextErase) {
+                exitPaintMode()
+                return
+            }
+            // 已在涂抹模式：在「增加」和「减少」之间切换，保留已有笔迹
+            cancelLiveEraseUpdate()
+            paintErase = nextErase
+            paintStroke = null
+        } else {
+            // 第一次进入保留当前画布；只有换面板 / 收起面板才清空笔迹
+            ensurePaintCanvas()
+            paintDirty = false
+            paintStroke = null
+            paintMode = part
+            paintErase = nextErase
+        }
+        if (shapeMarksHidden) shapeMarksHidden = false
+        cursor = null
+        const def = BODY_DEFS[part]
+        updateShapeUi()
+        syncCursor()
+        if (paintErase) {
+            setStatus(paintHasInk
+                ? '减少' + def.noun + '涂抹区域（笔刷 ' + Math.round(brushSize) + 'px，Ctrl+滚轮或 [ ] 调整）：在已涂抹的笔迹上擦掉多余部分，松手后按剩余涂抹范围更新；Esc 或再点按钮结束'
+                : '还没有涂抹笔迹：先点「增加涂抹区域」涂一笔，再回来擦掉多余部分；Esc 或再点按钮结束')
+        } else {
+            setStatus('增加' + def.noun + '涂抹区域（笔刷 ' + Math.round(brushSize) + 'px，Ctrl+滚轮或 [ ] 调整）：在' + def.noun + '内部涂，涂到哪里就处理哪里（自动整理成连续光滑的区域），可多笔；Esc 或再点按钮结束')
+        }
+        scheduleFrame()
+    }
+
+    function paintPointFromClient(clientX, clientY) {
+        const o = overlay.getBoundingClientRect()
+        const p = screenToImage(clientX - o.x, clientY - o.y)
+        return {
+            x: Math.max(0, Math.min(W, p.x)),
+            y: Math.max(0, Math.min(H, p.y)),
+        }
+    }
+
+    function paintDab(p, last) {
+        if (!paintCtx) return
+        const gx = p.x * paintW / W, gy = p.y * paintH / H
+        const lw = Math.max(1.5, brushSize * paintW / W)
+        paintCtx.save()
+        if (paintErase) paintCtx.globalCompositeOperation = 'destination-out'
+        paintCtx.lineWidth = lw
+        paintCtx.beginPath()
+        if (last) {
+            paintCtx.moveTo(last.x * paintW / W, last.y * paintH / H)
+            paintCtx.lineTo(gx, gy)
+            paintCtx.stroke()
+        } else {
+            paintCtx.arc(gx, gy, lw / 2, 0, Math.PI * 2)
+            paintCtx.fill()
+        }
+        paintCtx.restore()
+        if (paintErase) return
+        paintHasInk = true
+        const r = brushSize / 2
+        const b = { x0: p.x - r, y0: p.y - r, x1: p.x + r, y1: p.y + r }
+        if (last) {
+            b.x0 = Math.min(b.x0, last.x - r)
+            b.y0 = Math.min(b.y0, last.y - r)
+            b.x1 = Math.max(b.x1, last.x + r)
+            b.y1 = Math.max(b.y1, last.y + r)
+        }
+        paintBBox = paintBBox ? unionRegion(paintBBox, b) : b
+    }
+
+    // 擦除后重算笔迹范围和是否有剩余笔迹（笔迹画布只有部位网格尺寸，扫描很快）
+    function refreshPaintInk() {
+        if (!paintCanvas || !paintCtx || !paintW || !paintH) {
+            paintHasInk = false
+            paintBBox = null
+            return false
+        }
+        const d = paintCtx.getImageData(0, 0, paintW, paintH).data
+        let x0 = paintW, y0 = paintH, x1 = -1, y1 = -1
+        for (let y = 0; y < paintH; y++) {
+            const row = y * paintW
+            for (let x = 0; x < paintW; x++) {
+                if (d[(row + x) * 4 + 3] <= 32) continue
+                if (x < x0) x0 = x
+                if (x > x1) x1 = x
+                if (y < y0) y0 = y
+                if (y > y1) y1 = y
+            }
+        }
+        if (x1 < 0) {
+            paintHasInk = false
+            paintBBox = null
+            return false
+        }
+        paintHasInk = true
+        const rx = W / paintW, ry = H / paintH
+        paintBBox = {
+            x0: x0 * rx, y0: y0 * ry,
+            x1: (x1 + 1) * rx, y1: (y1 + 1) * ry,
+        }
+        return true
+    }
+
+    function cancelLiveEraseUpdate() {
+        if (paintLiveTimer) { clearTimeout(paintLiveTimer); paintLiveTimer = 0 }
+        paintLivePending = false
+    }
+
+    // 减少涂抹：拖动擦除过程中节流刷新识别范围，松手前就能看到标色 / 变形范围实时收缩
+    function queueLiveEraseUpdate() {
+        if (!paintMode || !paintErase) return
+        paintLivePending = true
+        if (paintLiveTimer) return
+        const wait = Math.max(0, 45 - (performance.now() - paintLiveLast))
+        paintLiveTimer = setTimeout(runLiveEraseUpdate, wait)
+    }
+
+    function runLiveEraseUpdate() {
+        paintLiveTimer = 0
+        if (!paintLivePending) return
+        if (!active || !paintMode || !paintErase) { paintLivePending = false; return }
+        const part = paintMode
+        if (bodyBusy[part]) {
+            // 正在识别：标记脏状态，等 detectBodyPart 结束后自动补跑最新笔迹
+            paintLivePending = false
+            paintDirty = true
+            return
+        }
+        paintLivePending = false
+        paintLiveLast = performance.now()
+        refreshPaintInk()
+        detectBodyPart(part, true)
+    }
+
+    function finishPaintStroke() {
+        if (!paintMode) return
+        cancelLiveEraseUpdate()
+        if (!paintErase && !paintHasInk) return
+        const part = paintMode
+        refreshPaintInk()
+        // 涂抹范围并入液化区域，否则区域外会被裁掉、看不到效果
+        if (paintBBox) {
+            const pad = Math.max(12, brushSize * 0.5)
+            const b = {
+                x0: Math.max(0, paintBBox.x0 - pad),
+                y0: Math.max(0, paintBBox.y0 - pad),
+                x1: Math.min(W, paintBBox.x1 + pad),
+                y1: Math.min(H, paintBBox.y1 + pad),
+            }
+            region = unionRegion(region, b)
+            smartAutoRegion = null
+        }
+        if (bodyBusy[part]) {
+            paintDirty = true
+            setStatus('正在平滑涂抹区域…新涂抹完成后会更新范围')
+            return
+        }
+        detectBodyPart(part, true)
+    }
+
+    function setShapeEdgeGap(v) {
+        const next = Math.max(0, Math.min(40, Math.round(v)))
+        if (next === shapeEdgeGap) return
+        shapeEdgeGap = next
+        for (const part of BODY_PARTS) {
+            const input = bodyUi[part].gapInput
+            if (input) input.value = String(shapeEdgeGap)
+        }
+        saveCfg()
+        const def = bodyPanel ? BODY_DEFS[bodyPanel] : null
+        setStatus((def ? def.name + '：' : '') + '边缘间隔 ' + shapeEdgeGap + ' px（之后的滑块调整生效）')
+        scheduleFrame()
+    }
+
+    function updateShapeUi() {
+        const BL = root.BodyLiquify
+        for (const part of BODY_PARTS) {
+            const ui = bodyUi[part]
+            const def = BODY_DEFS[part]
+            const has = shapeHasPart(part)
+            const busy = !!bodyBusy[part]
+            const open = bodyPanel === part
+            if (ui.input) {
+                const avail = has && supportShape
+                ui.input.disabled = !avail || busy
+                if (ui.input.parentNode) ui.input.parentNode.classList.toggle('disabled', !avail)
+            }
+            if (ui.hint) {
+                let text
+                if (!supportShape) text = '当前设备不支持人工涂抹识别（缺少 WebAssembly SIMD）'
+                else if (busy) text = '正在平滑' + def.noun + '涂抹区域…'
+                else if (!has) {
+                    if (open) {
+                        if (selecting) {
+                            text = '先拖框或按 Enter 确认液化区域，再在' + def.noun + '内部涂一笔'
+                        } else if (paintMode === part && paintErase) {
+                            text = '在已涂抹的笔迹上擦掉多余部分，松手后更新范围'
+                        } else if (paintMode === part) {
+                            text = '在' + def.noun + '内部涂一笔，涂到哪里就处理哪里，自动整理成连续光滑的区域'
+                        } else {
+                            text = '点「增加涂抹」在' + def.noun + '内部涂一笔，边缘会自动平滑'
+                        }
+                    } else {
+                        text = '展开' + def.name + '后，在' + def.noun + '内部涂抹即可（只处理涂到的区域）'
+                    }
+                } else text = '已识别到' + def.noun + '（人工涂抹）'
+                ui.hint.textContent = text
+                ui.hint.classList.toggle('hidden', has && !busy && open)
+            }
+            if (ui.resetBtn) ui.resetBtn.classList.toggle('hidden', !has)
+            if (ui.detectBtn) {
+                // 自动识别按钮已取消：保留引用时统一禁用，避免误触发
+                ui.detectBtn.disabled = true
+                ui.detectBtn.classList.add('hidden')
+            }
+            if (ui.regionBtn) {
+                ui.regionBtn.disabled = true
+                ui.regionBtn.classList.add('hidden')
+            }
+            if (ui.paintBtn) {
+                ui.paintBtn.disabled = busy || !supportShape
+                const inPaint = paintMode === part
+                const on = inPaint && !paintErase
+                ui.paintBtn.classList.toggle('on', on)
+                ui.paintBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
+                ui.paintBtn.title = !supportShape
+                    ? '当前设备不支持人工涂抹识别（缺少 WebAssembly SIMD）'
+                    : (busy
+                        ? '正在平滑' + def.noun + '涂抹区域…'
+                        : (inPaint
+                            ? (paintErase
+                                ? '切换为增加涂抹：在' + def.noun + '内部涂一笔，涂到哪里就处理哪里，保留已有笔迹'
+                                : '结束增加涂抹（Esc）；松手后按涂抹到的范围更新')
+                            : '增加' + def.noun + '涂抹区域：在' + def.noun + '内部涂，涂到哪里就处理哪里，自动整理成连续光滑的区域，可多笔（笔刷大小用 Ctrl+滚轮或 [ ] 调整）'))
+                ui.paintBtn.setAttribute('aria-label', on ? '结束增加涂抹' : '增加涂抹区域')
+            }
+            if (ui.paintEraseBtn) {
+                ui.paintEraseBtn.disabled = busy || !supportShape
+                const on = paintMode === part && paintErase
+                ui.paintEraseBtn.classList.toggle('on', on)
+                ui.paintEraseBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
+                ui.paintEraseBtn.title = !supportShape
+                    ? '当前设备不支持人工涂抹识别（缺少 WebAssembly SIMD）'
+                    : (busy
+                        ? '正在平滑' + def.noun + '涂抹区域…'
+                        : (on
+                            ? '结束减少涂抹（Esc）；擦除后按剩余涂抹范围更新'
+                            : (paintMode === part
+                                ? '切换为减少涂抹：擦掉已涂的多余笔迹，松手后按剩余范围更新'
+                                : '减少' + def.noun + '涂抹区域：在已涂抹的笔迹上擦掉多余部分，松手后按剩余涂抹范围更新（笔刷大小用 Ctrl+滚轮或 [ ] 调整）')))
+                ui.paintEraseBtn.setAttribute('aria-label', on ? '结束减少涂抹' : '减少涂抹区域')
+            }
+            if (ui.hideBtn) {
+                ui.hideBtn.classList.toggle('on', shapeMarksHidden)
+                ui.hideBtn.setAttribute('aria-pressed', shapeMarksHidden ? 'true' : 'false')
+                ui.hideBtn.title = shapeMarksHidden
+                    ? '显示涂抹区域（开关）：恢复显示彩色识别范围和涂抹笔迹'
+                    : '隐藏 / 显示涂抹区域（开关）：点击隐藏彩色识别范围和涂抹笔迹，只看原图效果；隐藏后保持，再点一次恢复显示'
+                ui.hideBtn.setAttribute('aria-label', shapeMarksHidden ? '显示涂抹区域' : '隐藏涂抹区域')
+                setBtnIcon(ui.hideBtn, shapeMarksHidden ? '#ico-eye-off' : '#ico-view')
+            }
+            if (ui.toggle) {
+                ui.toggle.classList.toggle('has-shape', has)
+                ui.toggle.classList.toggle('on', open)
+                ui.toggle.setAttribute('aria-expanded', open ? 'true' : 'false')
+                ui.toggle.title = !supportShape
+                    ? def.name + '：当前设备不支持人工涂抹识别（缺少 WebAssembly SIMD）'
+                    : (open ? '收起' + def.name + '，回到手动液化（滑块值与已涂抹识别的' + def.noun + '都保留）'
+                        : def.name + '：展开后在' + def.noun + '内部涂抹，只处理涂到的区域（自动整理成连续光滑的区域），再用滑块收窄' + def.noun)
+            }
+            if (ui.row) ui.row.classList.toggle('hidden', !open)
+        }
+        updateFaceLock()
+    }
+
+    function toggleBodyPanel(part, open) {
+        const ui = bodyUi[part]
+        if (!ui || !ui.toggle) return
+        const isOpen = bodyPanel === part
+        const next = open == null ? !isOpen : !!open
+        if (next === isOpen) return
+        shapeMarksHidden = false
+        if (next) {
+            if (facePanelOpen) {
+                // 人脸与瘦腿 / 瘦手臂互斥：打开一个自动收起另一个
+                if (selecting && regionPickKind === 'face') regionPickKind = null
+                facePanelOpen = false
+                if (faceRow) faceRow.classList.add('hidden')
+            }
+            if (bodyPanel && bodyPanel !== part && selecting && regionPickKind === bodyPanel) regionPickKind = null
+        } else if (selecting && regionPickKind === part) {
+            regionPickKind = null
+        }
+        bodyPanel = next ? part : null
+        if (ui.closeBtn) ui.closeBtn.blur()
+        if (next && supportShape) cursor = null
+        syncCursor()
+        updateFaceUi()
+        updateShapeUi()
+        updateFaceUi()
+        updateShapeUi()
+        // 换面板 / 收起面板时结束涂抹状态；各部位已画的笔迹分别保留，回来后可继续增加 / 减少
+        if (paintMode) { paintMode = null; paintStroke = null; cursor = null }
+        loadPaintForPart(next ? part : null)
+        updateShapeUi()
+        if (next) {
+            // 瘦腿 / 瘦手臂只靠人工涂抹识别：展开面板时如果还在初始选区阶段，先确认当前选区
+            // （没有拖框就按整张图），让用户可以直接在画面上涂抹。
+            if (supportShape && selecting) {
+                confirmSelection({ quiet: true, skipRedetect: true })
+                updateShapeUi()
+            }
+            if (!supportShape) {
+                setStatus('当前设备不支持人工涂抹识别（缺少 WebAssembly SIMD）；点「收起」回到手动液化')
+            } else {
+                if (shapeHasPart(part) && !selecting && region) {
+                    wholeView = false
+                    refitView()
+                    pendingScreen = { full: true }
+                    scheduleFrame()
+                }
+                // 进入面板默认选中「增加涂抹」，鼠标移到画面上即可直接涂
+                startPaintMode(part, false)
+            }
+        } else if (selecting) {
+            setStatus(regionPickKind
+                ? ('拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别')
+                : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
+        } else {
+            const d = TOOL_DEFS.find((t) => t.id === tool)
+            if (d) setStatus(d.name + '：' + d.hint)
+            if (region) {
+                wholeView = false
+                refitView()
+                pendingScreen = { full: true }
+                scheduleFrame()
+            }
+        }
+        requestAnimationFrame(() => {
+            if (!active) return
+            ensureBarFits()
+            relayoutForBar()
+            updateBarMetrics()
+            drawOverlay()
+        })
+    }
+
+    function beginShapeStroke() {
+        if (!field) return false
+        if (!shapeStroke) {
+            field.beginStroke()
+            shapeStroke = true
+            shapeStrokeDelta = {}
+        }
+        return true
+    }
+
+    function commitShapeStroke() {
+        if (!shapeStroke) return
+        shapeStroke = false
+        const delta = shapeStrokeDelta
+        shapeStrokeDelta = null
+        if (!active || !field) return
+        if (!field.endStroke()) return
+        tagRoundStep()
+        if (delta) {
+            const snap = field.undoStack[field.undoStack.length - 1]
+            if (snap) snap.__shape = delta
+        }
+        pendingScreen = null
+        pendingImage = null
+        pendingFieldRect = F.rectUnion(pendingFieldRect, { i0: 0, j0: 0, i1: field.gw - 1, j1: field.gh - 1 })
+        if (useGL && gl) gl.uploadField(field, null)
+        pendingFieldRect = null
+        renderFull(true)
+        updateButtons()
+        notifyUnsaved()
+        lastTick = 0
+    }
+
+    // 识别蒙版外允许的过渡缓冲：蒙版内权重 1；蒙版外在「间隔」内平滑降到 0，
+    // 间隔边界外严格为 0。这样紧贴蒙版边缘的肢体轮廓也会被位移带走（缩小后不在原地留边），
+    // 而缓冲外的背景 / 其他肢体完全冻结不动。
+    function shapeMoveWeight(fref) {
+        const mw = fref.w, mh = fref.h
+        const gap = shapeEdgeGap
+        if (fref._moveW && fref._moveW_w === mw && fref._moveW_h === mh && fref._moveW_gap === gap) return fref._moveW
+        const rx = (fref.W || W) / mw, ry = (fref.H || H) / mh
+        const src = fref.mask
+        const n = mw * mh
+        const out = new Float32Array(n)
+        if (gap <= 0) {
+            for (let i = 0; i < n; i++) out[i] = src[i] ? 1 : 0
+        } else {
+            // 从蒙版向外做两遍倒角距离，得到每个格点到识别区域的近似像素距离
+            const INF = 1e9
+            const dist = new Float32Array(n)
+            for (let i = 0; i < n; i++) dist[i] = src[i] ? 0 : INF
+            const dD = Math.sqrt(rx * rx + ry * ry)
+            for (let y = 0; y < mh; y++) {
+                const row = y * mw
+                for (let x = 0; x < mw; x++) {
+                    const i = row + x
+                    let d = dist[i]
+                    if (d === 0) continue
+                    if (x > 0 && dist[i - 1] + rx < d) d = dist[i - 1] + rx
+                    if (y > 0) {
+                        if (dist[i - mw] + ry < d) d = dist[i - mw] + ry
+                        if (x > 0 && dist[i - mw - 1] + dD < d) d = dist[i - mw - 1] + dD
+                        if (x < mw - 1 && dist[i - mw + 1] + dD < d) d = dist[i - mw + 1] + dD
+                    }
+                    dist[i] = d
+                }
+            }
+            for (let y = mh - 1; y >= 0; y--) {
+                const row = y * mw
+                for (let x = mw - 1; x >= 0; x--) {
+                    const i = row + x
+                    let d = dist[i]
+                    if (d === 0) continue
+                    if (x < mw - 1 && dist[i + 1] + rx < d) d = dist[i + 1] + rx
+                    if (y < mh - 1) {
+                        if (dist[i + mw] + ry < d) d = dist[i + mw] + ry
+                        if (x < mw - 1 && dist[i + mw + 1] + dD < d) d = dist[i + mw + 1] + dD
+                        if (x > 0 && dist[i + mw - 1] + dD < d) d = dist[i + mw - 1] + dD
+                    }
+                    dist[i] = d
+                }
+            }
+            for (let i = 0; i < n; i++) {
+                const d = dist[i]
+                if (d <= 0) { out[i] = 1; continue }
+                if (d >= gap) continue
+                const t = 1 - d / gap
+                out[i] = t * t * (3 - 2 * t)
+            }
+        }
+        fref._moveW = out
+        fref._moveW_w = mw
+        fref._moveW_h = mh
+        fref._moveW_gap = gap
+        return out
+    }
+
+    // 把变形限制在识别蒙版及外扩间隔内：蒙版内满权重，间隔内平滑衰减到 0，
+    // 间隔外位移严格为 0；非腿部（背景、手、另一条腿等）超出缓冲的部分完全不会被带着动。
+    function freezeOutsideShapeMask(warp, fref) {
+        const mask = fref && fref.mask
+        if (!mask || !warp || !warp.apply || !(fref.w > 0) || !(fref.h > 0)) return warp
+        const mw = fref.w, mh = fref.h
+        const W0 = fref.W || W, H0 = fref.H || H
+        const weight = shapeMoveWeight(fref)
+        const base = warp.apply
+        return {
+            rect: warp.rect,
+            apply: function (px, py, out) {
+                let mx = Math.floor(px * mw / W0)
+                let my = Math.floor(py * mh / H0)
+                if (mx < 0) mx = 0
+                else if (mx >= mw) mx = mw - 1
+                if (my < 0) my = 0
+                else if (my >= mh) my = mh - 1
+                const w = weight[my * mw + mx]
+                if (w <= 0) { out[0] = 0; out[1] = 0; return }
+                base(px, py, out)
+                if (w < 1) { out[0] *= w; out[1] *= w }
+            },
+        }
+    }
+
+    function applyShapeWarp(id, amount) {
+        const BL = root.BodyLiquify
+        if (!BL || !shape || !field || !amount) return
+        const warp = BL.makeWarp(shape, id, amount)
+        if (!warp || !warp.rect) return
+        const fref = id === 'leg' ? shape.legField : shape.armField
+        const safeWarp = freezeOutsideShapeMask(warp, fref)
+        const lim = faceRegionLimit()
+        const rect = field.applyWarp(safeWarp.rect, safeWarp.apply,
+            lim ? { region: lim, feather: faceFeather(lim) } : null)
+        if (!rect) return
+        if (shapeStrokeDelta) shapeStrokeDelta[id] = (shapeStrokeDelta[id] || 0) + amount * 100
+        touched = true
+        pendingFieldRect = F.rectUnion(pendingFieldRect, rect)
+        let ix0 = warp.rect.x0, iy0 = warp.rect.y0, ix1 = warp.rect.x1, iy1 = warp.rect.y1
+        if (lim) {
+            ix0 = Math.max(ix0, lim.x0); iy0 = Math.max(iy0, lim.y0)
+            ix1 = Math.min(ix1, lim.x1); iy1 = Math.min(iy1, lim.y1)
+        }
+        if (ix1 > ix0 && iy1 > iy0) {
+            pendingImage = unionImageRect(pendingImage, { x0: ix0, y0: iy0, x1: ix1, y1: iy1 })
+        }
+        scheduleFrame()
+    }
+
+    function onShapeSlider(id, next) {
+        if (!active || !field || !shape || !shapeHasPart(id)) return
+        const prev = shapeValues[id] || 0
+        if (next === prev) return
+        if (!beginShapeStroke()) return
+        applyShapeWarp(id, (next - prev) / 100)
+        shapeValues[id] = next
+        setShapeVal(id, next)
+        if (shapeInputs[id] && shapeInputs[id].parentNode) {
+            shapeInputs[id].parentNode.classList.toggle('changed', !!next)
+        }
+        updateButtons()
+    }
+
+    function setShapeSlider(id, next) {
+        if (!shape || !shapeHasPart(id)) return
+        onShapeSlider(id, next)
+        commitShapeStroke()
+    }
+
+    // 把指定部位（或全部）的滑块归零。apply=true 时把当前值反向叠加回场，等于撤销对应调整。
+    function resetBodyValues(part, apply) {
+        const BL = root.BodyLiquify
+        if (!BL) return
+        const ids = part ? [part] : BL.SLIDERS.map((d) => d.id)
+        if (apply && shape && field) {
+            let any = false
+            for (const id of ids) if (shapeValues[id]) { any = true; break }
+            if (any) {
+                beginShapeStroke()
+                for (const id of ids) {
+                    const v = shapeValues[id] || 0
+                    if (!v) continue
+                    applyShapeWarp(id, -v / 100)
+                    shapeValues[id] = 0
+                }
+                commitShapeStroke()
+            }
+        } else {
+            for (const id of ids) shapeValues[id] = 0
+        }
+        syncShapeInputs()
+    }
+
+    function resetShapeValues(apply) {
+        resetBodyValues(null, apply)
+    }
+
+    // 识别范围包围盒（含少量留白，贴住画面边缘时夹回图像内）；自动确认框选与后续合并区域共用
+    function autoFaceBox(f) {
+        const b = f && f.box
+        if (!b) return null
+        const pad = Math.max(b.x1 - b.x0, b.y1 - b.y0) * 0.35 + 16
+        return {
+            x0: Math.max(0, b.x0 - pad), y0: Math.max(0, b.y0 - pad),
+            x1: Math.min(W, b.x1 + pad), y1: Math.min(H, b.y1 + pad),
+        }
+    }
+
+    function unionRegion(a, b) {
+        if (!a) return b ? { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 } : null
+        if (!b) return { x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }
+        return {
+            x0: Math.max(0, Math.min(a.x0, b.x0)),
+            y0: Math.max(0, Math.min(a.y0, b.y0)),
+            x1: Math.min(W, Math.max(a.x1, b.x1)),
+            y1: Math.min(H, Math.max(a.y1, b.y1)),
+        }
+    }
+
+    function autoBodyBox(part, list) {
+        if (!list || !list.length) return null
+        let box = null
+        for (let i = 0; i < list.length; i++) {
+            const b = limbBoxOf(list[i], part)
+            if (b) box = unionImageRect(box, b)
+        }
+        if (!box) return null
+        const bw = box.x1 - box.x0, bh = box.y1 - box.y0
+        if (!(bw > 0) || !(bh > 0)) return null
+        const pad = Math.max(24, Math.max(bw, bh) * 0.12)
+        return {
+            x0: Math.max(0, box.x0 - pad), y0: Math.max(0, box.y0 - pad),
+            x1: Math.min(W, box.x1 + pad), y1: Math.min(H, box.y1 + pad),
+        }
+    }
+
+    // 识别到腿部 / 手臂后，框选阶段按它们的包围盒给出默认选框（含少量留白）
+    function selectBodyPartRegion(part, list) {
+        if (!selecting) return false
+        const box = autoBodyBox(part, list)
+        if (!box) return false
+        selRect = box
+        scheduleFrame()
+        setStatus('已按识别到的' + BODY_DEFS[part].noun + '范围框选，松手 / 按 Enter 开始（也可以直接拖出别的区域）')
+        return true
+    }
+
+    // 人工涂抹识别：只采用当前涂抹到的区域并平滑边缘（不自动扩张、不调用分割模型）
+    // auto=true 表示由涂抹松手触发：不弹提示 toast，只更新状态栏
+    async function detectBodyPart(part, auto) {
+        const BL = root.BodyLiquify
+        const def = BODY_DEFS[part]
+        if (!def || !active || bodyBusy[part] || !BL || !source) return
+        const quiet = auto === true
+        // 没有涂抹笔迹（首次打开或已全部擦掉）：不自动识别，清掉该部位旧结果并提示先涂抹
+        if (!paintCanvas || !paintHasInk || bodyPanel !== part) {
+            if (shapeHasPart(part)) {
+                resetBodyValues(part, true)
+                if (part === 'leg') {
+                    shape.legs = []
+                    shape.legField = null
+                    shape.legMaskCanvas = null
+                } else {
+                    shape.arms = []
+                    shape.armField = null
+                    shape.armMaskCanvas = null
+                }
+                shapeValues[part] = 0
+                syncShapeInputs()
+                touched = touched || !!field
+                scheduleFrame()
+            }
+            updateShapeUi()
+            setStatus('还没有' + def.noun + '识别区域：点「增加涂抹」在' + def.noun + '内部涂一笔，边缘会自动平滑')
+            return
+        }
+        bodyBusy[part] = true
+        paintDirty = false
+        updateShapeUi()
+        const mySession = session
+        const callOpts = { paint: paintCanvas }
+        try {
+            const res = part === 'leg'
+                ? await BL.detectLegs(source, callOpts, (msg) => setStatus(msg))
+                : await BL.detectArms(source, callOpts, (msg) => setStatus(msg))
+            if (!active || mySession !== session) return
+            const list = part === 'leg'
+                ? ((res && res.legs) || [])
+                : ((res && res.arms) || [])
+            if (!list.length) {
+                // 涂抹范围太小没生成有效区域：清掉旧结果，避免还显示上一轮范围
+                if (shapeHasPart(part)) {
+                    resetBodyValues(part, true)
+                    if (part === 'leg') {
+                        shape.legs = []
+                        shape.legField = null
+                        shape.legMaskCanvas = null
+                    } else {
+                        shape.arms = []
+                        shape.armField = null
+                        shape.armMaskCanvas = null
+                    }
+                    shapeValues[part] = 0
+                    syncShapeInputs()
+                }
+                updateShapeUi()
+                setStatus('涂抹范围太小：请在' + def.noun + '内部涂长一点再试')
+                if (!quiet) info(def.name + '：涂抹范围太小，请涂长一点再试')
+                scheduleFrame()
+                return
+            }
+            // 重新涂识别时先把该部位上一轮调整撤回，避免滑块归零但画面还留着旧变形
+            if (shapeHasPart(part)) {
+                resetBodyValues(part, true)
+                const snap = field && field.undoStack[field.undoStack.length - 1]
+                if (snap) delete snap.__shape
+            }
+            if (!shape) shape = { legs: [], arms: [], legField: null, armField: null, legMaskCanvas: null, armMaskCanvas: null }
+            if (part === 'leg') {
+                shape.legs = list
+                shape.legField = (res && res.field) || null
+                shape.legMaskCanvas = (res && res.maskCanvas) || null
+            } else {
+                shape.arms = list
+                shape.armField = (res && res.field) || null
+                shape.armMaskCanvas = (res && res.maskCanvas) || null
+            }
+            shapeValues[part] = 0
+            syncShapeInputs()
+            if (bodyPanel === part) {
+                setStatus('已采用' + def.noun + '涂抹区域：拖动下方滑块收窄' + def.noun + '（双击归零）；可继续增加 / 减少涂抹调整范围')
+            }
+            if (!quiet) info(def.name + '识别成功（正值收窄，负值放宽，双击滑块归零）')
+            ensureBarFits()
+            updateBarMetrics()
+            relayoutForBar()
+            drawOverlay()
+        } catch (e) {
+            const msg = (e && e.message) || '未知错误'
+            setStatus(def.name + '识别失败：' + msg)
+            if (!quiet) info(def.name + '识别失败：' + msg)
+        } finally {
+            bodyBusy[part] = false
+            updateShapeUi()
+            if (paintDirty && active && bodyPanel === part) {
+                paintDirty = false
+                setTimeout(() => { if (active && bodyPanel === part) detectBodyPart(part, true) }, 0)
+            }
+        }
+    }
+
     // ===== 工具 / 参数 =====
     function setTool(id) {
         if (!TOOL_IDS.includes(id)) return
-        // 人脸模式下只能切到抓手（平移看画面），其余工具仍然锁住
-        if (faceMode() && id !== 'hand') return
+        // 人脸 / 塑形模式下只能切到抓手（平移看画面），其余工具仍然锁住
+        if (smartMode() && id !== 'hand') return
         // 抓手是临时模式：再点一次抓手 / 再按 H 就回到进入抓手前的笔刷工具
         const togglingOff = id === 'hand' && tool === 'hand'
         let next = id
@@ -1734,11 +2979,10 @@
         updateFitBtn()
     }
 
+    // 当前工具 / 操作提示不直接占一行显示，统一挂到「液化」标题的 title 悬停提示里
     function setStatus(msg) {
-        if (statusEl) {
-            statusEl.textContent = msg
-            statusEl.title = msg
-        }
+        statusText = msg || ''
+        if (hintEl) hintEl.title = hintTitle + (statusText ? ' · ' + statusText : '')
     }
 
     // 操作条比窗口宽时让主进程加宽窗口（与其它子模式一致）
@@ -1763,6 +3007,10 @@
         if (softEl) softEl.value = Math.round(soft)
         if (densityEl) densityEl.value = Math.round(density)
         if (rateEl) rateEl.value = Math.round(rate)
+        for (const part of BODY_PARTS) {
+            const gapEl = bodyUi[part] && bodyUi[part].gapInput
+            if (gapEl) gapEl.value = String(shapeEdgeGap)
+        }
         const gridBtn = el('liquify-grid')
         if (gridBtn) {
             gridBtn.classList.toggle('on', showGrid)
@@ -1855,11 +3103,38 @@
             : (wholeRegion ? '当前液化区域就是整张图' : '缩小到整张图，检查整体效果（0）')
     }
 
-    function beginSelect() {
+    function pickKindName(kind) {
+        if (kind === 'face') return '人脸'
+        if (kind === 'leg') return '瘦腿'
+        if (kind === 'arm') return '瘦手臂'
+        return ''
+    }
+
+    // 智能面板里的「框选识别区域」：进入框选状态并标明这是给哪个部位用的识别范围
+    function startSmartRegionPick(kind) {
+        if (!active || !kind) return
+        if (kind === 'face' && !faceMode()) return
+        if (kind !== 'face' && bodyPanel !== kind) return
+        if (paintMode) { paintMode = null; paintStroke = null; cursor = null }
+        clearPaintState()
+        updateShapeUi()
+        if (selecting) {
+            // 已经在框选就只更新提示，不丢掉正在拖的框
+            regionPickKind = kind
+            setStatus('拖出' + pickKindName(kind) + '识别区域，松手按框内重新识别（按 Enter 用整张图）')
+            pendingScreen = { full: true }
+            scheduleFrame()
+            return
+        }
+        beginSelect({ smartPick: kind })
+    }
+
+    function beginSelect(opts) {
         if (!active) return
         if (stroke) endStroke()
         prevRegion = region
         selecting = true
+        regionPickKind = (opts && opts.smartPick) || activeSmartKind()
         wholeView = false
         selRect = null
         selStart = null
@@ -1870,12 +3145,17 @@
         scheduleFrame()
         updateRegionBtn()
         updateButtons()
-        setStatus('拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
+        setStatus(regionPickKind
+            ? ('拖出' + pickKindName(regionPickKind) + '识别区域，松手按框内重新识别（按 Enter 用整张图）')
+            : '拖出要液化的区域，松手即开始（按 Enter 处理整张图）')
     }
 
     function confirmSelection(opts) {
         if (!active || !selecting) return
         const quiet = !!(opts && opts.quiet)
+        const skipRedetect = !!(opts && opts.skipRedetect)
+        const autoKind = (opts && opts.autoKind) || null
+        const pickKind = regionPickKind     // 是否是面板里点「框选识别区域」进入的
         const oldRegion = region            // 框选期间 region 仍是上一次的区域
         let r = selRect
         if (!r || (r.x1 - r.x0) < 8 || (r.y1 - r.y0) < 8) {
@@ -1891,11 +3171,15 @@
         if (region.x1 - region.x0 < 8 || region.y1 - region.y0 < 8) {
             region = { x0: 0, y0: 0, x1: W, y1: H }
         }
-        // 拍下本轮开始时的底片（供「丢弃本轮」整体恢复）；放到人脸处理之后，
+        const regionChanged = !sameRegion(oldRegion, region)
+        // 只有识别流程自动给出的框选才标记为智能自动区域；手动拖框 / 换区域后清空
+        smartAutoRegion = autoKind
+        // 拍下本轮开始时的底片（供「丢弃本轮」整体恢复）；放到识别处理之后，
         // 底片里的滑块值才是本轮真正开始时的值
         selecting = false
         selRect = null
         selStart = null
+        regionPickKind = null
         cursor = null
         syncCursor()
         wholeView = false
@@ -1908,16 +3192,26 @@
         const rw = Math.round(region.x1 - region.x0), rh = Math.round(region.y1 - region.y0)
         setStatus(d ? d.name + '：' + d.hint : '')
         if (!quiet) info('液化区域 ' + rw + '×' + rh + ' 像素，已放大到适合窗口；点「应用并重新框选」可以换一块（已做的液化保留），点「全图」可以缩小看整体效果')
-        // 换了区域：旧区域识别到的人脸可能已经不再对应，清空人脸数据与滑块值。
+        // 换了区域：旧区域识别到的人脸 / 腿 / 手臂可能已经不再对应，先清掉落在新区外的识别结果。
         // 已经写进场里的变形保留（和手绘笔迹一样），下次在新区里重新识别即可。
-        // 脸还完整落在新区里就保留（第一次确认、以及刚按脸框选的场景），避免重复识别。
-        if (face && !sameRegion(oldRegion, region) && !faceInRegion(face)) {
+        let faceCleared = false
+        if (face && regionChanged && !faceInRegion(face)) {
             face = null
             resetFaceValues(false)
             updateFaceUi()
             info('已换区域，请重新识别人脸')
-            // 人脸模式下换了区域：自动在新区里重新识别一次，省得再点按钮
-            if (facePanelOpen && supportFace) detectFace(true)
+            faceCleared = true
+        }
+        if (bodyPanel && regionChanged && shapeHasPart(bodyPanel) && !bodyPartInRegion(bodyPanel)) {
+            const def = BODY_DEFS[bodyPanel]
+            clearBodyPartData(bodyPanel)
+            info('已换区域，可在新区内点「增加涂抹」重新设置' + def.noun + '范围')
+        }
+        // 瘦腿 / 瘦手臂不再自动识别：换区域后不触发模型重检，等用户继续涂抹再按涂抹范围识别
+        if (!skipRedetect) {
+            if (facePanelOpen && supportFace && (!face || faceCleared || (regionChanged && pickKind === 'face'))) {
+                detectFace(true)
+            }
         }
         captureRoundBase()
     }
@@ -1934,6 +3228,7 @@
         if (!prevRegion) { requestExit(); return }
         region = prevRegion
         selecting = false
+        regionPickKind = null
         selRect = null
         selStart = null
         syncCursor()
@@ -1955,13 +3250,10 @@
 
     // 人脸识别成功后，如果还在框选阶段，直接用脸的范围做默认框选
     function selectFaceRegion(f) {
-        if (!selecting || !f || !f.box) return false
-        const b = f.box
-        const pad = Math.max(b.x1 - b.x0, b.y1 - b.y0) * 0.35 + 16
-        selRect = {
-            x0: Math.max(0, b.x0 - pad), y0: Math.max(0, b.y0 - pad),
-            x1: Math.min(W, b.x1 + pad), y1: Math.min(H, b.y1 + pad),
-        }
+        if (!selecting) return false
+        const box = autoFaceBox(f)
+        if (!box) return false
+        selRect = box
         scheduleFrame()
         setStatus('已按人脸框选区域，松手 / 按 Enter 开始（也可以直接拖出别的区域）')
         return true
@@ -2009,6 +3301,16 @@
         faceStroke = false
         facePanelOpen = false
         if (faceRow) faceRow.classList.add('hidden')
+        shape = null
+        shapeStroke = false
+        shapeStrokeDelta = null
+        bodyBusy.leg = false
+        bodyBusy.arm = false
+        bodyPanel = null
+        regionPickKind = null
+        smartAutoRegion = null
+        shapeMarksHidden = false
+        clearPaintState()
         session++
         // 每次进入都先框选区域：区域只对本次有效
         region = null
@@ -2024,6 +3326,8 @@
         loadCfg()
         resetFaceValues(false)
         updateFaceUi()
+        resetShapeValues(false)
+        updateShapeUi()
         syncParams()
         setTool(tool)
         ensureRenderer()
@@ -2104,6 +3408,16 @@
         faceStroke = false
         facePanelOpen = false
         if (faceRow) faceRow.classList.add('hidden')
+        shape = null
+        shapeStroke = false
+        shapeStrokeDelta = null
+        bodyBusy.leg = false
+        bodyBusy.arm = false
+        bodyPanel = null
+        regionPickKind = null
+        smartAutoRegion = null
+        shapeMarksHidden = false
+        clearPaintState()
         selecting = false
         selRect = null
         selStart = null
@@ -2113,6 +3427,8 @@
         viewC.scale = 0
         resetFaceValues(false)
         updateFaceUi()
+        resetShapeValues(false)
+        updateShapeUi()
         try { document.documentElement.style.removeProperty('--liq-bar-h') } catch (e) { /* 忽略 */ }
         notifyUnsaved()
         if (!silent) {
@@ -2185,6 +3501,16 @@
             tool: tool, brushSize: brushSize,
             wholeView: wholeView,
             face: !!face, facePanel: facePanelOpen, faceMode: faceMode(),
+            shape: !!shape, shapePanel: !!bodyPanel, bodyPanel: bodyPanel, shapeMode: shapeMode(),
+            shapeParts: shape ? { face: false, leg: !!(shape.legs && shape.legs.length), arm: !!(shape.arms && shape.arms.length) } : null,
+            shapeValues: Object.assign({}, shapeValues),
+            shapeMask: !!(shape && bodyPanel && (bodyPanel === 'leg' ? shape.legMaskCanvas : shape.armMaskCanvas)),
+            shapeField: !!(shape && bodyPanel && (bodyPanel === 'leg' ? shape.legField : shape.armField)),
+            paintMode: paintMode,
+            paintErase: paintErase,
+            paintHasInk: paintHasInk,
+            shapeEdgeGap: shapeEdgeGap,
+            regionPickKind: regionPickKind,
             touched: !!touched,
             cursor: cursor ? { x: cursor.x, y: cursor.y } : null,
             faceBox: face ? { x0: face.box.x0, y0: face.box.y0, x1: face.box.x1, y1: face.box.y1 } : null,
@@ -2231,6 +3557,7 @@
                 // 转 90°：先保持当前比例，区域放不下了才缩小（避免转完被操作条挡住）
                 const sc = Math.max(1, viewC.scale || 1)
                 if (selecting || !region) fitRectToStage({ x0: 0, y0: 0, x1: W, y1: H }, sc)
+                else if (faceViewReady()) fitFaceToStage(face.box, sc)
                 else fitRectToStage(region, sc)
             } else {
                 // 窗口大小变了：重新把当前区域摆进可用区域
@@ -2263,6 +3590,12 @@
     function onKeyDown(e) {
         if (!active || !enabled) return
         if (document.querySelector('.modal:not(.hidden)')) return
+        if (paintMode && (e.key === 'Escape' || e.key === 'Enter')) {
+            e.preventDefault()
+            e.stopPropagation()
+            exitPaintMode()
+            return
+        }
         if (selecting) {
             if (e.key === 'Escape') {
                 e.preventDefault()
@@ -2328,12 +3661,12 @@
         if (def) { e.preventDefault(); setTool(def.id); return }
         if (e.code === 'BracketLeft') {
             e.preventDefault()
-            if (!faceMode()) setBrushSize(brushSize * 0.9)
+            if (!smartMode() || paintMode) setBrushSize(brushSize * 0.9)
             return
         }
         if (e.code === 'BracketRight') {
             e.preventDefault()
-            if (!faceMode()) setBrushSize(brushSize * 1.1)
+            if (!smartMode() || paintMode) setBrushSize(brushSize * 1.1)
             return
         }
         if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -2358,7 +3691,8 @@
         canvas = el('liquify-canvas')
         overlay = el('liquify-overlay')
         bar = el('liquify-bar')
-        statusEl = el('liquify-status')
+        hintEl = el('liquify-bar-hint')
+        hintTitle = hintEl ? hintEl.title : ''
         undoEl = el('liquify-undo')
         redoEl = el('liquify-redo')
         resetEl = el('liquify-reset')
@@ -2376,6 +3710,7 @@
         // 人脸识别液化：只有带 SIMD 的 wasm 能跑，不支持时面板里给出说明并禁用识别
         faceBtn = el('liquify-face')
         faceResetBtn = el('liquify-face-reset')
+        faceRegionBtn = el('liquify-face-region')
         faceHint = el('liquify-face-hint')
         faceSlidersEl = el('liquify-face-sliders')
         faceToggle = el('liquify-face-toggle')
@@ -2391,6 +3726,10 @@
             faceCloseBtn.addEventListener('click', () => toggleFacePanel(false))
             faceCloseBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
+        if (faceRegionBtn) {
+            faceRegionBtn.addEventListener('click', () => startSmartRegionPick('face'))
+            faceRegionBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
         if (faceBtn) {
             faceBtn.addEventListener('click', () => detectFace(false))
             faceBtn.addEventListener('mousedown', (e) => e.preventDefault())
@@ -2404,6 +3743,80 @@
             faceResetBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         updateFaceUi()
+
+        // 瘦腿 / 瘦手臂：优先用本地人体部位分割模型，只在第一次使用时加载；模型不可用时退回姿态关键点
+        supportShape = !!(root.BodyLiquify && root.BodyLiquify.isSupported())
+        for (const part of BODY_PARTS) {
+            const ui = bodyUi[part]
+            ui.toggle = el('liquify-' + part + '-toggle')
+            ui.row = el('liquify-' + part + '-row')
+            ui.hint = el('liquify-' + part + '-hint')
+            ui.slidersEl = el('liquify-' + part + '-sliders')
+            ui.gapInput = el('liquify-' + part + '-gap')
+            ui.regionBtn = el('liquify-' + part + '-region')
+            ui.paintBtn = el('liquify-' + part + '-paint')
+            ui.paintEraseBtn = el('liquify-' + part + '-paint-erase')
+            ui.hideBtn = el('liquify-' + part + '-hide')
+            ui.detectBtn = el('liquify-' + part)
+            ui.resetBtn = el('liquify-' + part + '-reset')
+            ui.closeBtn = el('liquify-' + part + '-close')
+            if (ui.gapInput) {
+                ui.gapInput.value = String(shapeEdgeGap)
+                ui.gapInput.addEventListener('change', () => {
+                    const v = parseFloat(ui.gapInput.value)
+                    if (isFinite(v)) setShapeEdgeGap(v)
+                    else ui.gapInput.value = String(shapeEdgeGap)
+                })
+                ui.gapInput.addEventListener('pointerdown', (e) => e.stopPropagation())
+                ui.gapInput.addEventListener('mousedown', (e) => e.stopPropagation())
+            }
+            if (ui.toggle) {
+                ui.toggle.addEventListener('click', () => toggleBodyPanel(part))
+                ui.toggle.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.closeBtn) {
+                ui.closeBtn.addEventListener('click', () => toggleBodyPanel(part, false))
+                ui.closeBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.regionBtn) {
+                ui.regionBtn.addEventListener('click', () => startSmartRegionPick(part))
+                ui.regionBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.paintBtn) {
+                ui.paintBtn.addEventListener('click', () => startPaintMode(part, false))
+                ui.paintBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.paintEraseBtn) {
+                ui.paintEraseBtn.addEventListener('click', () => startPaintMode(part, true))
+                ui.paintEraseBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.hideBtn) {
+                ui.hideBtn.addEventListener('click', () => {
+                    shapeMarksHidden = !shapeMarksHidden
+                    updateShapeUi()
+                    const def = BODY_DEFS[part]
+                    setStatus(shapeMarksHidden
+                        ? '已隐藏' + def.noun + '识别区域和涂抹标记（保持隐藏，再点一次恢复显示）'
+                        : '已显示' + def.noun + '识别区域和涂抹标记')
+                    scheduleFrame()
+                })
+                ui.hideBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.detectBtn) {
+                ui.detectBtn.addEventListener('click', () => detectBodyPart(part, false))
+                ui.detectBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+            if (ui.resetBtn) {
+                ui.resetBtn.addEventListener('click', () => {
+                    if (!shapeHasPart(part)) return
+                    resetBodyValues(part, true)
+                    info(BODY_DEFS[part].name + '滑块已归零')
+                })
+                ui.resetBtn.addEventListener('mousedown', (e) => e.preventDefault())
+            }
+        }
+        if (root.BodyLiquify) buildShapeSliders()
+        updateShapeUi()
 
         bar.querySelectorAll('.liquify-tool').forEach((b) => {
             b.addEventListener('click', () => setTool(b.dataset.tool))
@@ -2503,7 +3916,10 @@
         window.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('keyup', onKeyUp, true)
         // 滑块拖动可能在滑轨外松手：全局兜底压一步撤销
-        window.addEventListener('pointerup', () => { if (faceStroke) commitFaceStroke() })
+        window.addEventListener('pointerup', () => {
+            if (faceStroke) commitFaceStroke()
+            if (shapeStroke) commitShapeStroke()
+        })
         window.addEventListener('blur', () => {
             spaceDown = false
             cmpBtnDown = false
@@ -2512,6 +3928,7 @@
             shiftDown = false
             if (stroke) endStroke()
             if (faceStroke) commitFaceStroke()
+            if (shapeStroke) commitShapeStroke()
             panning = null
             syncCursor()
         })

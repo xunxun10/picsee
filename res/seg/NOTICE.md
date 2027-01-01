@@ -1,10 +1,11 @@
 # 内置语义分割资源来源
 
-本目录用于天空 / 水面 / 倒影的自动选区，文件随安装包分发，不在运行时联网下载。
+本目录用于天空 / 水面 / 倒影 / 人体的自动选区；文件随安装包分发，不在运行时联网下载。
 
 | 文件 | 来源 | 大小 | SHA256 |
 |---|---|---|---|
 | `segformer-b0-ade20k.onnx` | `Xenova/segformer-b0-finetuned-ade-512-512` 的 `onnx/model_quantized.onnx`（由 `nvidia/segformer-b0-finetuned-ade-512-512` 转换并做 int8 量化） | 4.3 MB | `9a98d6daf3d926869ab8cc4c2ed7374a2bc23b889bb7ca3b0915d15e3c4756bb` |
+| `pphumansegv2-lite.onnx` | `clickup/pp-humansegv2-lite-onnx` 的 `model.onnx`（PaddleSeg PP-HumanSegV2-Lite 192×192 推理模型，fp32，输入 `x` 1×3×192×192 RGB 归一化到 [-1,1]，输出 2 类 softmax） | 12 MB | `ce826915e2cf2513d0728f5310240804c9ad954374b8e19452cee803c08f8758` |
 | `ort-wasm-simd-threaded.wasm` | npm 包 `onnxruntime-web@1.19.2/dist/` | 11 MB | `1bf0b9ed7ad025cf9ca88ce6da29e54df3f128a169f8241d71823e81f078d578` |
 | `ort-wasm-simd-threaded.mjs` | npm 包 `onnxruntime-web@1.19.2/dist/` | 24 KB | `d870a377322c3053fb97432d548423f165dd15e2af232947592fc07b0d2f3639` |
 | `render/vendor/ort.wasm.min.js` | npm 包 `onnxruntime-web@1.19.2/dist/`（已内置） | 46 KB | `98e831517582c08fc1b729def487a8b0152c83fc641746137eb4c7ad46032f1c` |
@@ -19,6 +20,11 @@
   <https://github.com/NVlabs/SegFormer/blob/master/LICENSE>
   训练数据 ADE20K（SceneParse150）同样限制为研究 / 非商业用途。
   如果以后需要商业发行，请替换为许可允许商用的分割模型。
+- **PP-HumanSegV2-Lite 权重**：PaddleSeg 的 PP-HumanSegV2-Lite 人体分割模型，Apache License 2.0，
+  可商用、可再分发。<https://github.com/PaddlePaddle/PaddleSeg/blob/release/2.9/LICENSE>
+  权重来源：`https://huggingface.co/clickup/pp-humansegv2-lite-onnx`（由 PaddleSeg 官方
+  `human_pp_humansegv2_lite_192x192_inference_model_with_softmax` 导出，权重未改动）。
+  仅用于调色「人体识别」，只在第一次识别人体时按需加载。
 
 ## 升级注意
 
@@ -26,7 +32,9 @@
    和 `ort-wasm-simd-threaded.wasm`，并重新核对 SHA256。
 2. 升级分割模型时确认输入仍是 `pixel_values`、输出仍是 `logits`，类别表仍为 ADE20K 150 类
    （天空 = 2，水面 = 21 / 26 / 60 / 109 / 113 / 128）。
-3. 只在第一次进入天空 / 水面 / 皮肤模式时加载，正常看图启动不会读取这些文件。
+3. 只在第一次进入天空 / 水面 / 皮肤模式时加载，正常看图启动不会读取这些文件；
+   人体识别单独使用 `pphumansegv2-lite.onnx`（输入 `x` 1×3×192×192，输出 2 通道 softmax，
+   通道 1 为人体），只在第一次识别人体时加载。
 
 ## ONNX Runtime 许可证全文
 

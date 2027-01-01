@@ -1,14 +1,15 @@
-// 人像磨皮（多尺度频率分离的自动化版本）
+// 磨皮（多尺度频率分离的自动化版本）
 //
 // 交互层：自动识别人脸 -> 生成皮肤蒙版 -> 实时预览 -> 只修例外（补涂 / 恢复 / 去斑）。
+// 每张脸和每段补涂区域各自是一个区域：单独计算磨皮半径与肤色 / 明暗基准，互不串色。
 // 阴影 / 高光不满意时用「提亮 / 压暗」笔刷重塑，明暗单独成层，不依赖皮肤蒙版。
-// 渲染层见 render/retouch-gl.js（2~16px 中频压平 + 匀肤 + 暗部细结构保护），
-// 蒙版生成见 render/skin-mask.js。
+// 渲染层见 render/retouch-gl.js（2~16px 中频压平 + 匀肤 + 暗部细结构保护 + 皮肤去灰 / 红润 / 提亮），
+// 蒙版与区域生成见 render/skin-mask.js。
 //
 // 默认只暴露两个滑块：
 //   磨皮 = 压掉粗糙颗粒 / 斑块的强度（2~16px 中频）
 //   质感 = 毛孔层保留多少（避免磨成塑料）
-// 「更多」里才是匀肤、去油光、明暗力度、笔刷大小。
+// 第二行「调整」展开皮肤去灰 / 红润 / 提亮；「更多」里是匀肤、去油光、斑块与当前工具设置。
 //
 // 坐标约定：笔刷大小、笔迹、视图全部按原图像素；预览半径再乘当前缩放，
 // 所以同一笔在不同缩放下结果一致，导出也走同一套算法。
@@ -18,7 +19,7 @@
     const CFG_KEY = 'picsee.retouch-cfg'
     // 2：提亮 / 压暗默认力度从 50 调到 35；旧配置里的 50 不再沿用（其余参数保留）
     const CFG_VER = 2
-    const DEFAULTS = { strength: 35, texture: 65, chroma: 25, oil: 0, tone: 35, blobScale: 1 }
+    const DEFAULTS = { strength: 35, texture: 65, chroma: 25, oil: 0, gray: 0, rosy: 0, lift: 0, tone: 35, blobScale: 1 }
     // 斑块尺度三档 -> 磨皮带通半径的倍率：小 = 只压细碎不均，大 = 连稍大一些的色沉 / 细纹也匀
     const BLOB_FACTORS = [0.6, 1, 1.6]
     const PRESETS = {
@@ -46,9 +47,12 @@
     let addBtn = null, protectBtn = null, healBtn = null, scanBtn = null
     let healSizeEl = null, blobEl = null
     let strengthEl = null, textureEl = null, chromaEl = null, oilEl = null, toneEl = null
+    let grayEl = null, rosyEl = null, liftEl = null
     let strengthVal = null, textureVal = null, chromaVal = null, oilVal = null, toneVal = null
+    let grayVal = null, rosyVal = null, liftVal = null
     let lightenBtn = null, darkenBtn = null
     let sizeEl = null, moreBtn = null, moreRow = null, detectStateEl = null
+    let adjustBtn = null, adjustRow = null
     let redetectBtn = null
     let presetBtns = []
 
@@ -78,6 +82,8 @@
     let pickRect = null          // 图像像素坐标 { x0, y0, x1, y1 }
 
     let maskData = null
+    let maskRegionData = null      // 与 maskData 同尺寸：每个像素所属的区域编号（0 = 无）
+    let maskRegions = []           // [{ id, kind, baseW }] 每个区域自己的宽度基准
     let maskW = 0, maskH = 0
     let maskSrc = null
     let maskHasAny = false
@@ -138,6 +144,7 @@
     let needRender = false
     let saveBusy = false
     let moreOpen = false
+    let adjustOpen = false
     // 底图里已经合并过一次磨皮：切回磨皮时把强度归零，避免在已磨过的底图上再叠一层
     let committed = false
 
@@ -158,7 +165,7 @@
             const o = JSON.parse(localStorage.getItem(CFG_KEY) || 'null')
             if (!o) return
             if (o.brushSize >= BRUSH_MIN && o.brushSize <= BRUSH_MAX) brushSize = o.brushSize
-            for (const k of ['strength', 'texture', 'chroma', 'oil']) {
+            for (const k of ['strength', 'texture', 'chroma', 'oil', 'gray', 'rosy', 'lift']) {
                 const v = Number(o[k])
                 if (isFinite(v)) params[k] = clamp(v, 0, 100)
             }
@@ -184,6 +191,9 @@
                 texture: Math.round(params.texture),
                 chroma: Math.round(params.chroma),
                 oil: Math.round(params.oil),
+                gray: Math.round(params.gray),
+                rosy: Math.round(params.rosy),
+                lift: Math.round(params.lift),
                 tone: Math.round(params.tone),
             }))
         } catch (e) { /* 忽略 */ }
@@ -385,14 +395,50 @@
             maxEdge: root.SkinMask.MASK_MAX,
         })
         maskData = m.data
+        maskRegionData = m.region && m.region.length === m.data.length
+            ? m.region : new Uint8Array(m.data.length)
+        maskRegions = Array.isArray(m.regions) ? m.regions.map((r) => ({ ...r })) : []
         maskW = m.width
         maskH = m.height
         maskSrc = m.src
         maskHasAny = anyMask(maskData)
         maskDirty = null
-        if (gl) gl.uploadMask(maskData, maskW, maskH, null)
+        if (gl) {
+            gl.uploadMask(maskData, maskW, maskH, null)
+            if (gl.uploadRegions) gl.uploadRegions(maskRegionData, maskW, maskH, null)
+        }
         needRender = true
         updateButtons()
+    }
+
+    // 涂抹时先临时维护区域归属，松手后再用 SkinMask.build 重新按笔迹生成完整区域组。
+    function ensureMaskRegionData() {
+        if (!maskData) return
+        const n = maskData.length
+        if (!maskRegionData || maskRegionData.length !== n) maskRegionData = new Uint8Array(n)
+    }
+    function nextLiveRegionId() {
+        let mx = 0
+        for (const r of maskRegions) if (r.id > mx) mx = r.id
+        return mx < 254 ? mx + 1 : 254
+    }
+    function updateRegionForDab(rect, stroke) {
+        if (!rect || !maskData || !maskRegionData || !(maskW > 0 && maskH > 0)) return
+        const protect = stroke.mode === 'protect'
+        const id = stroke.regionId || 0
+        const x0 = Math.max(0, Math.floor(rect.x0)), x1 = Math.min(maskW, Math.ceil(rect.x1))
+        const y0 = Math.max(0, Math.floor(rect.y0)), y1 = Math.min(maskH, Math.ceil(rect.y1))
+        for (let y = y0; y < y1; y++) {
+            const row = y * maskW
+            for (let x = x0; x < x1; x++) {
+                const i = row + x
+                if (protect) {
+                    if (!(maskData[i] > 0)) maskRegionData[i] = 0
+                } else if (maskData[i] > 0 && !maskRegionData[i] && id) {
+                    maskRegionData[i] = id
+                }
+            }
+        }
     }
 
     function mergeRect(a, b) {
@@ -518,7 +564,11 @@
             texture: params.texture / 100,
             chroma: params.chroma / 100,
             oil: params.oil / 100,
+            skinGray: params.gray / 100,
+            skinRosy: params.rosy / 100,
+            skinLift: params.lift / 100,
             blobScale: BLOB_FACTORS[params.blobScale | 0] || 1,
+            regions: maskRegions,
             identity: comparing,
             showMask: showMask,
             split: split,
@@ -547,6 +597,9 @@
         if (!active) return
         if (maskDirty && gl && maskData) {
             gl.uploadMask(maskData, maskW, maskH, maskDirty)
+            if (gl.uploadRegions && maskRegionData && maskRegionData.length === maskData.length) {
+                gl.uploadRegions(maskRegionData, maskW, maskH, maskDirty)
+            }
             maskDirty = null
             needRender = true
         }
@@ -810,6 +863,7 @@
         const sx = maskW / W, sy = maskH / H
         const r = root.SkinMask.applyDab(maskData, maskW, maskH, maskSrc, stroke, px, py, sx, sy)
         if (!r) return
+        updateRegionForDab(r, stroke)
         maskDirty = mergeRect(maskDirty, r)
         maskHasAny = true
         touched = true
@@ -873,7 +927,15 @@
             const sampleR = Math.max(2, Math.min(12, brushSize * Math.min(sx, sy) * 0.06))
             ref = root.SkinMask.sampleColor(maskSrc, p.x * sx, p.y * sy, sampleR)
         }
-        stroke = { mode: mode, size: brushSize, ref: ref, points: [] }
+        let regionId = 0
+        if (mode === 'add' && maskData) {
+            ensureMaskRegionData()
+            regionId = nextLiveRegionId()
+            if (!maskRegions.some((r) => r.id === regionId)) {
+                maskRegions.push({ id: regionId, kind: 'stroke', baseW: brushSize })
+            }
+        }
+        stroke = { mode: mode, size: brushSize, ref: ref, points: [], regionId: regionId }
         strokes.push(stroke)
         lastPoint = null
         addStrokePoint(p.x, p.y)
@@ -886,8 +948,11 @@
 
     function endStroke() {
         if (!stroke) return
+        const wasMaskStroke = stroke.mode === 'add' || stroke.mode === 'protect'
         stroke = null
         lastPoint = null
+        // 松手后按完整笔迹重建一次，把手动补涂的连通区域合并成独立区域并算出准确宽度
+        if (wasMaskStroke && active && source) rebuildMask()
         needRender = true
         updateButtons()
         scheduleFrame()
@@ -1268,8 +1333,10 @@
             L[i] = 0.2126 * linOf(d[o]) + 0.7152 * linOf(d[o + 1]) + 0.0722 * linOf(d[o + 2])
         }
         const scale = w / Math.max(1, W)
+        let regionBaseW = 0
+        for (const rg of maskRegions) if (rg.baseW > regionBaseW) regionBaseW = rg.baseW
         const r = Math.max(2, Math.round(
-            (faceW || Math.min(W, H) * 0.5) * 0.006 * scale))
+            (regionBaseW || faceW || Math.min(W, H) * 0.5) * 0.006 * scale))
         const base = boxBlurF(L, w, h, r)
         const seen = new Uint8Array(n)
         const sxs = W / w, sys = H / h
@@ -1507,7 +1574,7 @@
             pickRect = null
             rebuildMask()
             const effective = toneHasAny ||
-                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0))
+                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0 || params.gray > 0 || params.rosy > 0 || params.lift > 0))
             touched = touched || effective
             saved = false
             notifyUnsaved()
@@ -1538,7 +1605,7 @@
             pickStart = null
             pickRect = null
             const effective = toneHasAny ||
-                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0))
+                (maskHasAny && (params.strength > 0 || params.chroma > 0 || params.oil > 0 || params.gray > 0 || params.rosy > 0 || params.lift > 0))
             touched = touched || effective
             saved = false
             notifyUnsaved()
@@ -1586,10 +1653,14 @@
         } catch (e) { /* 忽略 */ }
     }
 
+    function skinToneHasEffect() {
+        return !!(params.gray > 0 || params.rosy > 0 || params.lift > 0)
+    }
+
     function hasEffect() {
         if (!active) return false
         return !!(toneHasAny || (maskHasAny &&
-            (params.strength > 0 || params.chroma > 0 || params.oil > 0)))
+            (params.strength > 0 || params.chroma > 0 || params.oil > 0 || skinToneHasEffect())))
     }
 
     function currentPreset() {
@@ -1609,6 +1680,9 @@
             [textureEl, textureVal, 'texture'],
             [chromaEl, chromaVal, 'chroma'],
             [oilEl, oilVal, 'oil'],
+            [grayEl, grayVal, 'gray'],
+            [rosyEl, rosyVal, 'rosy'],
+            [liftEl, liftVal, 'lift'],
             [toneEl, toneVal, 'tone'],
         ]
         for (const [node, valNode, key] of pairs) {
@@ -1624,6 +1698,14 @@
     }
 
     function updateButtons() {
+        // 「更多」里只显示和当前工具相关的选项：提亮 / 压暗显示力度，补涂 / 恢复 / 提亮 / 压暗显示笔刷，去斑显示去斑大小
+        const optTone = bar && bar.querySelector('.retouch-opt-tone')
+        const optBrush = bar && bar.querySelector('.retouch-opt-brush')
+        const optHeal = bar && bar.querySelector('.retouch-opt-heal')
+        const toneTool = brushMode === 'lighten' || brushMode === 'darken'
+        if (optTone) optTone.classList.toggle('hidden', !toneTool)
+        if (optBrush) optBrush.classList.toggle('hidden', brushMode === 'heal')
+        if (optHeal) optHeal.classList.toggle('hidden', brushMode !== 'heal')
         if (undoEl) undoEl.disabled = !history.length
         if (redoEl) redoEl.disabled = !redoStack.length
         if (resetEl) resetEl.disabled = !hasEffect() && !strokes.length && !toneStrokes.length
@@ -2112,6 +2194,8 @@
         splitDrag = false
         cursor = null
         maskData = null
+        maskRegionData = null
+        maskRegions = []
         maskSrc = null
         maskW = maskH = 0
         maskHasAny = false
@@ -2123,6 +2207,12 @@
             moreBtn.classList.remove('on')
             moreBtn.setAttribute('aria-pressed', 'false')
         }
+        adjustOpen = false
+        if (adjustRow) adjustRow.classList.add('hidden')
+        if (adjustBtn) {
+            adjustBtn.classList.remove('on')
+            adjustBtn.setAttribute('aria-pressed', 'false')
+        }
         loadCfg()
         if (committed) {
             // 上一次切走时已经把效果合并进底图；这里只保留「质感」等无害参数，
@@ -2130,6 +2220,9 @@
             params.strength = 0
             params.chroma = 0
             params.oil = 0
+            params.gray = 0
+            params.rosy = 0
+            params.lift = 0
         }
         syncUi()
         setBrushMode('add')
@@ -2220,6 +2313,8 @@
         faceW = 0
         faceBox = null
         maskData = null
+        maskRegionData = null
+        maskRegions = []
         maskSrc = null
         maskW = maskH = 0
         maskHasAny = false
@@ -2291,13 +2386,17 @@
             }
             let out = null
             if (gl) {
-                out = await gl.exportFull(source, m.data, m.width, m.height, tone, {
+                out = await gl.exportFull(source, m, tone, {
                     strength: params.strength / 100,
                     texture: params.texture / 100,
                     chroma: params.chroma / 100,
                     oil: params.oil / 100,
+                    skinGray: params.gray / 100,
+                    skinRosy: params.rosy / 100,
+                    skinLift: params.lift / 100,
                     blobScale: BLOB_FACTORS[params.blobScale | 0] || 1,
-                }, faceW, (p) => {
+                    regions: m.regions || [],
+                }, (p) => {
                     if (p < 1) info('正在应用磨皮 ' + Math.round(p * 100) + '%')
                 })
             }
@@ -2396,13 +2495,33 @@
         })
     }
 
+    // 「更多」与「调整」面板互斥：同一时间只展开一个，避免两行同时撑高操作条
+    function setPanelOpen(row, btn, open) {
+        if (row) row.classList.toggle('hidden', !open)
+        if (btn) {
+            btn.classList.toggle('on', open)
+            btn.setAttribute('aria-pressed', open ? 'true' : 'false')
+        }
+    }
+
     function toggleMore() {
         moreOpen = !moreOpen
-        if (moreRow) moreRow.classList.toggle('hidden', !moreOpen)
-        if (moreBtn) {
-            moreBtn.classList.toggle('on', moreOpen)
-            moreBtn.setAttribute('aria-pressed', moreOpen ? 'true' : 'false')
+        if (moreOpen && adjustOpen) {
+            adjustOpen = false
+            setPanelOpen(adjustRow, adjustBtn, false)
         }
+        setPanelOpen(moreRow, moreBtn, moreOpen)
+        ensureBarFits()
+        scheduleFrame()
+    }
+
+    function toggleAdjust() {
+        adjustOpen = !adjustOpen
+        if (adjustOpen && moreOpen) {
+            moreOpen = false
+            setPanelOpen(moreRow, moreBtn, false)
+        }
+        setPanelOpen(adjustRow, adjustBtn, adjustOpen)
         ensureBarFits()
         scheduleFrame()
     }
@@ -2467,17 +2586,25 @@
         sizeEl = el('retouch-size')
         moreBtn = el('retouch-more')
         moreRow = el('retouch-more-row')
+        adjustBtn = el('retouch-adjust')
+        adjustRow = el('retouch-adjust-row')
         detectStateEl = el('retouch-detect-state')
         redetectBtn = el('retouch-redetect')
         strengthEl = bindRange('retouch-strength', 'retouch-strength-val', 'strength')
         textureEl = bindRange('retouch-texture', 'retouch-texture-val', 'texture')
         chromaEl = bindRange('retouch-chroma', 'retouch-chroma-val', 'chroma')
         oilEl = bindRange('retouch-oil', 'retouch-oil-val', 'oil')
+        grayEl = bindRange('retouch-gray', 'retouch-gray-val', 'gray')
+        rosyEl = bindRange('retouch-rosy', 'retouch-rosy-val', 'rosy')
+        liftEl = bindRange('retouch-lift', 'retouch-lift-val', 'lift')
         toneEl = bindRange('retouch-tone', 'retouch-tone-val', 'tone')
         strengthVal = el('retouch-strength-val')
         textureVal = el('retouch-texture-val')
         chromaVal = el('retouch-chroma-val')
         oilVal = el('retouch-oil-val')
+        grayVal = el('retouch-gray-val')
+        rosyVal = el('retouch-rosy-val')
+        liftVal = el('retouch-lift-val')
         toneVal = el('retouch-tone-val')
         presetBtns = Array.from(bar ? bar.querySelectorAll('[data-preset]') : [])
 
@@ -2547,6 +2674,10 @@
         if (moreBtn) {
             moreBtn.addEventListener('click', toggleMore)
             moreBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        }
+        if (adjustBtn) {
+            adjustBtn.addEventListener('click', toggleAdjust)
+            adjustBtn.addEventListener('mousedown', (e) => e.preventDefault())
         }
         if (redetectBtn) {
             redetectBtn.addEventListener('click', () => {
@@ -2673,12 +2804,15 @@
             W, H, faces: faces.length, faceW,
             strength: params.strength, texture: params.texture,
             chroma: params.chroma, oil: params.oil,
+            gray: params.gray, rosy: params.rosy, lift: params.lift,
+            regions: maskRegions.map((r) => ({ id: r.id, kind: r.kind, baseW: Math.round(r.baseW) })),
             strokes: strokes.length, history: history.length, redo: redoStack.length,
             maskW, maskH, maskHasAny,
             scale: viewC.scale, wholeView, comparing, split, showMask,
             brushSize, brushMode, touched, useGL: !!gl,
             healSize, heals: healOps.length, healing, spotScan, spots: spotMarks.length,
             facePick, pickRect, tone: params.tone, toneHasAny, tones: toneStrokes.length,
+            moreOpen, adjustOpen,
         }
     }
 

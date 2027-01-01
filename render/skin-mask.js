@@ -161,44 +161,41 @@
         ctx.closePath()
     }
 
-    function rasterizeFaces(faces, srcW, srcH, w, h) {
+    // 单个区域的栅格化：每个脸 / 区域单独统计，不把多张脸或脸和手臂混进同一份肤色统计。
+    function readAlphaLayer(w, h, draw) {
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const ctx = c.getContext('2d', { willReadFrequently: true })
+        draw(ctx)
+        const img = ctx.getImageData(0, 0, w, h)
+        c.width = 0
+        c.height = 0
+        const out = new Uint8Array(w * h)
+        const d = img.data
+        for (let i = 0, n = out.length; i < n; i++) out[i] = d[i * 4 + 3]
+        return out
+    }
+
+    function rasterizeFace(face, srcW, srcH, w, h) {
         const sx = w / Math.max(1, srcW)
         const sy = h / Math.max(1, srcH)
-        const readAlpha = (draw) => {
-            const c = document.createElement('canvas')
-            c.width = w
-            c.height = h
-            const ctx = c.getContext('2d', { willReadFrequently: true })
-            draw(ctx)
-            const img = ctx.getImageData(0, 0, w, h)
-            c.width = 0
-            c.height = 0
-            const out = new Uint8Array(w * h)
-            const d = img.data
-            for (let i = 0, n = out.length; i < n; i++) out[i] = d[i * 4 + 3]
-            return out
-        }
-        const skin = readAlpha((ctx) => {
+        if (!face || !face.points) return null
+        const skin = readAlphaLayer(w, h, (ctx) => {
             ctx.fillStyle = '#fff'
-            for (const f of faces) {
-                if (!f || !f.points) continue
-                traceFaceOval(ctx, f.points, sx, sy, FACE_OVAL)
-                ctx.fill()
-            }
+            traceFaceOval(ctx, face.points, sx, sy, FACE_OVAL)
+            ctx.fill()
         })
-        const holes = readAlpha((ctx) => {
+        const holes = readAlphaLayer(w, h, (ctx) => {
             ctx.fillStyle = '#fff'
-            for (const f of faces) {
-                if (!f || !f.points) continue
-                for (const idx of [EYE_L, EYE_R]) {
-                    tracePolygon(ctx, f.points, sx, sy, idx)
-                    ctx.fill()
-                    traceEyeBand(ctx, f.points, sx, sy, idx)
-                }
-                for (const idx of [BROW_L, BROW_R, LIPS_OUTER]) {
-                    tracePolygon(ctx, f.points, sx, sy, idx)
-                    ctx.fill()
-                }
+            for (const idx of [EYE_L, EYE_R]) {
+                tracePolygon(ctx, face.points, sx, sy, idx)
+                ctx.fill()
+                traceEyeBand(ctx, face.points, sx, sy, idx)
+            }
+            for (const idx of [BROW_L, BROW_R, LIPS_OUTER]) {
+                tracePolygon(ctx, face.points, sx, sy, idx)
+                ctx.fill()
             }
         })
         return { skin: skin, holes: holes }
@@ -337,7 +334,8 @@
     }
 
     // 单个笔刷点：加 / 恢复。sx,sy 为「图像像素 -> 蒙版像素」的比例。
-    function applyDab(data, w, h, src, stroke, px, py, sx, sy) {
+    // onPixel(idx, value) 可选：用来同步区域归属（每个蒙版像素属于哪个脸 / 补涂区域）。
+    function applyDab(data, w, h, src, stroke, px, py, sx, sy, onPixel) {
         const r = Math.max(1, (stroke.size * (sx + sy) / 2) / 2)
         const cx = px * sx, cy = py * sy
         const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(w - 1, Math.ceil(cx + r))
@@ -382,8 +380,11 @@
                             const ii = (y + oy) * w + (x + ox)
                             if (protect) data[ii] = data[idx]
                             else if (data[ii] < data[idx]) data[ii] = data[idx]
+                            if (onPixel) onPixel(ii, data[ii])
                         }
                     }
+                } else if (onPixel) {
+                    onPixel(idx, data[idx])
                 }
                 if (!dirty) dirty = { x0: x, y0: y, x1: x + step, y1: y + step }
                 else {
@@ -408,7 +409,42 @@
     // 预览 / 导出共用的入口：
     //   source 原图 canvas；faces detectAll 结果；width/height 目标蒙版尺寸；
     //   strokes 笔迹；maxEdge 分辨率上限。
-    // 返回 { data, width, height, src }，src 供智能笔刷继续取样。
+    // 返回 { data, width, height, src, region, regions }：
+    //   data 是最终皮肤蒙版；region 记录每个像素所属区域编号（0 = 无）；
+    //   regions 是每个区域自己的宽度基准 baseW（脸用脸宽，补涂区域按自身厚度），
+    //   src 供智能笔刷继续取样。
+    // 区域宽度（用于各自独立计算磨皮半径）：按区域像素做加权主成分，
+    // 取短轴等效宽度。细长的手臂 / 竖条不会因为长度把尺度撑大。
+    function regionWidth(data, region, w, h, id, scale) {
+        let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0
+        for (let y = 0; y < h; y++) {
+            const row = y * w
+            for (let x = 0; x < w; x++) {
+                const i = row + x
+                if (region[i] !== id || data[i] <= 8) continue
+                const wt = data[i] / 255
+                sw += wt
+                sx += wt * x
+                sy += wt * y
+                sxx += wt * x * x
+                sxy += wt * x * y
+                syy += wt * y * y
+            }
+        }
+        if (sw < 1e-4) return 0
+        const mx = sx / sw, my = sy / sw
+        const vx = Math.max(0, sxx / sw - mx * mx)
+        const vy = Math.max(0, syy / sw - my * my)
+        const cov = sxy / sw - mx * my
+        const tr = vx + vy
+        const det = Math.max(0, vx * vy - cov * cov)
+        const disc = Math.sqrt(Math.max(0, tr * tr * 0.25 - det))
+        const lmin = Math.max(0, tr * 0.5 - disc)
+        // 均匀长条的短轴方差 = 宽² / 12
+        const width = Math.sqrt(12 * lmin) * scale
+        return isFinite(width) && width > 0 ? width : 0
+    }
+
     function build(opts) {
         const source = opts.source
         const srcW = source ? source.width : 1
@@ -417,28 +453,152 @@
         const w = size.w, h = size.h
         const src = source ? readSource(source, w, h) : null
         const data = new Uint8Array(w * h)
+        const region = new Uint8Array(w * h)
+        // 每个区域单独存 { baseW（原图像素宽度）, kind }；临时 id 最后压缩成连续编号
+        const meta = new Map()
+        const parent = new Map()
+        const faceIds = new Set()
+        let nextId = 1
+        const find = (x) => {
+            let r = x
+            while (parent.has(r) && parent.get(r) !== r) r = parent.get(r)
+            while (parent.has(x) && parent.get(x) !== r) {
+                const nx = parent.get(x)
+                parent.set(x, r)
+                x = nx
+            }
+            return r
+        }
+        const union = (a, b) => {
+            const ra = find(a), rb = find(b)
+            if (ra === rb) return
+            const lo = Math.min(ra, rb), hi = Math.max(ra, rb)
+            parent.set(hi, lo)
+        }
+        const srcScale = (srcW / Math.max(1, w) + srcH / Math.max(1, h)) * 0.5
+
+        // 每张脸单独做自适应肤色精修 + 羽化，避免多张脸 / 后续补涂互相影响统计。
         if (opts.faces && opts.faces.length) {
-            const auto = rasterizeFaces(opts.faces, srcW, srcH, w, h)
-            const structures = refineColor(auto.skin, src, w, h, auto.holes) || new Uint8Array(w * h)
-            // 羽化半径按脸宽取 1%；没有脸宽时按短边取
-            let faceW = 0
-            for (const f of opts.faces) if (f && f.faceW > faceW) faceW = f.faceW
-            const r = faceW > 0
-                ? clamp(Math.round(faceW * (w / srcW) * 0.01), 2, 32)
-                : clamp(Math.round(Math.min(w, h) * 0.002), 1, 12)
-            const skin = boxBlurAlpha(auto.skin, w, h, r)
-            // 五官洞单独软一点边，再乘回去：洞不会被羽化填满
-            const holeRadius = clamp(Math.round(r * 0.35), 1, 4)
-            const holes = boxBlurAlpha(auto.holes, w, h, holeRadius)
-            const structural = boxBlurAlpha(structures, w, h, clamp(Math.round(r * 0.2), 1, 2))
-            for (let i = 0, n = skin.length; i < n; i++) {
-                data[i] = Math.round(skin[i] * (1 - holes[i] / 255) * (1 - structural[i] / 255))
+            for (const face of opts.faces) {
+                if (!face || !face.points) continue
+                const auto = rasterizeFace(face, srcW, srcH, w, h)
+                if (!auto) continue
+                const structures = refineColor(auto.skin, src, w, h, auto.holes) || new Uint8Array(w * h)
+                const fw = Number(face.faceW) > 0 ? Number(face.faceW) : 0
+                const r = fw > 0
+                    ? clamp(Math.round(fw * (w / srcW) * 0.01), 2, 32)
+                    : clamp(Math.round(Math.min(w, h) * 0.002), 1, 12)
+                const skin = boxBlurAlpha(auto.skin, w, h, r)
+                const holeRadius = clamp(Math.round(r * 0.35), 1, 4)
+                const holes = boxBlurAlpha(auto.holes, w, h, holeRadius)
+                const structural = boxBlurAlpha(structures, w, h, clamp(Math.round(r * 0.2), 1, 2))
+                const id = nextId++
+                parent.set(id, id)
+                let used = false
+                for (let i = 0, n = skin.length; i < n; i++) {
+                    const v = Math.round(skin[i] * (1 - holes[i] / 255) * (1 - structural[i] / 255))
+                    if (!(v > 0)) continue
+                    if (v > data[i]) {
+                        data[i] = v
+                        region[i] = id
+                    }
+                    used = true
+                }
+                if (used) {
+                    faceIds.add(id)
+                    meta.set(id, { kind: 'face', baseW: fw > 0 ? fw : 0 })
+                }
             }
         }
-        if (opts.strokes && opts.strokes.length) {
-            applyStrokes(data, w, h, src, opts.strokes, w / srcW, h / srcH)
+
+        // 手动画笔按时间顺序叠加到同一张最终蒙版：补涂的连通区域各自成组，
+        // 与已有手动区域重叠 / 相接就合并；恢复笔刷只擦蒙版并清掉清空处的区域归属。
+        // 脸上补涂不抢走脸的区域，只有补到脸外的像素才归入手动区域。
+        const strokes = opts.strokes || []
+        if (strokes.length && src) {
+            const sx = w / Math.max(1, srcW), sy = h / Math.max(1, srcH)
+            for (const s of strokes) {
+                if (!s || !s.points) continue
+                const protect = s.mode === 'protect'
+                let strokeId = 0
+                if (!protect) {
+                    strokeId = nextId++
+                    parent.set(strokeId, strokeId)
+                    meta.set(strokeId, { kind: 'stroke', baseW: 0 })
+                }
+                const onPixel = (idx, value) => {
+                    if (protect) {
+                        if (!(value > 0)) region[idx] = 0
+                        return
+                    }
+                    if (!(value > 0)) return
+                    const old = region[idx]
+                    if (!old) {
+                        region[idx] = strokeId
+                    } else if (!faceIds.has(old)) {
+                        union(strokeId, old)
+                    }
+                }
+                for (const p of s.points) {
+                    applyDab(data, w, h, src, s, p.x, p.y, sx, sy, onPixel)
+                }
+            }
         }
-        return { data: data, width: w, height: h, src: src }
+
+        // 收集实际用到的区域，压缩成 1..N 连续 id；超过 254 个时并进最后一组（极少见）。
+        const usedRoots = new Set()
+        for (let i = 0, n = data.length; i < n; i++) {
+            if (!(data[i] > 0)) { region[i] = 0; continue }
+            const id = region[i]
+            if (!id) { region[i] = 0; continue }
+            usedRoots.add(find(id))
+        }
+        const allRoots = Array.from(usedRoots).sort((a, b) => a - b)
+        const rootToNew = new Map()
+        const fitRoots = []
+        const overflowRoots = []
+        for (const root of allRoots) {
+            if (fitRoots.length < 254) {
+                fitRoots.push(root)
+                rootToNew.set(root, fitRoots.length)
+            } else {
+                overflowRoots.push(root)
+                rootToNew.set(root, 254)
+            }
+        }
+        // 溢出组：并入 254 的区域归属并重新算宽度，别让它们仍引用旧组
+        if (overflowRoots.length) {
+            for (let i = 0, n = region.length; i < n; i++) {
+                if (!(data[i] > 0) || !region[i]) continue
+                const r = find(region[i])
+                if (overflowRoots.indexOf(r) >= 0) region[i] = 254
+            }
+        }
+        const outRegion = new Uint8Array(w * h)
+        for (let i = 0, n = region.length; i < n; i++) {
+            if (!(data[i] > 0) || !region[i]) continue
+            outRegion[i] = rootToNew.get(find(region[i])) || 0
+        }
+        const regions = []
+        for (const root of fitRoots) {
+            const id = rootToNew.get(root)
+            const m = meta.get(root) || { kind: 'stroke', baseW: 0 }
+            let baseW = Number(m.baseW) > 0 ? Number(m.baseW) : 0
+            if (!(baseW > 0)) {
+                const rawWidth = regionWidth(data, outRegion, w, h, id, srcScale)
+                baseW = rawWidth > 0 ? Math.max(12, rawWidth) : Math.max(24, Math.min(srcW, srcH) * 0.25)
+            }
+            regions.push({ id: id, kind: m.kind, baseW: baseW })
+        }
+        // 若发生溢出，把多组合并后的实际宽度补算给 254
+        if (overflowRoots.length && regions.length) {
+            const last = regions[regions.length - 1]
+            if (last && last.id === 254) {
+                const rawWidth = regionWidth(data, outRegion, w, h, 254, srcScale)
+                if (rawWidth > 0) last.baseW = Math.max(12, rawWidth)
+            }
+        }
+        return { data: data, width: w, height: h, src: src, region: outRegion, regions: regions }
     }
 
     root.SkinMask = {

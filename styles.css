@@ -322,7 +322,7 @@ body.content-edit #focus-borders {
 #viewport:has(#wm-bar:not(.hidden)) #toast { top: 76px; }
 /* 内容识别填充操作条同样贴近顶部，提示信息下移，避免遮住笔刷 / 状态文字 */
 #viewport:has(#inpaint-bar:not(.hidden)) #toast { top: 132px; }
-/* 液化操作条高度会随「人脸优化」展开 / 收起变化：由 liquify.js 量出操作条底部
+/* 液化操作条高度会随「人脸」/「瘦腿」/「瘦手臂」展开 / 收起变化：由 liquify.js 量出操作条底部
    写到 --liq-bar-h（已含 12px 间距），提示信息始终落在操作条下方 */
 #viewport:has(#liquify-bar:not(.hidden)) #toast { top: var(--liq-bar-h, 132px); }
 #viewport:has(#retouch-bar:not(.hidden)) #toast { top: var(--retouch-bar-h, 108px); }
@@ -368,7 +368,7 @@ body.content-edit #focus-borders {
     vertical-align: middle;
 }
 /* 标题 / 状态文字是拖动操作条的把手：光标提示可拖动（按钮和输入框保持自己的光标） */
-#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #liquify-status, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status, #geometry-bar-hint, #geometry-status { cursor: move; }
+#draw-bar-hint, #wm-bar-hint, #inpaint-bar-hint, #inpaint-status, #liquify-bar-hint, #retouch-bar-hint, #retouch-status, #grade-bar-hint, #grade-status, #geometry-bar-hint, #geometry-status { cursor: move; }
 /* 拖动中的操作条：加深阴影，和静止状态区分开 */
 #draw-bar.bar-dragging, #wm-bar.bar-dragging, #inpaint-bar.bar-dragging, #liquify-bar.bar-dragging, #retouch-bar.bar-dragging, #grade-bar.bar-dragging, #geometry-bar.bar-dragging {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
@@ -694,7 +694,7 @@ body.fullscreen #statusbar { display: none; }
 body.fullscreen #viewport { bottom: 0; }
 
 /* 右键菜单 */
-#ctxmenu {
+#ctxmenu, #cropmenu {
     position: fixed;
     z-index: 100;
     background: #fff;
@@ -703,6 +703,13 @@ body.fullscreen #viewport { bottom: 0; }
     box-shadow: 0 4px 12px rgba(0,0,0,0.2);
     min-width: 150px;
     padding: 4px 0;
+}
+/* 菜单里的分组标题（不可点击，例如裁切菜单的「比例选择」） */
+.cm-title {
+    padding: 4px 16px 2px;
+    color: #999;
+    font-size: 12px;
+    cursor: default;
 }
 .cm-item {
     position: relative;
@@ -969,12 +976,14 @@ body.fullscreen #viewport { bottom: 0; }
 #wm-position {
     height: 24px;
     margin-left: 4px;
-    padding: 0 2px;
+    /* 原生 select 文字默认贴底：压低行高并补一点下内边距，让文字和左侧标签垂直居中 */
+    padding: 0 2px 3px 4px;
     border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.72);
     color: #333;
     font-size: 12px;
+    line-height: 22px;
     vertical-align: middle;
 }
 /* 不透明度与文字粗细都是数字框，直接输入数值，不再占用一条滑杆的宽度 */
@@ -1216,11 +1225,13 @@ body.fullscreen #viewport { bottom: 0; }
     width: 92px;
     height: 24px;
     margin-left: 4px;
+    padding: 0 2px 3px 4px;
     border: 1px solid rgba(0, 0, 0, 0.18);
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.92);
     color: #333;
     font-size: 12px;
+    line-height: 22px;
     vertical-align: middle;
 }
 #inpaint-ai-step:disabled { opacity: 0.6; }
@@ -2073,7 +2084,7 @@ body.fullscreen #viewport { bottom: 0; }
     margin-right: 2px;
     padding: 4px 6px;
 }
-/* 按钮分组之间的一条细竖线：人脸优化 | 工具 | 撤销 / 还原 / 丢弃本轮 | 框选 / 查看 */
+/* 按钮分组之间的一条细竖线：人脸 / 瘦腿 / 瘦手臂 | 工具 | 撤销 / 还原 / 丢弃本轮 | 框选 / 查看 */
 .liquify-sep {
     display: inline-block;
     width: 1px;
@@ -2084,23 +2095,9 @@ body.fullscreen #viewport { bottom: 0; }
 }
 #liquify-bar .btn.on { background: #e8a200; border-color: #d29100; color: #fff; }
 #liquify-bar .btn.on:hover { background: #e8a200; }
-/* 人脸模式（第 3 行展开）下工具按钮置灰：选中态也不要用橙色，避免看着还能点 */
+/* 人脸 / 瘦腿 / 瘦手臂模式（滑块行展开）下工具按钮置灰：选中态也不要用橙色，避免看着还能点 */
 #liquify-bar .liquify-tool:disabled.on,
 #liquify-bar .liquify-tool:disabled.on:hover { background: rgba(255, 255, 255, 0.62); border-color: rgba(0, 0, 0, 0.16); color: #333; }
-/* 当前工具说明：固定宽度，切换工具时操作条不跳动；完整内容在 title 里 */
-#liquify-status {
-    display: inline-block;
-    width: 240px;
-    margin-right: 6px;
-    overflow: hidden;
-    box-sizing: border-box;
-    color: #8a5a00;
-    font-size: 12px;
-    line-height: 24px;
-    text-overflow: ellipsis;
-    vertical-align: middle;
-    white-space: nowrap;
-}
 /* 第二行：笔刷大小 / 压力 / 密度 / 速率 / 重建模式 + 网格 / 对比 */
 .liquify-row {
     display: block;
@@ -2174,18 +2171,14 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 20px;
     vertical-align: middle;
 }
-.liquify-tip {
-    margin-left: 4px;
-    color: #888;
-    font-size: 12px;
-    line-height: 22px;
-    vertical-align: middle;
-}
 
-/* 第三行：人脸识别液化（识别人脸 + 6 个五官滑块），默认收起，由第一行的「人脸优化」展开 */
-#liquify-face-toggle { position: relative; }
-/* 已识别到人脸：按钮右上角一个小圆点，收起时也能看出有人脸数据 */
-#liquify-face-toggle.has-face::after {
+/* 第三 / 四 / 五行：人脸识别液化（6 个五官滑块）与瘦腿 / 瘦手臂独立面板，
+   默认收起，分别由第一行的「人脸」「瘦腿」「瘦手臂」展开 */
+#liquify-face-toggle, #liquify-leg-toggle, #liquify-arm-toggle { position: relative; }
+/* 已识别到人脸 / 腿部 / 手臂：按钮右上角一个小圆点，收起时也能看出已有识别数据 */
+#liquify-face-toggle.has-face::after,
+#liquify-leg-toggle.has-shape::after,
+#liquify-arm-toggle.has-shape::after {
     content: '';
     position: absolute;
     top: 4px;
@@ -2195,15 +2188,17 @@ body.fullscreen #viewport { bottom: 0; }
     border-radius: 50%;
     background: #e8a200;
 }
-#liquify-face-toggle.on.has-face::after { display: none; }
-#liquify-face-row { white-space: normal; }
+#liquify-face-toggle.on.has-face::after,
+#liquify-leg-toggle.on.has-shape::after,
+#liquify-arm-toggle.on.has-shape::after { display: none; }
+#liquify-face-row, #liquify-leg-row, #liquify-arm-row { white-space: normal; }
 /* 重新识别进行中：图标在置灰的基础上再做一次轻微的亮度呼吸，一眼能看出在忙 */
-#liquify-face.busy .ico { animation: liquify-face-busy 0.9s ease-in-out infinite; }
+#liquify-face.busy .ico, #liquify-leg.busy .ico, #liquify-arm.busy .ico { animation: liquify-face-busy 0.9s ease-in-out infinite; }
 @keyframes liquify-face-busy {
     0%, 100% { opacity: 0.35; }
     50% { opacity: 1; }
 }
-#liquify-face-hint {
+#liquify-face-hint, #liquify-leg-hint, #liquify-arm-hint {
     margin-left: 6px;
     /* 提示行现在排在滑块 / 按钮前面：右侧也留一点间距，文字不要贴住后面的图标按钮 */
     margin-right: 6px;
@@ -2212,14 +2207,14 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 24px;
     vertical-align: middle;
 }
-#liquify-face-sliders {
+#liquify-face-sliders, #liquify-leg-sliders, #liquify-arm-sliders {
     display: inline;
     white-space: nowrap;
 }
 /* 每个滑块：名字 + 轨道 + 当前数值。固定宽度，避免拖动时操作条抖动 */
-.liquify-face-slider {
+.liquify-face-slider, .liquify-shape-slider {
     display: inline-block;
-    width: 146px;
+    width: 134px;
     margin-right: 6px;
     color: #555;
     font-size: 12px;
@@ -2227,16 +2222,22 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     white-space: nowrap;
 }
-.liquify-face-slider input[type="range"] {
-    width: 52px;
+.liquify-face-slider input[type="range"], .liquify-shape-slider input[type="range"] {
+    width: 44px;
     height: 24px;
     margin: 0 0 0 4px;
     vertical-align: middle;
     accent-color: #e8a200;
 }
+/* 未识别到的部位：滑块置灰不可调 */
+.liquify-shape-slider.disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+.liquify-shape-slider.disabled input[type="range"] { cursor: default; }
 /* 当前数值：固定宽度的数字框（等宽数字 + 水平居中），-100 ~ +100 都占同样宽度，
    拖动时数字在框内变化，操作条不会左右跳；0 / +35 / -100 都落在框的正中 */
-.liquify-face-val {
+.liquify-face-val, .liquify-shape-val {
     display: inline-block;
     box-sizing: border-box;
     width: 34px;
@@ -2253,9 +2254,10 @@ body.fullscreen #viewport { bottom: 0; }
     text-align: center;
     vertical-align: middle;
 }
-/* 非零的滑块加橙色，方便一眼看出哪些五官被改过 */
-.liquify-face-slider.changed { color: #b37400; font-weight: bold; }
-.liquify-face-slider.changed .liquify-face-val {
+/* 非零的滑块加橙色，方便一眼看出哪些五官 / 部位被改过 */
+.liquify-face-slider.changed, .liquify-shape-slider.changed { color: #b37400; font-weight: bold; }
+.liquify-face-slider.changed .liquify-face-val,
+.liquify-shape-slider.changed .liquify-shape-val {
     border-color: rgba(179, 116, 0, 0.4);
     background: #fff6e0;
     color: #b37400;
@@ -2304,7 +2306,7 @@ body.fullscreen #viewport { bottom: 0; }
     white-space: nowrap;
 }
 .retouch-field input[type="range"] {
-    width: 86px;
+    width: 64px;
     height: 24px;
     margin: 0 0 0 4px;
     vertical-align: middle;
@@ -2326,12 +2328,14 @@ body.fullscreen #viewport { bottom: 0; }
     width: 58px;
     height: 22px;
     margin-left: 4px;
-    padding: 0 2px;
+    /* 原生 select 文字默认贴底：压低行高并补一点下内边距，让文字和左侧标签垂直居中 */
+    padding: 0 2px 3px 4px;
     border: 1px solid rgba(0, 0, 0, 0.14);
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.72);
     color: #555;
     font-size: 12px;
+    line-height: 20px;
     vertical-align: middle;
 }
 .retouch-val {
@@ -2379,12 +2383,6 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 24px;
     vertical-align: middle;
 }
-.retouch-tip {
-    color: #999;
-    font-size: 11px;
-    line-height: 24px;
-    vertical-align: middle;
-}
 
 /* ===== 调色操作条 ===== */
 #grade-bar {
@@ -2400,7 +2398,24 @@ body.fullscreen #viewport { bottom: 0; }
     line-height: 0;
     vertical-align: middle;
 }
-/* 通透模式：四个单选按钮，同一时间只有一个高亮 */
+/* 风格行：由第一行「风格」按钮展开 / 收起，单选一套整体色彩风格；和通透模式一样同一时间只高亮一个 */
+#grade-style-row { line-height: 0; }
+.grade-style-group { display: inline-block; vertical-align: middle; }
+.grade-style-group > span:first-child {
+    display: inline-block;
+    height: 22px;
+    margin-right: 6px;
+    color: #777;
+    line-height: 22px;
+    vertical-align: middle;
+}
+.grade-style-group .grade-style-btn {
+    margin: 0 2px 0 0;
+    padding: 0 9px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+/* 通透模式：单选按钮，同一时间只有一个高亮 */
 .grade-mode-group { margin-right: 10px; }
 .grade-mode-group > span:first-child {
     display: inline-block;
@@ -2432,9 +2447,12 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
     vertical-align: middle;
 }
-#grade-region-row > #grade-region-hint {
+#grade-region-row,
+#grade-person-row { font-size: 0; }
+#grade-region-row > #grade-region-hint,
+#grade-person-row > #grade-person-hint {
     display: inline-block;
-    max-width: 260px;
+    max-width: 240px;
     overflow: hidden;
     color: #5a6b3a;
     font-size: 12px;
@@ -2443,12 +2461,37 @@ body.fullscreen #viewport { bottom: 0; }
     vertical-align: middle;
     white-space: nowrap;
 }
-#grade-region-row .retouch-field { margin-right: 4px; }
-#grade-region-row .retouch-field input[type="range"] { width: 64px; }
-/* 第三行：黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温（八个滑块，轨道略窄一点，
-   操作条总宽度仍和以前接近，窄窗口下不会把窗口撑开太多） */
-#grade-param-row .retouch-field { margin-right: 8px; }
-#grade-param-row .retouch-field input[type="range"] { width: 72px; }
+#grade-region-row .retouch-field,
+#grade-person-row .retouch-field { margin-right: 4px; }
+#grade-region-row .retouch-field input[type="range"],
+#grade-person-row .retouch-field input[type="range"] { width: 44px; }
+#grade-region-row .btn,
+#grade-person-row .btn { padding: 0 6px; }
+#grade-person-row .btn.primary {
+    padding: 0 9px;
+    font-weight: 600;
+}
+/* 第三行：黑场 / 白场 / 去灰 / 曲线 / 亮度 / 对比 / 饱和 / 色温（八个滑块，始终排在一行：
+   去掉标签之间的空白文本宽度、收紧间距和轨道，默认 1200 宽窗口下也能完整放下，不会折到第二行） */
+#grade-param-row {
+    font-size: 0;
+    white-space: nowrap;
+}
+#grade-param-row .retouch-field {
+    margin-right: 4px;
+    font-size: 12px;
+}
+#grade-param-row .retouch-field input[type="range"] { width: 54px; }
+/* 窗口更窄时进一步缩短轨道，尽量保持一行；再窄（<=970）才退回自然换行，避免内容溢出操作条 */
+@media (max-width: 1160px) {
+    #grade-param-row .retouch-field { margin-right: 2px; }
+    #grade-param-row .retouch-field input[type="range"] { width: 38px; }
+}
+@media (max-width: 970px) {
+    #grade-param-row { font-size: 12px; white-space: normal; }
+    #grade-param-row .retouch-field { margin-right: 4px; }
+    #grade-param-row .retouch-field input[type="range"] { width: 54px; }
+}
 /* 笔刷大小可以到 1200，数值框比通用的 28px 稍宽 */
 #grade-mask-size-val { width: 38px; }
 #grade-mask-strength-val { width: 32px; }
@@ -2515,10 +2558,10 @@ body.fullscreen #viewport { bottom: 0; }
 }
 /* 去偏色行尾：R / G / B 三个通道的最终调整量，可以直接拖动微调 */
 #grade-cast-row .grade-ch { margin-right: 4px; }
-#grade-cast-row .grade-ch input[type="range"] { width: 56px; }
+#grade-cast-row .grade-ch input[type="range"] { width: 44px; }
 #grade-cast-row .grade-ch .retouch-val { width: 44px; }
 #grade-cast-remove-row .retouch-field { margin-right: 4px; }
-#grade-cast-remove-row .retouch-field input[type="range"] { width: 62px; }
+#grade-cast-remove-row .retouch-field input[type="range"] { width: 48px; }
 #grade-cast-remove-row .grade-rm {
     display: inline-block;
     min-width: 16px;
@@ -2538,9 +2581,11 @@ body.fullscreen #viewport { bottom: 0; }
     font-size: 12px;
 }
 #grade-tone-size-val { width: 38px; }
-/* 打光行的撤销 / 清除是按钮，和滑块拉开一点距离，避免看起来像行尾文字 */
+/* 打光行：添加 / 撤销 / 清除是按钮，收紧字段和滑块宽度，多一个「添加光源」按钮也保持单行 */
+#grade-light-row .retouch-field { margin-right: 6px; }
+#grade-light-row .retouch-field input[type="range"] { width: 56px; }
 #grade-light-row .btn {
-    padding: 0 10px;
+    padding: 0 8px;
     background: rgba(255, 255, 255, 0.9);
     border-color: rgba(0, 0, 0, 0.24);
     font-size: 12px;
@@ -2549,12 +2594,13 @@ body.fullscreen #viewport { bottom: 0; }
 #grade-light-row select {
     height: 22px;
     margin-left: 4px;
-    padding: 0 2px;
+    padding: 0 2px 3px 4px;
     border: 1px solid rgba(0, 0, 0, 0.14);
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.72);
     color: #555;
     font-size: 12px;
+    line-height: 20px;
     vertical-align: middle;
 }
 #grade-light-row select:disabled {
@@ -2562,7 +2608,7 @@ body.fullscreen #viewport { bottom: 0; }
     cursor: default;
 }
 #grade-light-kind,
-#grade-light-shape { width: 82px; }
+#grade-light-shape { width: 74px; }
 #grade-light-edge-val { width: 32px; }
 #grade-light-angle-val { width: 38px; }
 
@@ -2589,4 +2635,3 @@ body.fullscreen #viewport { bottom: 0; }
 }
 #geometry-angle-val { width: 48px; }
 #geometry-distort-val { width: 40px; }
-#geometry-aspect { width: 74px; }

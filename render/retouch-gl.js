@@ -5,8 +5,9 @@
 //   1. 在 gamma 空间取亮度 Y，乘上皮肤蒙版（premultiplied）得到 (Y·m, m)；
 //      所有模糊都在「只统计皮肤」的归一化空间里做，除回来就是皮肤自己的局部基准，
 //      头发 / 背景不参与统计，不会把发丝晕成光晕。
-//   2. 三个半径都是**图像空间**的（按脸宽取百分比），再乘当前缩放换算到工作像素，
-//      所以同一张图在 25% / 100% / 200% 下量到的频带是同一条 —— 预览和导出一致：
+//   2. 三个半径都是**图像空间**的，按每个区域自己的宽度取百分比（脸用脸宽，补涂区域
+//      按区域自身短轴宽度），再乘当前缩放换算到工作像素，所以不同区域各用各的尺度，
+//      同一张图在 25% / 100% / 200% 下量到的频带仍是同一条 —— 预览和导出一致：
 //        rFine  = 0.3% 脸宽   ≈ 2px    毛孔 / 微纹理分界
 //        rSmall = 1.2% 脸宽   ≈ 8px    小斑点 / 粗糙度
 //        rMid   = 2.4% 脸宽   ≈ 16px   斑块 / 肤色不均 / 细纹（眼袋、法令纹、痘印）
@@ -19,10 +20,13 @@
 //        mid   = L(rSmall) - L(rMid)        斑块 / 细纹（8~16px）
 //      修正：dY = -m·[ (1-质感)·0.30·fine + 0.72·k·small + 0.62·k·mid ]
 //      不再额外放大高频 / 加 clarity，避免发丝和睫毛边缘出现白边 / 颗粒。
-//   4. 色度（gamma 空间 CbCr）：向大尺度肤色基准混合（半径同 rMid），把红一块 /
-//      黄一块的肤色不均匀掉，蒙版外与头发不改。
+//   4. 色度（gamma 空间 CbCr）：向本区域自己的大尺度肤色基准混合（半径同本区域 rMid），
+//      把红一块 / 黄一块的肤色不均匀掉，蒙版外与头发不改；不同区域（脸 / 手臂等）
+//      的基准互不混入，相邻皮肤不会互相串色。
 //   5. 暗部细结构保护：比大尺度皮肤基准暗很多的像素（发丝、睫毛、眉毛、鼻孔）
 //      自动收掉强度，进一步保住头发细节。
+//   6. 皮肤专属色调：去灰（先减青、再补黄 + 恢复色浓度）、红润（抬 Cr、微调 Cb 防泛黄）
+//      与提亮（中间调曲线 + 高光保护 + 色度补偿），只作用在皮肤蒙版内。
 //
 // 半径用小整数级别的降采样实现「连续」变化：level = ceil(log2(r / 12))，
 // 级内半径 r / 2^level 是实数，所以拖滑块不会跳档。预览和导出共用同一套 shader。
@@ -111,14 +115,37 @@ vec3 yccToRgb(float y, float cb, float cr) {
         y + 1.402 * (cr - 0.5),
         y - 0.344136 * (cb - 0.5) - 0.714136 * (cr - 0.5),
         y + 1.772 * (cb - 0.5));
+}
+
+// 提亮 / 压暗笔迹：在线性光里按亮度基准做幂次塑形，只改明暗不改色相。
+// skinW 是该区域自己的皮肤权重，LM 是该区域自己的大尺度亮度基准；非皮肤退化为逐像素。
+vec3 applyToneStroke(vec3 rgb, float tone, float skinW, float LM) {
+    if (abs(tone) <= 0.002) return rgb;
+    vec3 tl = srgbToLin(clamp(rgb, 0.0, 1.0));
+    float Lt = max(dot(tl, LUMA), 1e-4);
+    float lmLin = dot(srgbToLin(clamp(vec3(LM), 0.0, 1.0)), LUMA);
+    float base = mix(Lt, max(lmLin, 1e-4), clamp(skinW, 0.0, 1.0));
+    float e = tone > 0.0
+        ? 1.0 + 0.90 * tone
+        : 1.0 - 0.50 * tone;
+    float target = tone > 0.0
+        ? 1.0 - pow(max(1.0 - base, 0.0), e)
+        : pow(base, e);
+    float Lt2 = Lt + (target - base);
+    // 提亮不越过 1；压暗再深也留一点结构，不压成纯黑
+    Lt2 = tone > 0.0 ? min(Lt2, 1.0) : max(Lt2, Lt * 0.25);
+    tl *= clamp(Lt2 / Lt, 0.10, 4.0);
+    return clamp(linToSrgb(clamp(tl, 0.0, 1.0)), 0.0, 1.0);
 }`
 
-    // prep A：gamma 空间亮度 × 蒙版权重，以及蒙版权重本身（归一化用）
+    // prep A：gamma 空间亮度 × 本区域蒙版权重，以及蒙版权重本身（归一化用）
     const PREP_L = `#version 300 es
 precision highp float;
 precision highp int;
 uniform sampler2D uSource;
 uniform sampler2D uMask;
+uniform sampler2D uRegion;
+uniform float uRegionId;
 uniform vec2  uSrcOrigin;
 uniform vec2  uSrcSize;
 uniform float uFlipH;
@@ -132,16 +159,20 @@ void main() {
     vec2 uv = (p - uSrcOrigin) / uSrcSize;
     vec3 c = clamp(texture(uSource, uv).rgb, 0.0, 1.0);
     float m = texture(uMask, p / uImageSize).r;
+    float rid = floor(texture(uRegion, p / uImageSize).r * 255.0 + 0.5);
+    if (uRegionId > 0.5 && abs(rid - uRegionId) > 0.5) m = 0.0;
     float I = dot(c, W601);
     oColor = vec4(I * m, m, 0.0, 0.0);
 }`
 
-    // prep C：gamma 空间的 CbCr + 蒙版权重（匀肤用）
+    // prep C：gamma 空间的 CbCr + 本区域蒙版权重（匀肤用）
     const PREP_C = `#version 300 es
 precision highp float;
 precision highp int;
 uniform sampler2D uSource;
 uniform sampler2D uMask;
+uniform sampler2D uRegion;
+uniform float uRegionId;
 uniform vec2  uSrcOrigin;
 uniform vec2  uSrcSize;
 uniform float uFlipH;
@@ -154,6 +185,8 @@ void main() {
     vec2 uv = (p - uSrcOrigin) / uSrcSize;
     vec3 c = clamp(texture(uSource, uv).rgb, 0.0, 1.0);
     float m = texture(uMask, p / uImageSize).r;
+    float rid = floor(texture(uRegion, p / uImageSize).r * 255.0 + 0.5);
+    if (uRegionId > 0.5 && abs(rid - uRegionId) > 0.5) m = 0.0;
     oColor = vec4(cbOf(c) * m, crOf(c) * m, m, 0.0);
 }`
 
@@ -195,18 +228,20 @@ void main() {
     oColor = sum / max(n, 1.0);
 }`
 
-    // 合成：多尺度带通压平 + 色度匀肤 + 去油光 + 提亮压暗笔迹
+    // 区域合成：只写入当前区域拥有的像素（写到 skinOut 离屏目标），
+    // 每个区域单独走自己的基准和半径；色调 / 红润 / 去灰 / 提亮只作用在本区域皮肤内。
     const COMPOSE = `#version 300 es
 precision highp float;
 precision highp int;
 
 uniform sampler2D uSource;
-uniform sampler2D uRaw;       // 磨皮前的原图（不含去斑补丁），只给「看原图」/ 分屏左半边用
 uniform sampler2D uMask;
+uniform sampler2D uRegion;
+uniform float uRegionId;
 uniform sampler2D uBlurFine;  // (Y·m, m) 毛孔尺度
 uniform sampler2D uBlurSmall; // (Y·m, m) 粗糙 / 小斑点尺度
 uniform sampler2D uBlurMid;   // (Y·m, m) 斑块 / 细纹尺度
-uniform sampler2D uChromaTex; // (Cb·m, Cr·m, m) 大尺度肤色基准
+uniform sampler2D uChromaTex; // (Cb·m, Cr·m, m) 本区域大尺度肤色基准
 uniform vec2  uSrcOrigin;
 uniform vec2  uSrcSize;
 uniform vec2  uWorkSize;
@@ -216,11 +251,10 @@ uniform float uTexture;       // 质感 0-1（越高毛孔保留越多）
 uniform float uChroma;        // 匀肤 0-1
 uniform float uOil;           // 去油光 0-1
 uniform float uLimit;         // 修正限幅（相对亮度）
-uniform int   uIdentity;
-uniform int   uShowMask;
-uniform int   uSplit;
-uniform float uSplitX;
-uniform sampler2D uTone;      // 提亮 / 压暗笔迹（0.5 = 不变，>0.5 提亮，<0.5 压暗）
+uniform float uSkinGray;      // 皮肤去灰 0-1
+uniform float uSkinRosy;      // 皮肤红润 0-1
+uniform float uSkinLift;      // 皮肤提亮 0-1
+uniform sampler2D uTone;      // 提亮 / 压暗笔迹
 
 out vec4 oColor;
 ${VIEW_PRELUDE}
@@ -229,26 +263,18 @@ ${COLOR_PRELUDE}
 void main() {
     vec2 p = viewPoint(gl_FragCoord.xy, uFlipH);
     if (p.x < 0.0) discard;
+    float rid = floor(texture(uRegion, p / uImageSize).r * 255.0 + 0.5);
+    if (abs(rid - uRegionId) > 0.5) discard;
+    float m0 = texture(uMask, p / uImageSize).r;
+    if (!(m0 > 0.0)) discard;
+
     vec2 uv = (p - uSrcOrigin) / uSrcSize;
     vec4 src = texture(uSource, uv);
-    // 「看原图」和分屏左半边要的是真正的原图：去斑补丁也还没贴上的样子
-    bool rawSide = (uIdentity == 1) ||
-        (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x);
-    vec3 raw = src.rgb;
-    if (uIdentity == 1 || uSplit == 1) raw = texture(uRaw, uv).rgb;
-    float m0 = texture(uMask, p / uImageSize).r;
-    // 提亮 / 压暗是独立的一层，不依赖皮肤蒙版（发丝、背景的阴影也能塑形）
-    float tone = clamp((texture(uTone, p / uImageSize).r * 255.0 - 128.0) / 127.0, -1.0, 1.0);
-    if (m0 <= 0.0 && abs(tone) < 0.002) {
-        oColor = vec4(rawSide ? raw : src.rgb, src.a);
-        return;
-    }
-
     vec2 wuv = gl_FragCoord.xy / uWorkSize;
     vec3 srcC = clamp(src.rgb, 0.0, 1.0);
     float Y = dot(srcC, W601);
 
-    // 三个尺度的皮肤基准（加权平均后除回蒙版权重）
+    // 本区域三个尺度的皮肤基准（加权平均后除回蒙版权重）
     vec4 bf = texture(uBlurFine, wuv);
     vec4 bs = texture(uBlurSmall, wuv);
     vec4 bm = texture(uBlurMid, wuv);
@@ -256,8 +282,7 @@ void main() {
     float LS = bs.r / max(bs.g, 0.002);
     float LM = bm.r / max(bm.g, 0.002);
 
-    // 深色细节保护：睫毛、眉毛、发丝、鼻孔这些「比大尺度皮肤基准暗很多」的细结构，
-    // 一磨就糊成一片。按相对暗度把这一点的强度收掉；痘印 / 色斑通常没这么暗。
+    // 深色细节保护：睫毛、眉毛、发丝、鼻孔这些「比大尺度皮肤基准暗很多」的细结构
     float dark = clamp((LM - Y) / max(LM, 0.02), 0.0, 1.0);
     float m = m0 * (1.0 - smoothstep(0.62, 0.82, dark));
 
@@ -273,14 +298,11 @@ void main() {
         - ${CFG.BAND_SMALL} * k * fSmall
         - ${CFG.BAND_MID} * k * fMid);
 
-    // 相对亮度限幅：强边缘 / 蒙版边缘即使有少量漏网，也不会被推成亮边或黑洞
     float lim = uLimit * max(Y, 0.02);
     dY = lim * tanh(dY / lim);
-
     float y2 = clamp(Y + dY, 0.0, 1.0);
 
-    // 匀肤：向大尺度肤色基准混合，只匀掉细碎的偏红 / 偏黄 / 不均；
-    // 大尺度肤色渐变（腮红、修容）本身就在基准里，不会被抹平。
+    // 匀肤：向本区域自己的大尺度肤色基准混合，只匀掉细碎的偏红 / 偏黄 / 不均
     vec4 ct = texture(uChromaTex, wuv);
     vec2 cbase = clamp(vec2(ct.r, ct.g) / max(ct.b, 0.002), 0.0, 1.0);
     vec2 csrc = vec2(cbOf(srcC), crOf(srcC));
@@ -292,29 +314,112 @@ void main() {
     float hi = smoothstep(0.70, 0.96, yg);
     rgb *= 1.0 - clamp(uOil, 0.0, 1.0) * m * hi * 0.30;
 
-    // 提亮 / 压暗：在大尺度皮肤光照（低频）上做幂次塑形，再把同样的差值
-    // 加回每个像素，最后让 RGB 同比缩放。
-    if (abs(tone) > 0.002) {
-        vec3 tl = srgbToLin(clamp(rgb, 0.0, 1.0));
-        float Lt = max(dot(tl, LUMA), 1e-4);
-        // 只在皮肤内部用低频基准；背景 / 头发没有稳定的蒙版基准，退回逐像素
-        float skinW = smoothstep(0.20, 0.65, bm.g) * smoothstep(0.0, 0.5, m0);
-        float lmLin = dot(srgbToLin(clamp(vec3(LM), 0.0, 1.0)), LUMA);
-        float base = mix(Lt, max(lmLin, 1e-4), skinW);
-        float e = tone > 0.0
-            ? 1.0 + 0.90 * tone
-            : 1.0 - 0.50 * tone;
-        float target = tone > 0.0
-            ? 1.0 - pow(max(1.0 - base, 0.0), e)
-            : pow(base, e);
-        float Lt2 = Lt + (target - base);
-        // 提亮不越过 1；压暗再深也留一点结构，不压成纯黑
-        Lt2 = tone > 0.0 ? min(Lt2, 1.0) : max(Lt2, Lt * 0.25);
-        tl *= clamp(Lt2 / Lt, 0.10, 4.0);
-        rgb = clamp(linToSrgb(clamp(tl, 0.0, 1.0)), 0.0, 1.0);
+    // ===== 皮肤专属色调：去灰 / 红润 / 提亮 =====
+    // 不直接把 RGB 整体加亮 / 加白；在 YCbCr 里先做色偏修正与色浓度恢复，再做
+    // 带高光保护的亮度曲线与色度补偿，尽量保留皮肤层次、纹理和血色。
+    float sg = clamp(uSkinGray, 0.0, 1.0);
+    float sr = clamp(uSkinRosy, 0.0, 1.0);
+    float sl = clamp(uSkinLift, 0.0, 1.0);
+    if ((sg + sr + sl) > 0.0001) {
+        float y1 = dot(rgb, W601);
+        float cb = cbOf(rgb);
+        float cr = crOf(rgb);
+        float mid = smoothstep(0.08, 0.28, y1) * (1.0 - smoothstep(0.84, 0.98, y1));
+        // 去灰：皮肤灰别乱忙，先减青（抬 Cr），再补黄（压 Cb）；同时恢复灰暗皮肤的色浓度
+        if (sg > 0.0001) {
+            float cmag = length(vec2(cb - 0.5, cr - 0.5));
+            float dull = 1.0 - smoothstep(0.045, 0.16, cmag);
+            float kk = sg * m * mid;
+            float crRoom = 1.0 - smoothstep(0.66, 0.84, cr);
+            float cbRoom = smoothstep(0.28, 0.36, cb);
+            cr += kk * (0.045 + 0.035 * dull) * crRoom;       // 先减青
+            cb -= kk * (0.020 + 0.022 * dull) * cbRoom;       // 再补黄
+            vec2 cv = vec2(cb - 0.5, cr - 0.5) * (1.0 + kk * (0.10 + 0.34 * dull));
+            cb = 0.5 + cv.x;
+            cr = 0.5 + cv.y;
+            // 暗沉中间调轻提一点，并保留局部层次（避免去灰后变成一片平亮）
+            float liftW = smoothstep(0.10, 0.34, y1) * (1.0 - smoothstep(0.82, 0.98, y1));
+            y1 += kk * liftW * (0.035 + 0.045 * (1.0 - y1));
+            y1 += kk * 0.025 * clamp((y1 - LM) / max(LM, 0.02), -1.0, 1.0);
+        }
+        // 红润：加红润、气色旺，直出人像不泛黄——抬 Cr 为主，Cb 轻拉回粉红，不往黄走
+        if (sr > 0.0001) {
+            float kk = sr * m * mid;
+            float crRoom = 1.0 - smoothstep(0.70, 0.86, cr);
+            cr += kk * 0.070 * crRoom;
+            cb += kk * 0.024 * (0.5 - cb);
+            y1 += kk * 0.012;
+        }
+        // 提亮：中间调曲线 + 高光保护 + 色度补偿；越接近高光收得越紧，避免死白 / 失血
+        if (sl > 0.0001) {
+            float kk = sl * m;
+            float liftW = smoothstep(0.03, 0.26, y1) * (1.0 - smoothstep(0.84, 0.995, y1));
+            float dY = kk * liftW * (1.0 - y1) * (0.16 + 0.10 * (1.0 - y1));
+            y1 = min(1.0, y1 + dY);
+            float cScale = 1.0 + kk * min(dY / max(y1, 0.15), 0.18) * 0.85;
+            vec2 cv = vec2(cb - 0.5, cr - 0.5) * cScale;
+            cb = 0.5 + cv.x;
+            cr = 0.5 + cv.y;
+            cr += kk * dY * 0.18;
+        }
+        cb = clamp(cb, 0.20, 0.82);
+        cr = clamp(cr, 0.15, 0.90);
+        y1 = clamp(y1, 0.0, 1.0);
+        rgb = clamp(yccToRgb(y1, cb, cr), 0.0, 1.0);
     }
 
-    vec3 outColor = rgb;
+    // 提亮 / 压暗笔迹：只改明暗，使用本区域自己的低频基准
+    float tone = clamp((texture(uTone, p / uImageSize).r * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+    if (abs(tone) > 0.002) {
+        float skinW = smoothstep(0.20, 0.65, bm.g) * smoothstep(0.0, 0.5, m0);
+        rgb = applyToneStroke(rgb, tone, skinW, LM);
+    }
+    oColor = vec4(rgb, 1.0);
+}`
+
+    // 最终合成 / 显示：皮肤区域取各区域写好的结果，非皮肤用原图 + 独立明暗笔迹；
+    // 再套「看原图」、分屏和范围预览，导出和预览共用同一套逻辑。
+    const PRESENT = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSource;
+uniform sampler2D uRaw;
+uniform sampler2D uMask;
+uniform sampler2D uRegion;
+uniform sampler2D uSkinOut;
+uniform sampler2D uTone;
+uniform vec2  uSrcOrigin;
+uniform vec2  uSrcSize;
+uniform vec2  uWorkSize;
+uniform float uFlipH;
+uniform int   uIdentity;
+uniform int   uShowMask;
+uniform int   uSplit;
+uniform float uSplitX;
+
+out vec4 oColor;
+${VIEW_PRELUDE}
+${COLOR_PRELUDE}
+
+void main() {
+    vec2 p = viewPoint(gl_FragCoord.xy, uFlipH);
+    if (p.x < 0.0) discard;
+    vec2 uv = (p - uSrcOrigin) / uSrcSize;
+    vec4 src = texture(uSource, uv);
+    vec3 raw = src.rgb;
+    if (uIdentity == 1 || uSplit == 1) raw = texture(uRaw, uv).rgb;
+    float m0 = texture(uMask, p / uImageSize).r;
+    float rid = floor(texture(uRegion, p / uImageSize).r * 255.0 + 0.5);
+    vec2 wuv = gl_FragCoord.xy / uWorkSize;
+    vec3 outColor = src.rgb;
+    if (rid > 0.5 && m0 > 0.0) {
+        outColor = texture(uSkinOut, wuv).rgb;
+    } else {
+        // 非皮肤 / 蒙版外：只套独立笔迹（如果有）
+        float tone = clamp((texture(uTone, p / uImageSize).r * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+        if (abs(tone) > 0.002) outColor = applyToneStroke(outColor, tone, 0.0, 0.0);
+    }
     if (uIdentity == 1) outColor = raw;
     if (uShowMask == 1) outColor = mix(outColor, vec3(0.10, 0.92, 0.36), m0 * 0.42);
     if (uSplit == 1 && gl_FragCoord.x < uSplitX * uWorkSize.x) outColor = raw;
@@ -392,13 +497,30 @@ void main() {
         return { fine: fine, small: small, mid: mid }
     }
 
-    // 导出用：同一套图像空间半径，给大脸设个上限避免瓦片 halo 过大
+    // 导出用：同一套图像空间半径（下限和预览一致，小区域也能用上自己的小半径），
+    // 给大脸设个上限避免瓦片 halo 过大
     function exportRadii(baseW, blob) {
         const b = blob > 0 ? blob : 1
-        const mid = Math.min(Math.max(10, baseW * CFG.R_MID * b), 160)
-        const small = Math.min(Math.max(4, baseW * CFG.R_SMALL * b), Math.max(4, mid * 0.5))
-        const fine = Math.min(Math.max(1, baseW * CFG.R_FINE), Math.max(1, small * 0.5))
+        const mid = Math.min(Math.max(1, baseW * CFG.R_MID * b), 160)
+        const small = Math.min(Math.max(0.5, baseW * CFG.R_SMALL * b), Math.max(0.5, mid * 0.5))
+        const fine = Math.min(Math.max(0.5, baseW * CFG.R_FINE), Math.max(0.5, small * 0.5))
         return { fine: fine, small: small, mid: mid }
+    }
+
+    // 每个区域用自己的宽度换算半径：脸用脸宽，补涂区域用区域自身短轴宽度。
+    function buildRegionJobs(regions, view, mode, workW, workH, blob) {
+        const jobs = []
+        const list = regions || []
+        for (const r of list) {
+            if (!r || !(r.id > 0)) continue
+            const bw = Number(r.baseW) > 0 ? Number(r.baseW) : 0
+            if (!(bw > 0)) continue
+            const radii = mode === 1
+                ? exportRadii(bw, blob)
+                : previewRadii(bw, view.scale, workW, workH, blob)
+            jobs.push({ id: r.id | 0, radii: radii })
+        }
+        return jobs
     }
 
     function create(canvas) {
@@ -420,6 +542,7 @@ void main() {
                 down: twgl.createProgramInfo(gl, [VERT, DOWN]),
                 blur: twgl.createProgramInfo(gl, [VERT, BLUR]),
                 compose: twgl.createProgramInfo(gl, [VERT, COMPOSE]),
+                present: twgl.createProgramInfo(gl, [VERT, PRESENT]),
             }
         } catch (e) { programs = null }
         if (!programs) return null
@@ -445,12 +568,13 @@ void main() {
             rawTex = null
             rawKey = ''
             maskTex = null
+            regionTex = null
             toneTex = null
             toneW = 0
             toneH = 0
             neutralToneTex = null
-            targets = null
-            targetKey = ''
+            clearTargetCache()
+            skinOutTarget = null
         })
 
         // ===== 源纹理（可见区域 + halo） =====
@@ -556,6 +680,61 @@ void main() {
             maskVersion++
         }
 
+        // ===== 区域归属纹理（R8，0 = 无，1..N = 脸 / 补涂区域编号） =====
+        // 必须用 NEAREST：区域编号不能插值。与蒙版同尺寸，上传矩形和蒙版一起更新。
+        let regionTex = null
+        let regionW = 0, regionH = 0
+
+        function uploadRegions(data, w, h, rect) {
+            if (!data || !w || !h) return
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+            if (!regionTex || regionW !== w || regionH !== h) {
+                if (regionTex) gl.deleteTexture(regionTex)
+                regionTex = gl.createTexture()
+                gl.bindTexture(gl.TEXTURE_2D, regionTex)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, data)
+                regionW = w
+                regionH = h
+                return
+            }
+            gl.bindTexture(gl.TEXTURE_2D, regionTex)
+            if (!rect) {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.UNSIGNED_BYTE, data)
+                return
+            }
+            const x0 = Math.max(0, Math.floor(rect.x0))
+            const y0 = Math.max(0, Math.floor(rect.y0))
+            const x1 = Math.min(w, Math.ceil(rect.x1))
+            const y1 = Math.min(h, Math.ceil(rect.y1))
+            const rw = x1 - x0, rh = y1 - y0
+            if (rw <= 0 || rh <= 0) return
+            const scratch = new Uint8Array(rw * rh)
+            for (let y = 0; y < rh; y++) {
+                const src = (y0 + y) * w + x0
+                scratch.set(data.subarray(src, src + rw), y * rw)
+            }
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, rw, rh, gl.RED, gl.UNSIGNED_BYTE, scratch)
+        }
+
+        let zeroRegionTex = null
+        function ensureZeroRegion() {
+            if (regionTex) return regionTex
+            if (!zeroRegionTex) {
+                zeroRegionTex = gl.createTexture()
+                gl.bindTexture(gl.TEXTURE_2D, zeroRegionTex)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]))
+            }
+            return zeroRegionTex
+        }
+
         // ===== 提亮 / 压暗笔迹纹理 =====
         // 与蒙版同一种 R8 纹理，但值是「中性 128 ± 笔迹强度」。
         let toneTex = null
@@ -613,8 +792,10 @@ void main() {
         }
 
         // ===== 中间纹理 =====
-        let targets = null
-        let targetKey = ''
+        // 不同区域的半径级别可能不同，按 key 缓存各自的一组目标纹理，避免每帧反复创建。
+        const targetCache = new Map()
+        const targetOrder = []
+        let skinOutTarget = null
 
         function freeTargets(t) {
             if (!t) return
@@ -624,15 +805,22 @@ void main() {
                 delTarget(t.pairs[name].a)
                 delTarget(t.pairs[name].b)
             }
+            t.A.length = 0
+            t.C.length = 0
+            t.pairs = {}
+        }
+
+        function clearTargetCache() {
+            for (const t of targetCache.values()) freeTargets(t)
+            targetCache.clear()
+            targetOrder.length = 0
         }
 
         // 各尺度模糊链各自占一组乒乓对，否则落在同一降采样级别时会互相覆盖
         function ensureTargets(w, h, LL, lvF, lvS, lvM) {
             const key = w + 'x' + h + '|' + LL + '|' + lvF + '|' + lvS + '|' + lvM
-            if (targets && targetKey === key) return targets
-            freeTargets(targets)
-            targets = null
-            targetKey = ''
+            const hit = targetCache.get(key)
+            if (hit) return hit
 
             const dim = (l) => [
                 Math.max(1, Math.round(w / Math.pow(2, l))),
@@ -666,9 +854,22 @@ void main() {
                 freeTargets(t)
                 return null
             }
-            targets = t
-            targetKey = key
+            targetCache.set(key, t)
+            targetOrder.push(key)
+            while (targetOrder.length > 16) {
+                const oldKey = targetOrder.shift()
+                const old = targetCache.get(oldKey)
+                if (old) freeTargets(old)
+                targetCache.delete(oldKey)
+            }
             return t
+        }
+
+        function ensureSkinOut(w, h) {
+            if (skinOutTarget && skinOutTarget.w === w && skinOutTarget.h === h) return skinOutTarget
+            if (skinOutTarget) delTarget(skinOutTarget)
+            skinOutTarget = makeTarget(gl, w, h, fmt)
+            return skinOutTarget
         }
 
         // ===== 渲染 =====
@@ -729,84 +930,147 @@ void main() {
         }
 
         // workW/H：当前渲染目标尺寸；mode=1 时 p = tileOrigin + px
-        // radii：{ fine, small, mid }，已经是工作像素（屏幕像素 / 瓦片像素）
-        function run(view, mode, flipH, tileOrigin, workW, workH, radii, params, outFbo) {
+        // jobs：每个区域 { id, radii }，radii 已经是工作像素（屏幕像素 / 瓦片像素）
+        function run(view, mode, flipH, tileOrigin, workW, workH, jobs, params, outFbo) {
             if (lost || !sourceTex || !maskTex) return false
-            const lvF = levelFor(radii.fine)
-            const lvS = levelFor(radii.small)
-            const lvM = levelFor(radii.mid)
-            const LL = Math.max(lvF.L, lvS.L, lvM.L)
-            // 半径必须单调（fine ≤ small ≤ mid），否则频带会反过来
-            if (lvF.L > lvS.L || lvS.L > lvM.L) return false
-            const t = ensureTargets(workW, workH, LL, lvF.L, lvS.L, lvM.L)
-            if (!t) return false
+            const outTarget = ensureSkinOut(workW, workH)
+            if (!outTarget) return false
+            const regTex = ensureZeroRegion()
+            const regionList = jobs || []
 
-            // ---- prep ----
-            bindTarget(t.A[0])
-            gl.useProgram(programs.prepL.program)
-            twgl.setUniforms(programs.prepL, {
-                uSource: sourceTex,
-                uMask: maskTex,
-                uSrcOrigin: srcOrigin,
-                uSrcSize: srcSize,
-            })
-            setViewUniforms(programs.prepL, view, mode, flipH, tileOrigin, workW, workH)
-            gl.drawArrays(gl.TRIANGLES, 0, 3)
-
-            bindTarget(t.C[0])
-            gl.useProgram(programs.prepC.program)
-            twgl.setUniforms(programs.prepC, {
-                uSource: sourceTex,
-                uMask: maskTex,
-                uSrcOrigin: srcOrigin,
-                uSrcSize: srcSize,
-            })
-            setViewUniforms(programs.prepC, view, mode, flipH, tileOrigin, workW, workH)
-            gl.drawArrays(gl.TRIANGLES, 0, 3)
-
-            // ---- 金字塔 ----
-            for (let l = 1; l <= LL; l++) {
-                down(t.A[l - 1], t.A[l])
-                down(t.C[l - 1], t.C[l])
-            }
-
-            // ---- 三个尺度的皮肤基准（各自一条链，互不覆盖） ----
-            const bF = blur2(t.A[lvF.L], t.pairs.fine.a, t.pairs.fine.b, lvF.r)
-            const bS = blur2(t.A[lvS.L], t.pairs.small.a, t.pairs.small.b, lvS.r)
-            const bM = blur2(t.A[lvM.L], t.pairs.mid.a, t.pairs.mid.b, lvM.r)
-            // ---- 色度：用斑块层的大尺度做肤色基准 ----
-            const chroma = blur2(t.C[lvM.L], t.pairs.chroma.a, t.pairs.chroma.b, lvM.r)
+            // 清空皮肤结果目标，只让各区域写入自己拥有的像素
+            bindTarget(outTarget)
+            gl.clearColor(0, 0, 0, 0)
+            gl.clear(gl.COLOR_BUFFER_BIT)
 
             const k = clamp01(params.strength)
             const kEff = k > 0 ? Math.pow(k, CFG.STRENGTH_EXP) : 0
             const tex = clamp01(params.texture)
+            const neutralTone = ensureNeutralTone()
 
-            // ---- 合成 ----
+            // 先算好本帧各区域用到的降采样级别，并释放本帧用不到的缓存目标，
+            // 避免缩放 / 切换时缓存多套大纹理把显存撑爆。
+            const prepared = []
+            const neededKeys = new Set()
+            for (let ji = 0; ji < regionList.length; ji++) {
+                const job = regionList[ji]
+                if (!job || !(job.id > 0) || !job.radii) continue
+                const radii = job.radii
+                const lvF = levelFor(radii.fine)
+                const lvS = levelFor(radii.small)
+                const lvM = levelFor(radii.mid)
+                const LL = Math.max(lvF.L, lvS.L, lvM.L)
+                // 半径必须单调（fine ≤ small ≤ mid），否则频带会反过来
+                if (lvF.L > lvS.L || lvS.L > lvM.L) continue
+                const key = workW + 'x' + workH + '|' + LL + '|' + lvF.L + '|' + lvS.L + '|' + lvM.L
+                neededKeys.add(key)
+                prepared.push({ job: job, radii: radii, lvF: lvF, lvS: lvS, lvM: lvM, LL: LL, key: key })
+            }
+            for (const key of Array.from(targetCache.keys())) {
+                if (neededKeys.has(key)) continue
+                const old = targetCache.get(key)
+                if (old) freeTargets(old)
+                targetCache.delete(key)
+                const idx = targetOrder.indexOf(key)
+                if (idx >= 0) targetOrder.splice(idx, 1)
+            }
+
+            for (let ji = 0; ji < prepared.length; ji++) {
+                const pj = prepared[ji]
+                const job = pj.job
+                const lvF = pj.lvF
+                const lvS = pj.lvS
+                const lvM = pj.lvM
+                const LL = pj.LL
+                const t = ensureTargets(workW, workH, LL, lvF.L, lvS.L, lvM.L)
+                if (!t) return false
+
+                // ---- prep：只统计这个区域自己的蒙版像素 ----
+                bindTarget(t.A[0])
+                gl.useProgram(programs.prepL.program)
+                twgl.setUniforms(programs.prepL, {
+                    uSource: sourceTex,
+                    uMask: maskTex,
+                    uRegion: regTex,
+                    uRegionId: job.id,
+                    uSrcOrigin: srcOrigin,
+                    uSrcSize: srcSize,
+                })
+                setViewUniforms(programs.prepL, view, mode, flipH, tileOrigin, workW, workH)
+                gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+                bindTarget(t.C[0])
+                gl.useProgram(programs.prepC.program)
+                twgl.setUniforms(programs.prepC, {
+                    uSource: sourceTex,
+                    uMask: maskTex,
+                    uRegion: regTex,
+                    uRegionId: job.id,
+                    uSrcOrigin: srcOrigin,
+                    uSrcSize: srcSize,
+                })
+                setViewUniforms(programs.prepC, view, mode, flipH, tileOrigin, workW, workH)
+                gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+                // ---- 该区域自己的金字塔 + 三个尺度 + 色度基准 ----
+                for (let l = 1; l <= LL; l++) {
+                    down(t.A[l - 1], t.A[l])
+                    down(t.C[l - 1], t.C[l])
+                }
+                const bF = blur2(t.A[lvF.L], t.pairs.fine.a, t.pairs.fine.b, lvF.r)
+                const bS = blur2(t.A[lvS.L], t.pairs.small.a, t.pairs.small.b, lvS.r)
+                const bM = blur2(t.A[lvM.L], t.pairs.mid.a, t.pairs.mid.b, lvM.r)
+                const chroma = blur2(t.C[lvM.L], t.pairs.chroma.a, t.pairs.chroma.b, lvM.r)
+
+                // ---- 合成该区域，写入共享皮肤结果目标（像素归属由区域 id 过滤） ----
+                bindTarget(outTarget)
+                gl.useProgram(programs.compose.program)
+                twgl.setUniforms(programs.compose, {
+                    uSource: sourceTex,
+                    uMask: maskTex,
+                    uRegion: regTex,
+                    uRegionId: job.id,
+                    uTone: toneTex || neutralTone,
+                    uBlurFine: bF.tex,
+                    uBlurSmall: bS.tex,
+                    uBlurMid: bM.tex,
+                    uChromaTex: chroma.tex,
+                    uSrcOrigin: srcOrigin,
+                    uSrcSize: srcSize,
+                    uStrength: kEff,
+                    uTexture: tex,
+                    uChroma: clamp01(params.chroma),
+                    uOil: clamp01(params.oil),
+                    uLimit: CFG.CORR_LIMIT,
+                    uSkinGray: clamp01(params.skinGray),
+                    uSkinRosy: clamp01(params.skinRosy),
+                    uSkinLift: clamp01(params.skinLift),
+                })
+                setViewUniforms(programs.compose, view, mode, flipH, tileOrigin, workW, workH)
+                gl.drawArrays(gl.TRIANGLES, 0, 3)
+            }
+
+            // ---- 最终显示 / 输出：皮肤区域取结果，其余保留原图与独立明暗笔迹 ----
             gl.bindFramebuffer(gl.FRAMEBUFFER, outFbo || null)
             gl.viewport(0, 0, workW, workH)
-            gl.useProgram(programs.compose.program)
-            twgl.setUniforms(programs.compose, {
+            gl.clearColor(0, 0, 0, 0)
+            gl.clear(gl.COLOR_BUFFER_BIT)
+            gl.useProgram(programs.present.program)
+            twgl.setUniforms(programs.present, {
                 uSource: sourceTex,
                 uRaw: rawTex || sourceTex,
                 uMask: maskTex,
-                uTone: toneTex || ensureNeutralTone(),
-                uBlurFine: bF.tex,
-                uBlurSmall: bS.tex,
-                uBlurMid: bM.tex,
-                uChromaTex: chroma.tex,
+                uRegion: regTex,
+                uSkinOut: outTarget.tex,
+                uTone: toneTex || neutralTone,
                 uSrcOrigin: srcOrigin,
                 uSrcSize: srcSize,
-                uStrength: kEff,
-                uTexture: tex,
-                uChroma: clamp01(params.chroma),
-                uOil: clamp01(params.oil),
-                uLimit: CFG.CORR_LIMIT,
                 uIdentity: params.identity ? 1 : 0,
                 uShowMask: params.showMask ? 1 : 0,
                 uSplit: params.split ? 1 : 0,
                 uSplitX: params.splitX || 0.5,
             })
-            setViewUniforms(programs.compose, view, mode, flipH, tileOrigin, workW, workH)
+            setViewUniforms(programs.present, view, mode, flipH, tileOrigin, workW, workH)
             gl.drawArrays(gl.TRIANGLES, 0, 3)
             return true
         }
@@ -818,10 +1082,14 @@ void main() {
             if (canvas.width !== vw) canvas.width = vw
             if (canvas.height !== vh) canvas.height = vh
 
-            const baseW = view.faceW || Math.min(view.W, view.H) * 0.5
-            const radii = previewRadii(baseW, view.scale, vw, vh, params.blobScale)
+            const jobs = buildRegionJobs(params.regions, view, 0, vw, vh, params.blobScale)
             // 三条模糊链各跑两遍（H+V ×2），halo 要盖住最大一级模糊的支撑范围
-            const pad = Math.ceil(radii.mid * 3 + radii.small * 2) + 16
+            let maxMid = 1, maxSmall = 0.5
+            for (const job of jobs) {
+                if (job.radii.mid > maxMid) maxMid = job.radii.mid
+                if (job.radii.small > maxSmall) maxSmall = job.radii.small
+            }
+            const pad = Math.ceil(maxMid * 3 + maxSmall * 2) + 16
 
             // 可见图像矩形 + halo
             const cosA = Math.cos(-view.angle), sinA = Math.sin(-view.angle)
@@ -859,11 +1127,17 @@ void main() {
             gl.viewport(0, 0, vw, vh)
             gl.clearColor(0, 0, 0, 0)
             gl.clear(gl.COLOR_BUFFER_BIT)
-            return run(view, 0, vh, [0, 0], vw, vh, radii, params, null)
+            return run(view, 0, vh, [0, 0], vw, vh, jobs, params, null)
         }
 
-        async function exportFull(srcCanvas, mask, maskW, maskH, tone, params, faceW, onProgress) {
+        async function exportFull(srcCanvas, m, tone, params, onProgress) {
             if (lost) return null
+            const mask = m && m.data ? m.data : null
+            const maskW = m ? m.width : 0
+            const maskH = m ? m.height : 0
+            const regionData = m && m.region ? m.region : null
+            const regionList = (params && params.regions) || (m && m.regions) || []
+            if (!mask || !maskW || !maskH) return null
             const W = srcCanvas.width, H = srcCanvas.height
             const out = document.createElement('canvas')
             out.width = W
@@ -876,11 +1150,18 @@ void main() {
             const exGl = ex.gl
 
             ex.uploadMask(mask, maskW, maskH, null)
+            if (regionData) ex.uploadRegions(regionData, maskW, maskH, null)
             if (tone && tone.data) ex.uploadTone(tone.data, tone.width, tone.height, null)
 
-            const baseW = faceW || Math.min(W, H) * 0.5
-            const radii = exportRadii(baseW, params.blobScale)
-            const halo = Math.ceil(radii.mid * 3 + radii.small * 2) + CFG.EXPORT_HALO
+            let maxMid = 1, maxSmall = 0.5
+            for (const r of regionList) {
+                const bw = r && Number(r.baseW) > 0 ? Number(r.baseW) : 0
+                if (!(bw > 0)) continue
+                const rr = exportRadii(bw, params.blobScale)
+                if (rr.mid > maxMid) maxMid = rr.mid
+                if (rr.small > maxSmall) maxSmall = rr.small
+            }
+            const halo = Math.ceil(maxMid * 3 + maxSmall * 2) + CFG.EXPORT_HALO
             const T = CFG.EXPORT_TILE
             const cols = Math.ceil(W / T)
             const rows = Math.ceil(H / T)
@@ -889,7 +1170,7 @@ void main() {
 
             const view = {
                 W: W, H: H, canvasW: 0, canvasH: 0,
-                centerX: 0, centerY: 0, scale: 1, angle: 0, faceW: baseW,
+                centerX: 0, centerY: 0, scale: 1, angle: 0,
             }
 
             for (let ty = 0; ty < H; ty += T) {
@@ -915,11 +1196,15 @@ void main() {
 
                     view.canvasW = ww
                     view.canvasH = wh
-                    const ok = ex.run(view, 1, wh, [wx0, wy0], ww, wh, radii, {
+                    const jobs = buildRegionJobs(regionList, view, 1, ww, wh, params.blobScale)
+                    const ok = ex.run(view, 1, wh, [wx0, wy0], ww, wh, jobs, {
                         strength: params.strength,
                         texture: params.texture,
                         chroma: params.chroma,
                         oil: params.oil,
+                        skinGray: params.skinGray,
+                        skinRosy: params.skinRosy,
+                        skinLift: params.skinLift,
                         identity: false,
                         showMask: false,
                         split: false,
@@ -943,13 +1228,13 @@ void main() {
             try {
                 if (sourceTex) gl.deleteTexture(sourceTex)
                 if (maskTex) gl.deleteTexture(maskTex)
+                if (regionTex) gl.deleteTexture(regionTex)
+                if (zeroRegionTex) gl.deleteTexture(zeroRegionTex)
                 if (toneTex) gl.deleteTexture(toneTex)
                 if (neutralToneTex) gl.deleteTexture(neutralToneTex)
-                if (targets) {
-                    freeTargets(targets)
-                    targets = null
-                    targetKey = ''
-                }
+                clearTargetCache()
+                if (skinOutTarget) delTarget(skinOutTarget)
+                skinOutTarget = null
                 const lose = gl.getExtension('WEBGL_lose_context')
                 if (lose) lose.loseContext()
             } catch (e) { /* 忽略 */ }
@@ -959,6 +1244,7 @@ void main() {
             gl,
             isLost: () => lost,
             uploadMask,
+            uploadRegions,
             uploadTone,
             uploadSourceCrop,
             invalidateSource: () => {
