@@ -38,7 +38,7 @@
       "!node_modules/sharp/src/**",
       "!node_modules/sharp/install/**",
       "!node_modules/bare-*/prebuilds/**",
-      "!node_modules/sharp/vendor/**/lib/**"
+      "!node_modules/sharp/vendor/**/win32-*/lib/**"
     ],
     "asarUnpack": [
       "native/build/Release/*.node",
